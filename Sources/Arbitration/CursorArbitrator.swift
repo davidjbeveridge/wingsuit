@@ -35,7 +35,8 @@ private func wingsuitHIDTapCallback(
 }
 
 /// Passive `CGEvent` HID listener that yields immediately to untagged human input,
-/// enforces `1500ms` idle resume debouncing, and triggers hard abort on `double_esc`.
+/// deduplicates high-frequency yield events, enforces `1500ms` idle resume debouncing,
+/// and triggers hard abort on `double_esc`.
 public final class CursorArbitrator: @unchecked Sendable {
     public static let syntheticEventTag: Int64 = WingsuitConfig.syntheticEventTag
 
@@ -97,6 +98,7 @@ public final class CursorArbitrator: @unchecked Sendable {
         }
         stateStore.updateControlOwner(.agent)
         eventBus.publish(.controlOwnerChanged(.agent, reason: "agent_started"))
+        WingsuitLog.arbitration.debug("Agent control began (token=\(token))")
         return token
     }
 
@@ -122,16 +124,17 @@ public final class CursorArbitrator: @unchecked Sendable {
         kind: HIDEventKind,
         userData: Int64,
         timestamp: Date = Date(),
-        config overrideConfig: SharedCursorConfig? = nil
+        config overrideConfig: SharedCursorConfig? = nil,
+        asyncPublish: Bool = false
     ) -> ArbitrationDecision {
         if userData == Self.syntheticEventTag {
             return .ignoreSynthetic
         }
 
-        enum Transition {
+        enum Transition: Sendable {
             case ignore
             case hardAbort
-            case yield(debounceMs: Int)
+            case yield(debounceMs: Int, transitionedToHuman: Bool)
             case none
         }
 
@@ -171,29 +174,43 @@ public final class CursorArbitrator: @unchecked Sendable {
                 return .none
             }
 
+            let wasHuman = (state.controlOwner == .human)
             state.lastHumanInputAt = timestamp
             state.controlOwner = .human
-            state.activeMotionToken &+= 1
-            return .yield(debounceMs: cfg.resumeIdleDebounceMs)
+            if !wasHuman {
+                state.activeMotionToken &+= 1
+            }
+            return .yield(debounceMs: cfg.resumeIdleDebounceMs, transitionedToHuman: !wasHuman)
         }
 
         switch transition {
         case .ignore:
             return .ignoreSynthetic
+
         case .hardAbort:
             stateStore.updateControlOwner(.idle)
             stateStore.updateHUDStatus(.idle)
-            eventBus.publish(.controlOwnerChanged(.idle, reason: "double_esc"))
-            eventBus.publish(.hardAbortTriggered(reason: "double_esc"))
-            eventBus.publish(.hudStatusChanged(.idle))
+            publish(async: asyncPublish) { bus in
+                bus.publish(.controlOwnerChanged(.idle, reason: "double_esc"))
+                bus.publish(.hardAbortTriggered(reason: "double_esc"))
+                bus.publish(.hudStatusChanged(.idle))
+            }
+            WingsuitLog.arbitration.notice("Hard abort triggered via double_esc")
             return .hardAbort
-        case .yield(let debounceMs):
-            stateStore.updateControlOwner(.human)
-            stateStore.updateHUDStatus(.humanYield)
-            eventBus.publish(.controlOwnerChanged(.human, reason: "human_hid_input"))
-            eventBus.publish(.hudStatusChanged(.humanYield))
+
+        case .yield(let debounceMs, let transitionedToHuman):
+            if transitionedToHuman {
+                stateStore.updateControlOwner(.human)
+                stateStore.updateHUDStatus(.humanYield)
+                publish(async: asyncPublish) { bus in
+                    bus.publish(.controlOwnerChanged(.human, reason: "human_hid_input"))
+                    bus.publish(.hudStatusChanged(.humanYield))
+                }
+                WingsuitLog.arbitration.debug("Yielded control to human input")
+            }
             scheduleIdleResume(debounceMs: debounceMs)
             return .yieldToHuman
+
         case .none:
             return .none
         }
@@ -220,6 +237,7 @@ public final class CursorArbitrator: @unchecked Sendable {
             stateStore.updateHUDStatus(.idle)
             eventBus.publish(.controlOwnerChanged(.agent, reason: "idle_debounce_elapsed"))
             eventBus.publish(.hudStatusChanged(.idle))
+            WingsuitLog.arbitration.debug("Idle debounce elapsed; resumed agent control")
         }
         return resumed
     }
@@ -237,6 +255,7 @@ public final class CursorArbitrator: @unchecked Sendable {
         eventBus.publish(.controlOwnerChanged(.idle, reason: reason))
         eventBus.publish(.hardAbortTriggered(reason: reason))
         eventBus.publish(.hudStatusChanged(.idle))
+        WingsuitLog.arbitration.notice("Hard abort triggered: \(reason, privacy: .public)")
     }
 
     /// Installs the passive `CGEvent` HID tap on the main run loop.
@@ -261,6 +280,7 @@ public final class CursorArbitrator: @unchecked Sendable {
             callback: wingsuitHIDTapCallback,
             userInfo: userInfo
         ) else {
+            WingsuitLog.arbitration.error("CGEvent.tapCreate returned nil (check Accessibility/Input Monitoring TCC)")
             return false
         }
 
@@ -272,6 +292,7 @@ public final class CursorArbitrator: @unchecked Sendable {
             state.eventTap = tap
             state.runLoopSource = source
         }
+        WingsuitLog.arbitration.info("Passive HID CGEvent tap installed")
         return true
     }
 
@@ -303,6 +324,7 @@ public final class CursorArbitrator: @unchecked Sendable {
             if let tap = lock.withLock({ $0.eventTap }) {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
+            WingsuitLog.arbitration.error("CGEvent tap disabled (\(type.rawValue)); re-enabled")
             return
         }
 
@@ -315,20 +337,20 @@ public final class CursorArbitrator: @unchecked Sendable {
             let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
 
-            // Global Control+Space toggles floating pill visibility without yielding forever.
+            // Global Control+Space toggles floating pill visibility.
             if keyCode == kVK_Space && flags.contains(.maskControl) && !flags.contains(.maskCommand) {
-                eventBus.publish(.togglePillRequested)
+                publish(async: true) { $0.publish(.togglePillRequested) }
                 return
             }
 
             // Global Cmd+D focuses inline hybrid text input in the floating pill.
             if keyCode == kVK_ANSI_D && flags.contains(.maskCommand) && !flags.contains(.maskControl) {
-                eventBus.publish(.toggleInputFocusRequested)
+                publish(async: true) { $0.publish(.toggleInputFocusRequested) }
                 return
             }
 
             let kind: HIDEventKind = (keyCode == kVK_Escape) ? .escapeKeyDown : .keyDown
-            handleIncomingEvent(kind: kind, userData: userData, timestamp: Date())
+            handleIncomingEvent(kind: kind, userData: userData, timestamp: Date(), asyncPublish: true)
             return
         }
 
@@ -347,7 +369,18 @@ public final class CursorArbitrator: @unchecked Sendable {
         }
 
         if let kind {
-            handleIncomingEvent(kind: kind, userData: userData, timestamp: Date())
+            handleIncomingEvent(kind: kind, userData: userData, timestamp: Date(), asyncPublish: true)
+        }
+    }
+
+    private func publish(async: Bool, _ work: @escaping @Sendable (EventBus) -> Void) {
+        let bus = eventBus
+        if async {
+            timerQueue.async {
+                work(bus)
+            }
+        } else {
+            work(bus)
         }
     }
 

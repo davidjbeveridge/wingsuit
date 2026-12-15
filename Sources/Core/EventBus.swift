@@ -20,6 +20,7 @@ public enum WingsuitEvent: Sendable {
     case togglePillRequested
     case toggleInputFocusRequested
     case inlineTextSubmitted(String)
+    case dockPill(PillDockPosition)
 }
 
 /// Thread-safe multi-subscriber typed event bus connecting sensors, arbitrators, routers, and HUD surfaces.

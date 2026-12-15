@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+@preconcurrency import Dispatch
 import Foundation
 import os
 import WingsuitCore
@@ -10,13 +11,29 @@ private struct CachedAppLayout: Codable, Sendable {
     let nodes: [SemanticNode]
 }
 
-/// Walks the frontmost macOS window's AXUIElement hierarchy, assigns deterministic `ax_N` IDs,
-/// caches per-app layout signatures, and verifies target node bounds prior to UI execution.
+private struct FrontmostAppInfo: Sendable {
+    let pid: pid_t
+    let bundleId: String
+    let appName: String
+}
+
+/// Walks the frontmost macOS window's AXUIElement hierarchy off the main thread on a dedicated utility queue
+/// with a 250ms AX IPC timeout, 180ms traversal budget, single-flight coalescing, and per-app layout caching.
 public final class SemanticMapEngine: @unchecked Sendable {
+    private struct State: Sendable {
+        var latestMap: SemanticMap?
+        var isCapturing: Bool = false
+        var lastCaptureStartedAt: Date?
+    }
+
     private let eventBus: EventBus
     private let cacheDirectory: URL
-    private let lock = OSAllocatedUnfairLock<SemanticMap?>(initialState: nil)
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let axQueue = DispatchQueue(label: "com.wingsuit.ax-walker", qos: .utility)
     private let maxNodes = 400
+    private let axMessagingTimeoutSec: Float = 0.25
+    private let walkDeadlineSeconds: TimeInterval = 0.18
+    private let minBackgroundRefreshInterval: TimeInterval = 0.75
 
     public init(
         eventBus: EventBus,
@@ -32,20 +49,68 @@ public final class SemanticMapEngine: @unchecked Sendable {
     }
 
     public func latestMap() -> SemanticMap? {
-        lock.withLock { $0 }
+        lock.withLock { $0.latestMap }
     }
 
-    /// Captures a live AX semantic map of the frontmost application's focused window.
-    public func captureFrontmostMap(config: AXTreeConfig = AXTreeConfig()) async -> SemanticMap? {
+    /// Captures a live AX semantic map of the frontmost application's focused window without blocking `@MainActor`.
+    public func captureFrontmostMap(
+        config: AXTreeConfig = AXTreeConfig(),
+        throttleBackground: Bool = false
+    ) async -> SemanticMap? {
         guard config.enabled else { return nil }
         guard Self.isAccessibilityTrusted(prompt: false) else { return nil }
 
-        let snapshot: SemanticMap? = await MainActor.run {
-            self.extractFrontmostWindowMap(config: config)
+        let now = Date()
+        let shouldProceed = lock.withLock { state -> Bool in
+            if state.isCapturing {
+                return false
+            }
+            if throttleBackground,
+               let last = state.lastCaptureStartedAt,
+               now.timeIntervalSince(last) < minBackgroundRefreshInterval {
+                return false
+            }
+            state.isCapturing = true
+            state.lastCaptureStartedAt = now
+            return true
+        }
+
+        guard shouldProceed else {
+            return latestMap()
+        }
+
+        defer {
+            lock.withLock { $0.isCapturing = false }
+        }
+
+        let frontApp: FrontmostAppInfo? = await MainActor.run {
+            guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+            return FrontmostAppInfo(
+                pid: app.processIdentifier,
+                bundleId: app.bundleIdentifier ?? "unknown.bundle",
+                appName: app.localizedName ?? app.bundleIdentifier ?? "Unknown"
+            )
+        }
+
+        guard let frontApp else { return nil }
+        // Never AX-walk Wingsuit's own process to avoid self-deadlock on main thread.
+        if frontApp.pid == ProcessInfo.processInfo.processIdentifier {
+            return latestMap()
+        }
+
+        let snapshot: SemanticMap? = await withCheckedContinuation { continuation in
+            axQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let result = self.extractWindowMap(appInfo: frontApp, config: config)
+                continuation.resume(returning: result)
+            }
         }
 
         if let snapshot {
-            lock.withLock { $0 = snapshot }
+            lock.withLock { $0.latestMap = snapshot }
             eventBus.publish(.semanticMapUpdated(snapshot))
             if config.cacheAppSchemas {
                 persistCache(for: snapshot)
@@ -61,7 +126,7 @@ public final class SemanticMapEngine: @unchecked Sendable {
         tolerancePt: Double = WingsuitConfig.preflightBoundsTolerancePt
     ) async -> SemanticNode? {
         let config = AXTreeConfig(enabled: true, maxDepth: 12, includeOffscreen: false, cacheAppSchemas: false)
-        guard let freshMap = await captureFrontmostMap(config: config),
+        guard let freshMap = await captureFrontmostMap(config: config, throttleBackground: false),
               let node = freshMap.node(id: id) else {
             return nil
         }
@@ -89,62 +154,73 @@ public final class SemanticMapEngine: @unchecked Sendable {
 
     private func persistCache(for map: SemanticMap) {
         guard !map.bundleId.isEmpty else { return }
-        try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-        let sanitized = map.bundleId.replacingOccurrences(of: "/", with: "_")
-        let url = cacheDirectory.appendingPathComponent("\(sanitized).json")
-        let payload = CachedAppLayout(bundleId: map.bundleId, updatedAt: map.timestamp, nodes: map.nodes)
-        if let data = try? JSONEncoder().encode(payload) {
-            try? data.write(to: url, options: .atomic)
+        let cacheDir = self.cacheDirectory
+        axQueue.async {
+            try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+            let sanitized = map.bundleId.replacingOccurrences(of: "/", with: "_")
+            let url = cacheDir.appendingPathComponent("\(sanitized).json")
+            let payload = CachedAppLayout(bundleId: map.bundleId, updatedAt: map.timestamp, nodes: map.nodes)
+            if let data = try? JSONEncoder().encode(payload) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
     }
 
-    @MainActor
-    private func extractFrontmostWindowMap(config: AXTreeConfig) -> SemanticMap? {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
-        let bundleId = app.bundleIdentifier ?? "unknown.bundle"
-        let appName = app.localizedName ?? bundleId
+    private func extractWindowMap(appInfo: FrontmostAppInfo, config: AXTreeConfig) -> SemanticMap? {
+        let start = Date()
+        let appElement = AXUIElementCreateApplication(appInfo.pid)
+        AXUIElementSetMessagingTimeout(appElement, axMessagingTimeoutSec)
 
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
         let windowElement: AXUIElement? = axElementAttribute(appElement, kAXFocusedWindowAttribute)
             ?? (axArrayAttribute(appElement, kAXWindowsAttribute)?.first)
 
         guard let window = windowElement else { return nil }
+        AXUIElementSetMessagingTimeout(window, axMessagingTimeoutSec)
+
         let windowBounds = axRect(window) ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let windowTitle = axStringAttribute(window, kAXTitleAttribute)
 
         var nodes: [SemanticNode] = []
         var counter = 0
+        let deadline = start.addingTimeInterval(walkDeadlineSeconds)
+
         walkElement(
             window,
             depth: 0,
             maxDepth: config.maxDepth,
             includeOffscreen: config.includeOffscreen,
             windowBounds: windowBounds,
+            deadline: deadline,
             counter: &counter,
             into: &nodes
         )
 
+        let elapsedMs = Int(Date().timeIntervalSince(start) * 1000.0)
+        if elapsedMs > 120 {
+            WingsuitLog.sensors.info("AX walk slow (\(elapsedMs)ms, \(nodes.count) nodes) for \(appInfo.bundleId, privacy: .public)")
+        }
+
         return SemanticMap(
             timestamp: Date(),
-            bundleId: bundleId,
-            appName: appName,
+            bundleId: appInfo.bundleId,
+            appName: appInfo.appName,
             windowTitle: windowTitle,
             windowBounds: SemanticRect(windowBounds),
             nodes: nodes
         )
     }
 
-    @MainActor
     private func walkElement(
         _ element: AXUIElement,
         depth: Int,
         maxDepth: Int,
         includeOffscreen: Bool,
         windowBounds: CGRect,
+        deadline: Date,
         counter: inout Int,
         into nodes: inout [SemanticNode]
     ) {
-        guard depth <= maxDepth, nodes.count < maxNodes else { return }
+        guard depth <= maxDepth, nodes.count < maxNodes, Date() < deadline else { return }
 
         let role = axStringAttribute(element, kAXRoleAttribute) ?? "AXUnknown"
         let subrole = axStringAttribute(element, kAXSubroleAttribute)
@@ -183,15 +259,16 @@ public final class SemanticMapEngine: @unchecked Sendable {
             )
         }
 
-        guard depth < maxDepth, let children = axArrayAttribute(element, kAXChildrenAttribute) else { return }
+        guard depth < maxDepth, Date() < deadline, let children = axArrayAttribute(element, kAXChildrenAttribute) else { return }
         for child in children {
-            if nodes.count >= maxNodes { break }
+            if nodes.count >= maxNodes || Date() >= deadline { break }
             walkElement(
                 child,
                 depth: depth + 1,
                 maxDepth: maxDepth,
                 includeOffscreen: includeOffscreen,
                 windowBounds: windowBounds,
+                deadline: deadline,
                 counter: &counter,
                 into: &nodes
             )

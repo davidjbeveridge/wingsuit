@@ -117,6 +117,7 @@ public final class ScreenStream: @unchecked Sendable {
         )
         try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: captureQueue)
         try await stream.startCapture()
+        WingsuitLog.sensors.info("Started ScreenCaptureKit dirty-rect stream (fpsCap=\(fpsCap))")
 
         let previous = lock.withLock { state -> StreamBox in
             let old = state.stream
@@ -139,6 +140,7 @@ public final class ScreenStream: @unchecked Sendable {
         if let stream = existing.stream {
             Task.detached(priority: .utility) {
                 try? await stream.stopCapture()
+                WingsuitLog.sensors.info("Stopped ScreenCaptureKit dirty-rect stream")
             }
         }
     }

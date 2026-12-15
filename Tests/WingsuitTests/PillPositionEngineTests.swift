@@ -1,0 +1,82 @@
+import CoreGraphics
+import Testing
+@testable import WingsuitCore
+
+@Suite("PillPositionEngine")
+struct PillPositionEngineTests {
+    @Test("Vertical layout applies only to middleLeft and middleRight when unfocused")
+    func verticalLayoutDetectionAndSizing() {
+        let tokens = DesignTokens.default
+
+        for pos in PillDockPosition.allCases {
+            let expectedVertical = (pos == .middleLeft || pos == .middleRight)
+            #expect(pos.isVertical == expectedVertical)
+
+            let size = PillPositionEngine.size(for: pos, isCompact: false, isInputFocused: false, tokens: tokens)
+            if expectedVertical {
+                #expect(size == PillPositionEngine.verticalRailSize)
+                #expect(size.height > size.width)
+            } else {
+                #expect(size.width == CGFloat(tokens.geometry.floatingPill.widthDefaultPt))
+                #expect(size.height == CGFloat(tokens.geometry.floatingPill.heightPt))
+            }
+
+            // Focusing inline text input temporarily expands vertical rails horizontally.
+            let focusedSize = PillPositionEngine.size(for: pos, isCompact: false, isInputFocused: true, tokens: tokens)
+            #expect(focusedSize.width == CGFloat(tokens.geometry.floatingPill.widthDefaultPt))
+        }
+    }
+
+    @Test("All 8 dock frames fit inside visibleFrame without overlapping center")
+    func eightDockFramesLayout() {
+        let visible = CGRect(x: 0, y: 0, width: 1440, height: 875)
+        let tokens = DesignTokens.default
+
+        for pos in PillDockPosition.allCases {
+            let sz = PillPositionEngine.size(for: pos, isCompact: false, isInputFocused: false, tokens: tokens)
+            let frame = PillPositionEngine.frame(for: pos, in: visible, size: sz, edgeMargin: 12)
+            #expect(visible.contains(frame))
+        }
+
+        let topLeft = PillPositionEngine.frame(for: .topLeft, in: visible, size: CGSize(width: 540, height: 42), edgeMargin: 12)
+        let bottomRight = PillPositionEngine.frame(for: .bottomRight, in: visible, size: CGSize(width: 540, height: 42), edgeMargin: 12)
+        #expect(topLeft.minX == 12)
+        #expect(topLeft.maxY == visible.maxY - 12)
+        #expect(bottomRight.maxX == visible.maxX - 12)
+        #expect(bottomRight.minY == 12)
+    }
+
+    @Test("Two-finger swipe flings and gentle steps resolve all 8 perimeter positions")
+    func swipeFlingAndGentleSteps() {
+        // Jitter ignored
+        #expect(PillPositionEngine.nextPosition(from: .topCenter, swipeVector: CGVector(dx: 10, dy: -8)) == nil)
+
+        // Strong fling from freeform (nil) hits all 8 octants directly
+        #expect(PillPositionEngine.nextPosition(from: nil, swipeVector: CGVector(dx: 0, dy: 180)) == .topCenter)
+        #expect(PillPositionEngine.nextPosition(from: nil, swipeVector: CGVector(dx: 160, dy: 160)) == .topRight)
+        #expect(PillPositionEngine.nextPosition(from: nil, swipeVector: CGVector(dx: 180, dy: 0)) == .middleRight)
+        #expect(PillPositionEngine.nextPosition(from: nil, swipeVector: CGVector(dx: 160, dy: -160)) == .bottomRight)
+        #expect(PillPositionEngine.nextPosition(from: nil, swipeVector: CGVector(dx: 0, dy: -180)) == .bottomCenter)
+        #expect(PillPositionEngine.nextPosition(from: nil, swipeVector: CGVector(dx: -160, dy: -160)) == .bottomLeft)
+        #expect(PillPositionEngine.nextPosition(from: nil, swipeVector: CGVector(dx: -180, dy: 0)) == .middleLeft)
+        #expect(PillPositionEngine.nextPosition(from: nil, swipeVector: CGVector(dx: -160, dy: 160)) == .topLeft)
+
+        // Gentle step from topCenter -> left moves to topLeft; down skips center to bottomCenter
+        #expect(PillPositionEngine.nextPosition(from: .topCenter, swipeVector: CGVector(dx: -50, dy: 0)) == .topLeft)
+        #expect(PillPositionEngine.nextPosition(from: .topCenter, swipeVector: CGVector(dx: 0, dy: -50)) == .bottomCenter)
+
+        // Gentle step from middleLeft -> right skips center to middleRight
+        #expect(PillPositionEngine.nextPosition(from: .middleLeft, swipeVector: CGVector(dx: 55, dy: 0)) == .middleRight)
+    }
+
+    @Test("Normalizes natural and classic trackpad deltas into screen-space swipe direction")
+    func trackpadDirectionNormalization() {
+        // Natural scrolling: fingers swipe UP -> deltaY < 0, isDirectionInvertedFromDevice = true -> +dy
+        let naturalUp = PillPositionEngine.screenSpaceVector(scrollingDeltaX: 0, scrollingDeltaY: -80, isDirectionInvertedFromDevice: true)
+        #expect(naturalUp.dy == 80)
+
+        // Classic scrolling: fingers swipe UP -> deltaY > 0, isDirectionInvertedFromDevice = false -> +dy
+        let classicUp = PillPositionEngine.screenSpaceVector(scrollingDeltaX: 0, scrollingDeltaY: 80, isDirectionInvertedFromDevice: false)
+        #expect(classicUp.dy == 80)
+    }
+}

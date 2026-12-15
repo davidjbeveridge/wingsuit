@@ -350,6 +350,9 @@ public final class HexAudioBridge: @unchecked Sendable {
         guard format.channelCount > 0, format.sampleRate > 0 else { return }
 
         let bus = eventBus
+        let throttleState = OSAllocatedUnfairLock<(lastSent: Date, lastValue: Float)>(
+            initialState: (.distantPast, -1)
+        )
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
             guard let samples = buffer.floatChannelData?[0] else { return }
             let frameCount = Int(buffer.frameLength)
@@ -361,7 +364,19 @@ public final class HexAudioBridge: @unchecked Sendable {
             }
             let rms = sqrt(sum / Float(frameCount))
             let normalized = min(1.0, max(0.0, rms * 14.0))
-            bus.publish(.audioLevelUpdated(normalized))
+            let now = Date()
+            let shouldSend = throttleState.withLock { state -> Bool in
+                guard now.timeIntervalSince(state.lastSent) >= 0.05 else { return false }
+                guard abs(normalized - state.lastValue) >= 0.015 || (normalized < 0.01 && state.lastValue >= 0.01) else {
+                    return false
+                }
+                state.lastSent = now
+                state.lastValue = normalized
+                return true
+            }
+            if shouldSend {
+                bus.publish(.audioLevelUpdated(normalized))
+            }
         }
 
         do {
@@ -370,8 +385,10 @@ public final class HexAudioBridge: @unchecked Sendable {
                 state.audioEngine = engine
                 state.isMicRunning = true
             }
+            WingsuitLog.sensors.info("Mic audio level meter started")
         } catch {
             inputNode.removeTap(onBus: 0)
+            WingsuitLog.sensors.error("Failed to start AVAudioEngine mic meter: \(error.localizedDescription, privacy: .public)")
         }
     }
 

@@ -7,6 +7,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     case providers
     case modes
     case mcp
+    case diagnostics
 
     public var id: String { rawValue }
 
@@ -15,6 +16,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .providers: return "Providers & Models"
         case .modes: return "Modes"
         case .mcp: return "MCP & Local Agents"
+        case .diagnostics: return "Diagnostics & Logs"
         }
     }
 
@@ -23,6 +25,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .providers: return "key.horizontal.fill"
         case .modes: return "slider.horizontal.3"
         case .mcp: return "network"
+        case .diagnostics: return "doc.text.magnifyingglass"
         }
     }
 }
@@ -33,11 +36,13 @@ private final class SettingsContainerModel: ObservableObject {
     let providerVM: ProviderSettingsViewModel
     let modeVM: ModeEditorViewModel
     let mcpVM: MCPSettingsViewModel
+    let diagnosticsVM: DiagnosticsViewModel
 
     init(providerManager: ProviderManager, modeManager: ModeManager, mcpInstaller: MCPAgentInstaller) {
         self.providerVM = ProviderSettingsViewModel(providerManager: providerManager)
         self.modeVM = ModeEditorViewModel(modeManager: modeManager, providerManager: providerManager)
         self.mcpVM = MCPSettingsViewModel(installer: mcpInstaller)
+        self.diagnosticsVM = DiagnosticsViewModel()
     }
 }
 
@@ -54,7 +59,7 @@ private struct SettingsRootView: View {
                     .tag(tab)
             }
             .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 185, ideal: 205, max: 230)
+            .navigationSplitViewColumnWidth(min: 195, ideal: 215, max: 240)
         } detail: {
             switch model.selectedTab {
             case .providers:
@@ -63,13 +68,15 @@ private struct SettingsRootView: View {
                 ModeEditorView(viewModel: model.modeVM)
             case .mcp:
                 MCPSettingsView(viewModel: model.mcpVM)
+            case .diagnostics:
+                DiagnosticsSettingsView(viewModel: model.diagnosticsVM)
             }
         }
         .frame(minWidth: 860, minHeight: 560)
     }
 }
 
-/// Native macOS Settings window for configuring model providers/keys/OAuth, editing modes, and installing MCP into local agents.
+/// Native macOS Settings window for configuring model providers/keys/OAuth, editing modes, installing MCP into local agents, and inspecting Unified Logs.
 @MainActor
 public final class SettingsWindowController: NSWindowController {
     private let containerModel: SettingsContainerModel
@@ -110,6 +117,7 @@ public final class SettingsWindowController: NSWindowController {
         containerModel.providerVM.reload()
         containerModel.modeVM.reload()
         containerModel.mcpVM.refresh()
+        containerModel.diagnosticsVM.refresh()
 
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)

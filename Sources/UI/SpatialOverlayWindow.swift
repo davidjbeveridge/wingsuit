@@ -28,7 +28,10 @@ public struct SpatialOverlayView: View {
     }
 
     public var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+        if model.overlays.isEmpty && model.coachCards.isEmpty {
+            Color.clear
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
             let now = context.date
             let activeOverlays = model.overlays.filter { now.timeIntervalSince($0.createdAt) < $0.ttlSeconds }
             let activeCards = model.coachCards.filter { now.timeIntervalSince($0.createdAt) < $0.ttlSeconds }
@@ -118,6 +121,7 @@ public struct SpatialOverlayView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
     }
 }
@@ -159,7 +163,13 @@ public final class SpatialOverlayWindow: NSWindow {
         self.pruneTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
-                self?.model.pruneExpired()
+                guard let self else { break }
+                if !self.model.overlays.isEmpty || !self.model.coachCards.isEmpty {
+                    self.model.pruneExpired()
+                    if self.model.overlays.isEmpty && self.model.coachCards.isEmpty {
+                        self.orderOut(nil)
+                    }
+                }
             }
         }
     }
@@ -204,6 +214,7 @@ public final class SpatialOverlayWindow: NSWindow {
                 case .hudClear, .hardAbortTriggered:
                     self.model.overlays.removeAll()
                     self.model.coachCards.removeAll()
+                    self.orderOut(nil)
                 case .screenshareVisibilityChanged(let visible):
                     self.setScreenshareVisible(visible)
                 case .modeChanged(let mode):

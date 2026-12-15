@@ -12,7 +12,12 @@ public final class FloatingPillModel: ObservableObject {
     @Published public var inputText: String = ""
     @Published public var isInputFocused: Bool = false
     @Published public var isCompact: Bool = false
+    @Published public var dockPosition: PillDockPosition? = .topCenter
     public let tokens: DesignTokens
+
+    public var isVerticalRail: Bool {
+        (dockPosition?.isVertical ?? false) && !isInputFocused
+    }
 
     public init(tokens: DesignTokens = .load()) {
         self.tokens = tokens
@@ -105,25 +110,66 @@ public struct FloatingPillView: View {
     public let onSelectMode: (String) -> Void
     public let onSubmitCommand: (String) -> Void
     public let onCancelInput: () -> Void
+    public let onRequestInputFocus: () -> Void
     public let onOpenSettings: () -> Void
 
     public var body: some View {
         let tokens = model.tokens
-        let pillWidth = model.isCompact ? tokens.geometry.floatingPill.widthCompactPt : tokens.geometry.floatingPill.widthDefaultPt
-        let pillHeight = tokens.geometry.floatingPill.heightPt
-        let cornerRadius = tokens.geometry.floatingPill.cornerRadiusPt
+        let targetSize = PillPositionEngine.size(
+            for: model.dockPosition,
+            isCompact: model.isCompact,
+            isInputFocused: model.isInputFocused,
+            tokens: tokens
+        )
+        let cornerRadius = model.isVerticalRail ? 24.0 : tokens.geometry.floatingPill.cornerRadiusPt
 
         let modeColorHex = model.activeMode?.accentColor ?? tokens.colors.accent.pilotCyan
         let modeAccent = Color(wingsuitRGBA: modeColorHex, fallback: .cyan)
         let indicator = tokens.indicator(for: model.status)
         let statusColor = Color(wingsuitRGBA: indicator.dotColor, fallback: .gray)
 
-        HStack(spacing: 10) {
-            // Live Audio Waveform Visualizer
-            AudioWaveformBars(level: model.audioLevel, accent: modeAccent)
-                .frame(width: 28, height: 18)
+        Group {
+            if model.isVerticalRail {
+                verticalRailContent(tokens: tokens, modeAccent: modeAccent, statusColor: statusColor, statusLabel: indicator.label)
+            } else {
+                horizontalPillContent(tokens: tokens, modeAccent: modeAccent, statusColor: statusColor, statusLabel: indicator.label)
+            }
+        }
+        .frame(width: targetSize.width, height: targetSize.height)
+        .background(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(Color(wingsuitRGBA: tokens.colors.surface.pillBackground, fallback: Color.black.opacity(0.78)))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(
+                    model.status == .humanYield
+                        ? Color(wingsuitRGBA: tokens.colors.accent.yieldAmber).opacity(0.7)
+                        : Color(wingsuitRGBA: tokens.colors.surface.borderHairline, fallback: .white.opacity(0.14)),
+                    lineWidth: 1
+                )
+        )
+        .shadow(
+            color: .black.opacity(tokens.geometry.floatingPill.shadowOpacity),
+            radius: tokens.geometry.floatingPill.shadowRadiusPt,
+            x: 0,
+            y: 8
+        )
+    }
 
-            // Clickable Mode Switcher Badge
+    @ViewBuilder
+    private func horizontalPillContent(
+        tokens: DesignTokens,
+        modeAccent: Color,
+        statusColor: Color,
+        statusLabel: String
+    ) -> some View {
+        HStack(spacing: 9) {
+            DragGripHandle(vertical: false)
+
+            AudioWaveformBars(level: model.audioLevel, accent: modeAccent)
+                .frame(width: 26, height: 18)
+
             Menu {
                 ForEach(model.availableModes) { mode in
                     Button {
@@ -154,8 +200,7 @@ public struct FloatingPillView: View {
             .menuStyle(.borderlessButton)
             .fixedSize()
 
-            // Inline Hybrid Text Input (shown in expanded mode)
-            if !model.isCompact {
+            if !model.isCompact || model.isInputFocused {
                 HybridCommandTextField(
                     text: $model.inputText,
                     isFocused: $model.isInputFocused,
@@ -177,12 +222,11 @@ public struct FloatingPillView: View {
                 Spacer(minLength: 4)
             }
 
-            // Action / Yield Status Pill
             HStack(spacing: 5) {
                 Circle()
                     .fill(statusColor)
                     .frame(width: 6, height: 6)
-                Text(indicator.label)
+                Text(statusLabel)
                     .font(.system(size: 10, weight: .semibold, design: .rounded))
                     .tracking(0.3)
                     .foregroundStyle(statusColor)
@@ -203,27 +247,109 @@ public struct FloatingPillView: View {
             .buttonStyle(.plain)
             .help("Open Wingsuit Settings (Providers, Modes, MCP)")
         }
-        .padding(.horizontal, 12)
-        .frame(width: pillWidth, height: pillHeight)
-        .background(
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(Color(wingsuitRGBA: tokens.colors.surface.pillBackground, fallback: Color.black.opacity(0.78)))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(
-                    model.status == .humanYield
-                        ? Color(wingsuitRGBA: tokens.colors.accent.yieldAmber).opacity(0.7)
-                        : Color(wingsuitRGBA: tokens.colors.surface.borderHairline, fallback: .white.opacity(0.14)),
-                    lineWidth: 1
-                )
-        )
-        .shadow(
-            color: .black.opacity(tokens.geometry.floatingPill.shadowOpacity),
-            radius: tokens.geometry.floatingPill.shadowRadiusPt,
-            x: 0,
-            y: 8
-        )
+        .padding(.horizontal, 11)
+    }
+
+    @ViewBuilder
+    private func verticalRailContent(
+        tokens: DesignTokens,
+        modeAccent: Color,
+        statusColor: Color,
+        statusLabel: String
+    ) -> some View {
+        VStack(spacing: 11) {
+            DragGripHandle(vertical: true)
+
+            AudioWaveformBars(level: model.audioLevel, accent: modeAccent)
+                .frame(width: 26, height: 18)
+
+            Menu {
+                ForEach(model.availableModes) { mode in
+                    Button {
+                        onSelectMode(mode.id)
+                    } label: {
+                        HStack {
+                            Text(mode.name)
+                            if mode.id == model.activeMode?.id {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: model.activeMode?.icon ?? "paperplane.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(modeAccent)
+                    .frame(width: 32, height: 32)
+                    .background(modeAccent.opacity(0.16), in: Circle())
+                    .overlay(Circle().strokeBorder(modeAccent.opacity(0.38), lineWidth: 0.8))
+            }
+            .menuStyle(.borderlessButton)
+            .help("Mode: \(model.activeMode?.name ?? "Pilot")")
+
+            Button(action: onRequestInputFocus) {
+                Image(systemName: "keyboard")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color(wingsuitRGBA: tokens.colors.text.primary, fallback: .white))
+                    .frame(width: 32, height: 32)
+                    .background(Color(wingsuitRGBA: tokens.colors.surface.inputFill, fallback: .white.opacity(0.08)), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Type Command (⌘D)")
+
+            Circle()
+                .fill(statusColor)
+                .frame(width: 10, height: 10)
+                .shadow(color: statusColor.opacity(0.65), radius: 5)
+                .padding(6)
+                .background(statusColor.opacity(0.14), in: Circle())
+                .help("Status: \(statusLabel)")
+
+            Spacer(minLength: 0)
+
+            Button(action: onOpenSettings) {
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color(wingsuitRGBA: tokens.colors.text.secondary, fallback: .gray))
+                    .frame(width: 30, height: 30)
+                    .background(Color.white.opacity(0.06), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Open Wingsuit Settings")
+        }
+        .padding(.vertical, 12)
+    }
+}
+
+private struct DragGripHandle: View {
+    let vertical: Bool
+
+    var body: some View {
+        Group {
+            if vertical {
+                VStack(spacing: 2.5) {
+                    ForEach(0..<2, id: \.self) { _ in
+                        HStack(spacing: 2.5) {
+                            ForEach(0..<3, id: \.self) { _ in
+                                Circle().fill(Color.white.opacity(0.32)).frame(width: 2.5, height: 2.5)
+                            }
+                        }
+                    }
+                }
+            } else {
+                HStack(spacing: 2.5) {
+                    ForEach(0..<2, id: \.self) { _ in
+                        VStack(spacing: 2.5) {
+                            ForEach(0..<3, id: \.self) { _ in
+                                Circle().fill(Color.white.opacity(0.32)).frame(width: 2.5, height: 2.5)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(3)
+        .help("Drag freely or two-finger swipe to fling to edge")
     }
 }
 
@@ -246,7 +372,9 @@ private struct AudioWaveformBars: View {
     }
 }
 
-/// Non-activating glassmorphic floating pill panel (`⌃Space` toggle, `⌘D` inline hybrid input).
+/// Non-activating glassmorphic floating pill panel supporting freeform drag,
+/// two-finger swipe flinging to 8 perimeter dock slots (including vertical left/right rails),
+/// `⌃Space` toggle, and `⌘D` inline hybrid input.
 @MainActor
 public final class FloatingPillPanel: NSPanel {
     public let model: FloatingPillModel
@@ -255,6 +383,18 @@ public final class FloatingPillPanel: NSPanel {
     private let onOpenSettings: @MainActor () -> Void
     private var eventTask: Task<Void, Never>?
     private var isRestoringPosition = false
+    private var currentPlacement: PillPlacement = .docked(.topCenter)
+
+    // Drag tracking state (freeform drag without activating the panel)
+    private var isDraggingPanel = false
+    private var dragInitialMouseScreen: NSPoint = .zero
+    private var dragInitialOrigin: NSPoint = .zero
+
+    // Two-finger swipe gesture accumulator
+    private var swipeDeltaX: CGFloat = 0
+    private var swipeDeltaY: CGFloat = 0
+    private var swipeDirectionInverted = false
+    private var isTrackingSwipe = false
 
     public init(
         eventBus: EventBus,
@@ -286,7 +426,7 @@ public final class FloatingPillPanel: NSPanel {
         self.isOpaque = false
         self.backgroundColor = .clear
         self.hasShadow = false
-        self.isMovableByWindowBackground = true
+        self.isMovableByWindowBackground = false
 
         model.availableModes = modeManager.allModes()
         if let active = modeManager.activeMode() {
@@ -305,24 +445,19 @@ public final class FloatingPillPanel: NSPanel {
             onCancelInput: { [weak self] in
                 self?.resignKeyFocus()
             },
+            onRequestInputFocus: { [weak self] in
+                self?.focusHybridInput()
+            },
             onOpenSettings: onOpenSettings
         )
         self.contentView = NSHostingView(rootView: rootView)
 
         positionForCurrentScreen()
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(windowDidMoveNotification),
-            name: NSWindow.didMoveNotification,
-            object: self
-        )
-
         subscribeToEvents()
     }
 
     deinit {
         eventTask?.cancel()
-        NotificationCenter.default.removeObserver(self)
     }
 
     public override var canBecomeKey: Bool {
@@ -331,6 +466,127 @@ public final class FloatingPillPanel: NSPanel {
 
     public override var canBecomeMain: Bool {
         false
+    }
+
+    public override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .scrollWheel:
+            if handleSwipeScrollEvent(event) {
+                return
+            }
+        case .leftMouseDown:
+            if shouldBeginFreeformDrag(for: event) {
+                isDraggingPanel = true
+                dragInitialMouseScreen = NSEvent.mouseLocation
+                dragInitialOrigin = frame.origin
+                return
+            }
+        case .leftMouseDragged:
+            if isDraggingPanel {
+                let nowLoc = NSEvent.mouseLocation
+                let dx = nowLoc.x - dragInitialMouseScreen.x
+                let dy = nowLoc.y - dragInitialMouseScreen.y
+                let candidate = NSRect(
+                    x: dragInitialOrigin.x + dx,
+                    y: dragInitialOrigin.y + dy,
+                    width: frame.width,
+                    height: frame.height
+                )
+                let screen = self.screen ?? NSScreen.main ?? NSScreen.screens.first
+                let clamped = screen.map { PillPositionEngine.clampFrame(candidate, to: $0.visibleFrame) } ?? candidate
+                isRestoringPosition = true
+                setFrameOrigin(clamped.origin)
+                isRestoringPosition = false
+                if hypot(dx, dy) > 4 {
+                    if case .docked = currentPlacement {
+                        model.dockPosition = nil
+                        currentPlacement = .freeform(x: clamped.origin.x, y: clamped.origin.y)
+                        resizeForCurrentPlacement(animated: false)
+                    } else {
+                        currentPlacement = .freeform(x: clamped.origin.x, y: clamped.origin.y)
+                    }
+                }
+                return
+            }
+        case .leftMouseUp:
+            if isDraggingPanel {
+                isDraggingPanel = false
+                savePlacement(currentPlacement)
+                return
+            }
+        default:
+            break
+        }
+        super.sendEvent(event)
+    }
+
+    private func shouldBeginFreeformDrag(for event: NSEvent) -> Bool {
+        guard let contentView else { return false }
+        let hit = contentView.hitTest(event.locationInWindow)
+        // Do not hijack clicks targeting text fields/editors or interactive AppKit controls.
+        var cursor: NSView? = hit
+        while let view = cursor {
+            if view is NSTextView || view is NSTextField || view is NSButton {
+                return false
+            }
+            if view === contentView {
+                break
+            }
+            cursor = view.superview
+        }
+        return true
+    }
+
+    private func handleSwipeScrollEvent(_ event: NSEvent) -> Bool {
+        guard event.hasPreciseScrollingDeltas else { return false }
+        // Ignore post-release inertia momentum events so one swipe triggers one clean dock jump.
+        if event.momentumPhase != [] {
+            return true
+        }
+
+        switch event.phase {
+        case .began:
+            isTrackingSwipe = true
+            swipeDeltaX = event.scrollingDeltaX
+            swipeDeltaY = event.scrollingDeltaY
+            swipeDirectionInverted = event.isDirectionInvertedFromDevice
+            return true
+        case .changed:
+            if !isTrackingSwipe {
+                isTrackingSwipe = true
+                swipeDeltaX = 0
+                swipeDeltaY = 0
+            }
+            swipeDeltaX += event.scrollingDeltaX
+            swipeDeltaY += event.scrollingDeltaY
+            swipeDirectionInverted = event.isDirectionInvertedFromDevice
+            return true
+        case .ended, .cancelled:
+            guard isTrackingSwipe else { return false }
+            isTrackingSwipe = false
+            let vec = PillPositionEngine.screenSpaceVector(
+                scrollingDeltaX: swipeDeltaX,
+                scrollingDeltaY: swipeDeltaY,
+                isDirectionInvertedFromDevice: swipeDirectionInverted
+            )
+            swipeDeltaX = 0
+            swipeDeltaY = 0
+            if event.phase == .ended,
+               let target = PillPositionEngine.nextPosition(from: model.dockPosition, swipeVector: vec) {
+                dock(to: target, animated: true)
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
+    public func dock(to position: PillDockPosition, animated: Bool = true) {
+        model.dockPosition = position
+        currentPlacement = .docked(position)
+        resizeForCurrentPlacement(animated: animated)
+        savePlacement(currentPlacement)
+        WingsuitLog.ui.debug("Docked pill to \(position.rawValue, privacy: .public)")
     }
 
     public func toggleVisibility() {
@@ -348,18 +604,17 @@ public final class FloatingPillPanel: NSPanel {
             positionForCurrentScreen()
             orderFrontRegardless()
         }
-        if model.isCompact {
-            model.isCompact = false
-            resizeToCurrentStyle()
-        }
         model.isInputFocused = true
+        resizeForCurrentPlacement(animated: true)
         makeKey()
     }
 
     public func resignKeyFocus() {
+        guard model.isInputFocused else { return }
         model.isInputFocused = false
         makeFirstResponder(nil)
         resignKey()
+        resizeForCurrentPlacement(animated: true)
     }
 
     public func setScreenshareVisible(_ visible: Bool) {
@@ -386,6 +641,8 @@ public final class FloatingPillPanel: NSPanel {
                     self.toggleVisibility()
                 case .toggleInputFocusRequested:
                     self.focusHybridInput()
+                case .dockPill(let position):
+                    self.dock(to: position, animated: true)
                 default:
                     break
                 }
@@ -397,59 +654,118 @@ public final class FloatingPillPanel: NSPanel {
         model.activeMode = mode
         model.isCompact = (mode.hud.pillStyle == "compact_status" || mode.hud.pillStyle == "minimal_stealth")
         setScreenshareVisible(mode.hud.visibleInScreenshare)
-        resizeToCurrentStyle()
+        resizeForCurrentPlacement(animated: false)
     }
 
-    private func resizeToCurrentStyle() {
-        let width = model.isCompact
-            ? model.tokens.geometry.floatingPill.widthCompactPt
-            : model.tokens.geometry.floatingPill.widthDefaultPt
-        let height = model.tokens.geometry.floatingPill.heightPt
-        var nextFrame = frame
-        let centerX = nextFrame.midX
-        nextFrame.size = NSSize(width: width, height: height)
-        nextFrame.origin.x = centerX - width / 2.0
+    private func resizeForCurrentPlacement(animated: Bool) {
+        guard let screen = self.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let targetSize = PillPositionEngine.size(
+            for: model.dockPosition,
+            isCompact: model.isCompact,
+            isInputFocused: model.isInputFocused,
+            tokens: model.tokens
+        )
+
+        let nextFrame: NSRect
+        if let dock = model.dockPosition {
+            let margin = model.tokens.geometry.floatingPill.topScreenOffsetPt
+            nextFrame = PillPositionEngine.frame(for: dock, in: screen.visibleFrame, size: targetSize, edgeMargin: margin)
+        } else {
+            let centerX = frame.midX
+            let centerY = frame.midY
+            let raw = NSRect(
+                x: centerX - targetSize.width / 2.0,
+                y: centerY - targetSize.height / 2.0,
+                width: targetSize.width,
+                height: targetSize.height
+            )
+            nextFrame = PillPositionEngine.clampFrame(raw, to: screen.visibleFrame)
+        }
+
         isRestoringPosition = true
-        setFrame(nextFrame, display: true)
-        isRestoringPosition = false
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                self.animator().setFrame(nextFrame, display: true)
+            } completionHandler: { [weak self] in
+                Task { @MainActor in
+                    self?.isRestoringPosition = false
+                }
+            }
+        } else {
+            setFrame(nextFrame, display: true)
+            isRestoringPosition = false
+        }
     }
 
     private func positionForCurrentScreen() {
         guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
-        let key = positionDefaultsKey(for: screen)
         isRestoringPosition = true
         defer { isRestoringPosition = false }
 
-        if let saved = UserDefaults.standard.string(forKey: key) {
-            let point = NSPointFromString(saved)
-            let width = model.isCompact
-                ? model.tokens.geometry.floatingPill.widthCompactPt
-                : model.tokens.geometry.floatingPill.widthDefaultPt
-            let height = model.tokens.geometry.floatingPill.heightPt
-            let candidate = NSRect(origin: point, size: NSSize(width: width, height: height))
-            if screen.visibleFrame.intersects(candidate) {
-                setFrame(candidate, display: true)
+        if let data = UserDefaults.standard.data(forKey: placementDefaultsKey(for: screen)),
+           let saved = try? JSONDecoder().decode(PillPlacement.self, from: data) {
+            currentPlacement = saved
+            switch saved {
+            case .docked(let dock):
+                model.dockPosition = dock
+                let targetSize = PillPositionEngine.size(
+                    for: dock,
+                    isCompact: model.isCompact,
+                    isInputFocused: model.isInputFocused,
+                    tokens: model.tokens
+                )
+                let rect = PillPositionEngine.frame(
+                    for: dock,
+                    in: screen.visibleFrame,
+                    size: targetSize,
+                    edgeMargin: model.tokens.geometry.floatingPill.topScreenOffsetPt
+                )
+                setFrame(rect, display: true)
                 return
+            case .freeform(let x, let y):
+                model.dockPosition = nil
+                let targetSize = PillPositionEngine.size(
+                    for: nil,
+                    isCompact: model.isCompact,
+                    isInputFocused: model.isInputFocused,
+                    tokens: model.tokens
+                )
+                let candidate = NSRect(x: x, y: y, width: targetSize.width, height: targetSize.height)
+                if screen.visibleFrame.intersects(candidate) {
+                    setFrame(PillPositionEngine.clampFrame(candidate, to: screen.visibleFrame), display: true)
+                    return
+                }
             }
         }
 
-        let width = model.isCompact
-            ? model.tokens.geometry.floatingPill.widthCompactPt
-            : model.tokens.geometry.floatingPill.widthDefaultPt
-        let height = model.tokens.geometry.floatingPill.heightPt
-        let x = screen.visibleFrame.midX - width / 2.0
-        let y = screen.visibleFrame.maxY - model.tokens.geometry.floatingPill.topScreenOffsetPt - height
-        setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
+        currentPlacement = .docked(.topCenter)
+        model.dockPosition = .topCenter
+        let targetSize = PillPositionEngine.size(
+            for: .topCenter,
+            isCompact: model.isCompact,
+            isInputFocused: model.isInputFocused,
+            tokens: model.tokens
+        )
+        let defaultRect = PillPositionEngine.frame(
+            for: .topCenter,
+            in: screen.visibleFrame,
+            size: targetSize,
+            edgeMargin: model.tokens.geometry.floatingPill.topScreenOffsetPt
+        )
+        setFrame(defaultRect, display: true)
     }
 
-    @objc private func windowDidMoveNotification() {
-        guard !isRestoringPosition, let screen = self.screen ?? NSScreen.main else { return }
-        let key = positionDefaultsKey(for: screen)
-        UserDefaults.standard.set(NSStringFromPoint(frame.origin), forKey: key)
+    private func savePlacement(_ placement: PillPlacement) {
+        guard let screen = self.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        if let data = try? JSONEncoder().encode(placement) {
+            UserDefaults.standard.set(data, forKey: placementDefaultsKey(for: screen))
+        }
     }
 
-    private func positionDefaultsKey(for screen: NSScreen) -> String {
+    private func placementDefaultsKey(for screen: NSScreen) -> String {
         let number = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue ?? 0
-        return "wingsuit.pillOrigin.display.\(number)"
+        return "wingsuit.pillPlacement.display.\(number)"
     }
 }

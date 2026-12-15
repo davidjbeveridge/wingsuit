@@ -108,4 +108,46 @@ struct CursorArbitrationTests {
         #expect(arbitrator.isAborted() == true)
         #expect(arbitrator.currentOwner() == .idle)
     }
+
+    @Test("Repeated untagged mouse moves while already yielded do not spam EventBus")
+    func deduplicatesHumanYieldEvents() async throws {
+        let bus = EventBus()
+        let store = RuntimeStateStore()
+        let arbitrator = CursorArbitrator(eventBus: bus, stateStore: store)
+        let config = SharedCursorConfig(enabled: true)
+
+        let stream = bus.subscribe()
+        _ = arbitrator.beginAgentControl()
+
+        let t0 = Date()
+        for i in 0..<50 {
+            arbitrator.handleIncomingEvent(
+                kind: .mouseMoved,
+                userData: 0,
+                timestamp: t0.addingTimeInterval(Double(i) * 0.008),
+                config: config
+            )
+        }
+
+        var yieldStatusCount = 0
+        var iterator = stream.makeAsyncIterator()
+        // Drain published events synchronously via a small timeout task
+        let countTask = Task { () -> Int in
+            var count = 0
+            while let event = await iterator.next() {
+                if case .hudStatusChanged(.humanYield) = event {
+                    count += 1
+                }
+                if count >= 1 {
+                    // Yield briefly to confirm no additional humanYield events queued
+                    try? await Task.sleep(for: .milliseconds(30))
+                    break
+                }
+            }
+            return count
+        }
+
+        yieldStatusCount = await countTask.value
+        #expect(yieldStatusCount == 1)
+    }
 }

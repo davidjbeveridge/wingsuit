@@ -5,13 +5,14 @@ import WingsuitCore
 import WingsuitSensors
 
 @MainActor
-public final class StatusBarController: NSObject {
+public final class StatusBarController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
     private let modeManager: ModeManager
     private let eventBus: EventBus
     private let onTogglePill: @MainActor () -> Void
     private let onToggleScreenshareVisibility: @MainActor () -> Void
     private let onOpenSettings: @MainActor (SettingsTab) -> Void
+    private let rootMenu = NSMenu()
 
     private var currentStatus: HUDStatus = .idle
     private var currentModes: [ModeManifest] = []
@@ -46,13 +47,19 @@ public final class StatusBarController: NSObject {
         self.activeMode = modeManager.activeMode()
         self.visibleInScreenshare = activeMode?.hud.visibleInScreenshare ?? false
 
+        rootMenu.delegate = self
+        statusItem.menu = rootMenu
+
         updateIcon()
-        rebuildMenu()
         startListening()
     }
 
     deinit {
         eventTask?.cancel()
+    }
+
+    public func menuWillOpen(_ menu: NSMenu) {
+        rebuildMenu()
     }
 
     private func startListening() {
@@ -62,20 +69,19 @@ public final class StatusBarController: NSObject {
                 guard let self else { break }
                 switch event {
                 case .hudStatusChanged(let status):
-                    self.currentStatus = status
-                    self.updateIcon()
-                    self.rebuildMenu()
+                    if self.currentStatus != status {
+                        self.currentStatus = status
+                        self.updateIcon()
+                    }
                 case .modeChanged(let mode):
                     self.activeMode = mode
                     self.visibleInScreenshare = mode.hud.visibleInScreenshare
-                    self.rebuildMenu()
+                    self.updateIcon()
                 case .modesReloaded(let modes):
                     self.currentModes = modes
                     self.activeMode = self.modeManager.activeMode()
-                    self.rebuildMenu()
                 case .screenshareVisibilityChanged(let visible):
                     self.visibleInScreenshare = visible
-                    self.rebuildMenu()
                 default:
                     break
                 }
@@ -97,66 +103,82 @@ public final class StatusBarController: NSObject {
     }
 
     public func rebuildMenu() {
-        let menu = NSMenu()
+        rootMenu.removeAllItems()
 
         let headerTitle = "Wingsuit · \(activeMode?.name ?? "No Mode")"
         let headerItem = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
         headerItem.isEnabled = false
-        menu.addItem(headerItem)
+        rootMenu.addItem(headerItem)
 
         let statusLine = NSMenuItem(title: "State: \(currentStatus.rawValue.uppercased())", action: nil, keyEquivalent: "")
         statusLine.isEnabled = false
-        menu.addItem(statusLine)
+        rootMenu.addItem(statusLine)
 
-        menu.addItem(.separator())
+        rootMenu.addItem(.separator())
 
         let modesHeader = NSMenuItem(title: "Switch Mode", action: nil, keyEquivalent: "")
         modesHeader.isEnabled = false
-        menu.addItem(modesHeader)
+        rootMenu.addItem(modesHeader)
 
         for mode in currentModes {
             let item = NSMenuItem(title: "  \(mode.name) (\(mode.id))", action: #selector(selectMode(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = mode.id
             item.state = (mode.id == activeMode?.id) ? .on : .off
-            menu.addItem(item)
+            rootMenu.addItem(item)
         }
 
-        menu.addItem(.separator())
+        rootMenu.addItem(.separator())
 
         let pillItem = NSMenuItem(title: "Toggle Floating Pill (⌃Space)", action: #selector(togglePillAction), keyEquivalent: "")
         pillItem.target = self
-        menu.addItem(pillItem)
+        rootMenu.addItem(pillItem)
+
+        // 8-Position Pill Docking Submenu
+        let dockMenu = NSMenu()
+        for pos in PillDockPosition.allCases {
+            let posItem = NSMenuItem(title: pos.displayName, action: #selector(dockPillPosition(_:)), keyEquivalent: "")
+            posItem.target = self
+            posItem.representedObject = pos.rawValue
+            dockMenu.addItem(posItem)
+        }
+        let dockParent = NSMenuItem(title: "Pill Position (or Two-Finger Swipe)", action: nil, keyEquivalent: "")
+        dockParent.submenu = dockMenu
+        rootMenu.addItem(dockParent)
 
         let shareTitle = visibleInScreenshare ? "Screen-Share Privacy: Visible (.readOnly)" : "Screen-Share Privacy: Hidden (.none)"
         let shareItem = NSMenuItem(title: shareTitle, action: #selector(toggleScreenshareAction), keyEquivalent: "")
         shareItem.target = self
         shareItem.state = visibleInScreenshare ? .off : .on
-        menu.addItem(shareItem)
+        rootMenu.addItem(shareItem)
 
         let openModesItem = NSMenuItem(title: "Open Modes Folder (~/.config/wingsuit/modes)", action: #selector(openModesDirectory), keyEquivalent: "")
         openModesItem.target = self
-        menu.addItem(openModesItem)
+        rootMenu.addItem(openModesItem)
 
-        menu.addItem(.separator())
+        rootMenu.addItem(.separator())
 
         let settingsItem = NSMenuItem(title: "Settings & Configuration…", action: #selector(openProvidersSettings), keyEquivalent: ",")
         settingsItem.target = self
-        menu.addItem(settingsItem)
+        rootMenu.addItem(settingsItem)
 
         let providersItem = NSMenuItem(title: "  Providers & Models…", action: #selector(openProvidersSettings), keyEquivalent: "")
         providersItem.target = self
-        menu.addItem(providersItem)
+        rootMenu.addItem(providersItem)
 
         let modesEditorItem = NSMenuItem(title: "  Mode Editor…", action: #selector(openModeEditorSettings), keyEquivalent: "")
         modesEditorItem.target = self
-        menu.addItem(modesEditorItem)
+        rootMenu.addItem(modesEditorItem)
 
         let mcpItem = NSMenuItem(title: "  MCP & Local Agents…", action: #selector(openMCPSettings), keyEquivalent: "")
         mcpItem.target = self
-        menu.addItem(mcpItem)
+        rootMenu.addItem(mcpItem)
 
-        menu.addItem(.separator())
+        let logsItem = NSMenuItem(title: "  Diagnostics & Logs…", action: #selector(openDiagnosticsSettings), keyEquivalent: "")
+        logsItem.target = self
+        rootMenu.addItem(logsItem)
+
+        rootMenu.addItem(.separator())
 
         // TCC Permission Diagnostics Submenu
         let tccMenu = NSMenu()
@@ -196,19 +218,39 @@ public final class StatusBarController: NSObject {
 
         let tccParent = NSMenuItem(title: "TCC Permissions", action: nil, keyEquivalent: "")
         tccParent.submenu = tccMenu
-        menu.addItem(tccParent)
+        rootMenu.addItem(tccParent)
+
+        // Diagnostics & Unified Logs Submenu
+        let diagMenu = NSMenu()
+        let viewLogsItem = NSMenuItem(title: "View Logs in Settings…", action: #selector(openDiagnosticsSettings), keyEquivalent: "")
+        viewLogsItem.target = self
+        diagMenu.addItem(viewLogsItem)
+
+        let consoleItem = NSMenuItem(title: "Open Console.app", action: #selector(openConsoleApp), keyEquivalent: "")
+        consoleItem.target = self
+        diagMenu.addItem(consoleItem)
+
+        let copyStreamItem = NSMenuItem(title: "Copy `log stream` Command", action: #selector(copyLogStreamCommand), keyEquivalent: "")
+        copyStreamItem.target = self
+        diagMenu.addItem(copyStreamItem)
+
+        let exportLogItem = NSMenuItem(title: "Export Diagnostic Log…", action: #selector(exportDiagnosticLog), keyEquivalent: "")
+        exportLogItem.target = self
+        diagMenu.addItem(exportLogItem)
+
+        let diagParent = NSMenuItem(title: "Diagnostics & Unified Logs", action: nil, keyEquivalent: "")
+        diagParent.submenu = diagMenu
+        rootMenu.addItem(diagParent)
 
         let rpcItem = NSMenuItem(title: "Extension RPC: 127.0.0.1:\(WingsuitConfig.extensionServerPort)", action: nil, keyEquivalent: "")
         rpcItem.isEnabled = false
-        menu.addItem(rpcItem)
+        rootMenu.addItem(rpcItem)
 
-        menu.addItem(.separator())
+        rootMenu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "Quit Wingsuit", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
-        menu.addItem(quitItem)
-
-        statusItem.menu = menu
+        rootMenu.addItem(quitItem)
     }
 
     @objc private func selectMode(_ sender: NSMenuItem) {
@@ -218,6 +260,12 @@ public final class StatusBarController: NSObject {
 
     @objc private func togglePillAction() {
         onTogglePill()
+    }
+
+    @objc private func dockPillPosition(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let pos = PillDockPosition(rawValue: raw) else { return }
+        eventBus.publish(.dockPill(pos))
     }
 
     @objc private func toggleScreenshareAction() {
@@ -241,12 +289,34 @@ public final class StatusBarController: NSObject {
         onOpenSettings(.mcp)
     }
 
+    @objc private func openDiagnosticsSettings() {
+        onOpenSettings(.diagnostics)
+    }
+
+    @objc private func openConsoleApp() {
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Console.app"))
+    }
+
+    @objc private func copyLogStreamCommand() {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(WingsuitLog.logStreamCommand, forType: .string)
+    }
+
+    @objc private func exportDiagnosticLog() {
+        do {
+            let url = try WingsuitDiagnostics.exportLogsToFile()
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } catch {
+            WingsuitLog.ui.error("Failed to export diagnostic log: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
     @objc private func requestAccessibility() {
         _ = SemanticMapEngine.isAccessibilityTrusted(prompt: true)
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
-        rebuildMenu()
     }
 
     @objc private func requestScreenRecording() {
@@ -254,15 +324,10 @@ public final class StatusBarController: NSObject {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
         }
-        rebuildMenu()
     }
 
     @objc private func requestMicrophone() {
-        AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
-            Task { @MainActor in
-                self?.rebuildMenu()
-            }
-        }
+        AVCaptureDevice.requestAccess(for: .audio) { _ in }
     }
 
     @objc private func quitApp() {
