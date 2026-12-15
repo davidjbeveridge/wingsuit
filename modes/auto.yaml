@@ -15,8 +15,8 @@ trigger:
     abort: "stop now"
   speculative_execution:
     enabled: true
-    partial_debounce_ms: 250
-    allowed_speculative_tools: ["ui.hover", "hud.highlight_node", "app.focus"]
+    partial_debounce_ms: 80
+    allowed_speculative_tools: ["ui.hover", "hud.highlight_node"]
 
 sensors:
   audio:

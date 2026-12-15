@@ -19,19 +19,31 @@ public struct DesktopContext: Codable, Sendable, Equatable {
     public let frontmostAppName: String?
     public let frontmostBundleId: String?
     public let runningApps: [RunningAppInfo]
+    public let defaultBrowserName: String?
+    public let defaultBrowserBundleId: String?
+    public let defaultMailAppName: String?
+    public let previousApp: RunningAppInfo?
 
     public init(
         frontmostAppName: String? = nil,
         frontmostBundleId: String? = nil,
-        runningApps: [RunningAppInfo] = []
+        runningApps: [RunningAppInfo] = [],
+        defaultBrowserName: String? = nil,
+        defaultBrowserBundleId: String? = nil,
+        defaultMailAppName: String? = nil,
+        previousApp: RunningAppInfo? = nil
     ) {
         self.frontmostAppName = frontmostAppName
         self.frontmostBundleId = frontmostBundleId
         self.runningApps = runningApps
+        self.defaultBrowserName = defaultBrowserName
+        self.defaultBrowserBundleId = defaultBrowserBundleId
+        self.defaultMailAppName = defaultMailAppName
+        self.previousApp = previousApp
     }
 
     @MainActor
-    public static func capture() -> DesktopContext {
+    public static func capture(previousApp: RunningAppInfo? = nil) -> DesktopContext {
         let workspace = NSWorkspace.shared
         let front = workspace.frontmostApplication
         var seenPids = Set<Int32>()
@@ -54,10 +66,23 @@ public struct DesktopContext: Codable, Sendable, Equatable {
         }
 
         apps.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+
+        let defaultBrowserURL = URL(string: "https://example.com").flatMap { workspace.urlForApplication(toOpen: $0) }
+        let defaultBrowserBundle = defaultBrowserURL.flatMap { Bundle(url: $0) }
+        let defaultBrowserBundleId = defaultBrowserBundle?.bundleIdentifier
+        let defaultBrowserName = defaultBrowserURL?.deletingPathExtension().lastPathComponent
+
+        let defaultMailURL = URL(string: "mailto:example@example.com").flatMap { workspace.urlForApplication(toOpen: $0) }
+        let defaultMailAppName = defaultMailURL?.deletingPathExtension().lastPathComponent
+
         return DesktopContext(
             frontmostAppName: front?.localizedName,
             frontmostBundleId: front?.bundleIdentifier,
-            runningApps: apps
+            runningApps: apps,
+            defaultBrowserName: defaultBrowserName,
+            defaultBrowserBundleId: defaultBrowserBundleId,
+            defaultMailAppName: defaultMailAppName,
+            previousApp: previousApp
         )
     }
 
@@ -103,9 +128,28 @@ public struct DesktopContext: Codable, Sendable, Equatable {
         return value.trimmingCharacters(in: CharacterSet(charactersIn: ".!?\"' "))
     }
 
+    public static func phoneticNormalizeAppQuery(_ raw: String) -> String {
+        let normalized = normalizeAppQuery(raw).lowercased()
+        let compact = normalized.components(separatedBy: .whitespacesAndNewlines).joined()
+        switch compact {
+        case "eyeterm", "iturn", "eyeturn", "hiterm", "eterm", "item2":
+            return "iTerm2"
+        case "vivelle", "vivaldy", "vivalde", "bivaldi", "vivaldi":
+            return "Vivaldi"
+        case "excode", "xcode":
+            return "Xcode"
+        case "vscode", "beecode":
+            return "Visual Studio Code"
+        case "cursor", "curser":
+            return "Cursor"
+        default:
+            return normalizeAppQuery(raw)
+        }
+    }
+
     public static func aliasCandidates(for normalizedLower: String) -> [String] {
         switch normalizedLower {
-        case "browser", "web browser":
+        case "browser", "web browser", "default browser":
             return ["Vivaldi", "Arc", "Safari", "Google Chrome", "Brave Browser", "Firefox", "Orion", "Zen", "Microsoft Edge"]
         case "terminal", "shell", "console":
             return ["iTerm2", "Ghostty", "Warp", "Kitty", "Alacritty", "WezTerm", "Terminal"]
@@ -113,7 +157,7 @@ public struct DesktopContext: Codable, Sendable, Equatable {
             return ["Cursor", "Visual Studio Code", "Zed", "Xcode", "Windsurf"]
         case "notes":
             return ["Obsidian", "Notes", "Notion", "Bear"]
-        case "mail", "email":
+        case "mail", "email", "default mail":
             return ["Mail", "Mimestream", "Spark"]
         case "messages", "chat":
             return ["Messages", "Slack", "Discord", "Microsoft Teams"]
@@ -131,9 +175,26 @@ public struct DesktopContext: Codable, Sendable, Equatable {
     }
 
     public func resolveRunningApp(matching query: String) -> RunningAppInfo? {
-        let normalized = Self.normalizeAppQuery(query)
+        let normalized = Self.phoneticNormalizeAppQuery(query)
         guard !normalized.isEmpty else { return nil }
         let lower = normalized.lowercased()
+
+        // Default browser / default mail awareness first
+        if ["browser", "web browser", "default browser"].contains(lower) {
+            if let defId = defaultBrowserBundleId?.lowercased(),
+               let match = runningApps.first(where: { $0.bundleId?.lowercased() == defId }) {
+                return match
+            }
+            if let defName = defaultBrowserName?.lowercased(),
+               let match = runningApps.first(where: { $0.name.lowercased() == defName }) {
+                return match
+            }
+        }
+        if ["mail", "email", "default mail"].contains(lower), let defMail = defaultMailAppName?.lowercased() {
+            if let match = runningApps.first(where: { $0.name.lowercased() == defMail }) {
+                return match
+            }
+        }
 
         // 1. Exact match on name or bundle identifier
         if let exact = runningApps.first(where: {
@@ -165,13 +226,43 @@ public struct DesktopContext: Codable, Sendable, Equatable {
             }
         }
 
+        // 4. Space-collapsed & bounded Levenshtein fuzzy reconciliation
+        let compactQuery = lower.components(separatedBy: .whitespacesAndNewlines).joined()
+        let maxEdits = compactQuery.count >= 5 ? 2 : (compactQuery.count == 4 ? 1 : 0)
+        if maxEdits > 0 {
+            var bestMatch: (app: RunningAppInfo, distance: Int)?
+            for app in runningApps {
+                let compactName = app.name.lowercased().components(separatedBy: .whitespacesAndNewlines).joined()
+                let dist = Self.levenshteinDistance(compactQuery, compactName)
+                if dist <= maxEdits {
+                    if bestMatch == nil || dist < bestMatch!.distance {
+                        bestMatch = (app, dist)
+                    }
+                }
+            }
+            if let bestMatch {
+                return bestMatch.app
+            }
+        }
+
         return nil
     }
 
     public static func findInstalledAppURL(matching query: String) -> URL? {
-        let normalized = normalizeAppQuery(query)
+        let normalized = phoneticNormalizeAppQuery(query)
         guard !normalized.isEmpty else { return nil }
         let lower = normalized.lowercased()
+
+        if ["browser", "web browser", "default browser"].contains(lower),
+           let httpsURL = URL(string: "https://example.com"),
+           let defBrowserURL = NSWorkspace.shared.urlForApplication(toOpen: httpsURL) {
+            return defBrowserURL
+        }
+        if ["mail", "email", "default mail"].contains(lower),
+           let mailtoURL = URL(string: "mailto:example@example.com"),
+           let defMailURL = NSWorkspace.shared.urlForApplication(toOpen: mailtoURL) {
+            return defMailURL
+        }
 
         if lower.contains("."), let byBundle = NSWorkspace.shared.urlForApplication(withBundleIdentifier: normalized) {
             return byBundle
@@ -229,19 +320,66 @@ public struct DesktopContext: Codable, Sendable, Equatable {
             }
         }
 
+        // 4. Bounded Levenshtein fuzzy match on space-collapsed stem
+        let compactQuery = lower.components(separatedBy: .whitespacesAndNewlines).joined()
+        let maxEdits = compactQuery.count >= 5 ? 2 : (compactQuery.count == 4 ? 1 : 0)
+        if maxEdits > 0 {
+            var bestMatch: (url: URL, distance: Int)?
+            for item in discoveredApps {
+                let compactStem = item.stemLower.components(separatedBy: .whitespacesAndNewlines).joined()
+                let dist = levenshteinDistance(compactQuery, compactStem)
+                if dist <= maxEdits {
+                    if bestMatch == nil || dist < bestMatch!.distance {
+                        bestMatch = (item.url, dist)
+                    }
+                }
+            }
+            if let bestMatch {
+                return bestMatch.url
+            }
+        }
+
         return nil
     }
 
     public func promptSummary(maxRunningApps: Int = 20) -> String {
         let frontName = frontmostAppName ?? "Unknown"
-        let frontLine: String
+        var lines: [String] = []
         if let frontmostBundleId, !frontmostBundleId.isEmpty {
-            frontLine = "Frontmost: \(frontName) (\(frontmostBundleId))"
+            lines.append("Frontmost: \(frontName) (\(frontmostBundleId))")
         } else {
-            frontLine = "Frontmost: \(frontName)"
+            lines.append("Frontmost: \(frontName)")
+        }
+        if let previousApp {
+            lines.append("Previous App: \(previousApp.name)")
+        }
+        if let defaultBrowserName, !defaultBrowserName.isEmpty {
+            lines.append("Default Browser: \(defaultBrowserName)")
         }
         let openNames = runningApps.prefix(maxRunningApps).map(\.name)
-        let openLine = openNames.isEmpty ? "Open Apps: none" : "Open Apps: \(openNames.joined(separator: ", "))"
-        return "\(frontLine)\n\(openLine)"
+        lines.append(openNames.isEmpty ? "Open Apps: none" : "Open Apps: \(openNames.joined(separator: ", "))")
+        return lines.joined(separator: "\n")
+    }
+
+    static func levenshteinDistance(_ lhs: String, _ rhs: String) -> Int {
+        let a = Array(lhs)
+        let b = Array(rhs)
+        if a.isEmpty { return b.count }
+        if b.isEmpty { return a.count }
+        var prev = Array(0...b.count)
+        var curr = Array(repeating: 0, count: b.count + 1)
+        for i in 1...a.count {
+            curr[0] = i
+            for j in 1...b.count {
+                let cost = a[i - 1] == b[j - 1] ? 0 : 1
+                curr[j] = min(
+                    prev[j] + 1,
+                    curr[j - 1] + 1,
+                    prev[j - 1] + cost
+                )
+            }
+            prev = curr
+        }
+        return prev[b.count]
     }
 }

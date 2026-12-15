@@ -444,6 +444,7 @@ public struct SemanticNode: Codable, Sendable, Equatable, Identifiable {
     public let identifier: String?
     public let enabled: Bool
     public let focused: Bool
+    public let tabIndex: Int?
     public let bounds: SemanticRect
     public let normalizedBounds: SemanticRect
 
@@ -457,6 +458,7 @@ public struct SemanticNode: Codable, Sendable, Equatable, Identifiable {
         identifier: String? = nil,
         enabled: Bool = true,
         focused: Bool = false,
+        tabIndex: Int? = nil,
         bounds: SemanticRect,
         normalizedBounds: SemanticRect
     ) {
@@ -469,6 +471,7 @@ public struct SemanticNode: Codable, Sendable, Equatable, Identifiable {
         self.identifier = identifier
         self.enabled = enabled
         self.focused = focused
+        self.tabIndex = tabIndex
         self.bounds = bounds
         self.normalizedBounds = normalizedBounds
     }

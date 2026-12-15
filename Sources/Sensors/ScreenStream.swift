@@ -1,3 +1,4 @@
+import CoreAudio
 import CoreGraphics
 import CoreMedia
 import Foundation
@@ -27,13 +28,38 @@ public enum ScreenStreamError: Error, LocalizedError, Sendable {
 private final class DirtyRectStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     private let eventBus: EventBus
     private let displayBounds: SemanticRect
+    private let onSystemAudioLevel: (@Sendable (Float) -> Void)?
+    private let audioThrottle = OSAllocatedUnfairLock<Date>(initialState: .distantPast)
 
-    init(eventBus: EventBus, displayBounds: SemanticRect) {
+    init(
+        eventBus: EventBus,
+        displayBounds: SemanticRect,
+        onSystemAudioLevel: (@Sendable (Float) -> Void)?
+    ) {
         self.eventBus = eventBus
         self.displayBounds = displayBounds
+        self.onSystemAudioLevel = onSystemAudioLevel
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        if type == .audio {
+            guard CMSampleBufferDataIsReady(sampleBuffer),
+                  CMSampleBufferGetNumSamples(sampleBuffer) > 0,
+                  let rms = Self.computeAudioRMS(from: sampleBuffer) else {
+                return
+            }
+            let now = Date()
+            let shouldEmit = audioThrottle.withLock { last -> Bool in
+                guard now.timeIntervalSince(last) >= 0.03 else { return false }
+                last = now
+                return true
+            }
+            if shouldEmit {
+                onSystemAudioLevel?(rms)
+            }
+            return
+        }
+
         guard type == .screen else { return }
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let first = attachments.first,
@@ -55,13 +81,84 @@ private final class DirtyRectStreamOutput: NSObject, SCStreamOutput, @unchecked 
             eventBus.publish(.dirtyRectsDetected(rects: rects, displayBounds: displayBounds))
         }
     }
+
+    private static func computeAudioRMS(from sampleBuffer: CMSampleBuffer) -> Float? {
+        guard let fmt = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmt) else {
+            return nil
+        }
+        let asbd = asbdPtr.pointee
+        var neededSize = 0
+        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &neededSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: 0,
+            blockBufferOut: nil
+        )
+        guard neededSize > 0 else { return nil }
+
+        let rawPtr = UnsafeMutableRawPointer.allocate(
+            byteCount: neededSize,
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { rawPtr.deallocate() }
+        let ablPtr = rawPtr.assumingMemoryBound(to: AudioBufferList.self)
+        var blockBuffer: CMBlockBuffer?
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: neededSize,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr else { return nil }
+
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        let isFloat32 = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0 && asbd.mBitsPerChannel == 32
+        let isInt16 = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0 && asbd.mBitsPerChannel == 16
+        guard isFloat32 || isInt16 else { return nil }
+
+        var sumSquares: Float = 0
+        var totalSamples = 0
+        for buffer in buffers {
+            guard let mData = buffer.mData else { continue }
+            if isFloat32 {
+                let count = min(Int(buffer.mDataByteSize) / MemoryLayout<Float32>.size, 2048)
+                let ptr = mData.assumingMemoryBound(to: Float32.self)
+                for i in 0..<count {
+                    let s = ptr[i]
+                    sumSquares += s * s
+                }
+                totalSamples += count
+            } else if isInt16 {
+                let count = min(Int(buffer.mDataByteSize) / MemoryLayout<Int16>.size, 2048)
+                let ptr = mData.assumingMemoryBound(to: Int16.self)
+                for i in 0..<count {
+                    let s = Float(ptr[i]) / Float(Int16.max)
+                    sumSquares += s * s
+                }
+                totalSamples += count
+            }
+        }
+        guard totalSamples > 0 else { return nil }
+        let rms = sqrt(sumSquares / Float(totalSamples))
+        return min(1.0, max(0.0, rms * 10.0))
+    }
 }
 
-/// Manages ScreenCaptureKit dirty-rect delta monitoring (`SCStream`) and on-demand PNG snapshot capture.
+/// Manages ScreenCaptureKit dirty-rect & system audio monitoring (`SCStream`) and on-demand PNG snapshot capture.
 public final class ScreenStream: @unchecked Sendable {
     private struct State: @unchecked Sendable {
         var stream: SCStream?
         var output: DirtyRectStreamOutput?
+        var onSystemAudioLevel: (@Sendable (Float) -> Void)?
     }
 
     private struct StreamBox: @unchecked Sendable {
@@ -71,6 +168,7 @@ public final class ScreenStream: @unchecked Sendable {
     private let eventBus: EventBus
     private let lock = OSAllocatedUnfairLock(initialState: State())
     private let captureQueue = DispatchQueue(label: "com.wingsuit.screenstream", qos: .utility)
+    private let audioQueue = DispatchQueue(label: "com.wingsuit.screenstream.audio", qos: .userInitiated)
 
     public init(eventBus: EventBus) {
         self.eventBus = eventBus
@@ -78,6 +176,10 @@ public final class ScreenStream: @unchecked Sendable {
 
     deinit {
         stopDirtyRectStream()
+    }
+
+    public func setOnSystemAudioLevel(_ handler: (@Sendable (Float) -> Void)?) {
+        lock.withLock { $0.onSystemAudioLevel = handler }
     }
 
     public static func hasScreenCapturePermission() -> Bool {
@@ -108,16 +210,20 @@ public final class ScreenStream: @unchecked Sendable {
         config.height = display.height
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fpsCap)))
         config.showsCursor = false
-        config.capturesAudio = false
+        config.capturesAudio = true
+        config.excludesCurrentProcessAudio = true
 
+        let onAudio = lock.withLock { $0.onSystemAudioLevel }
         let stream = SCStream(filter: filter, configuration: config, delegate: nil)
         let output = DirtyRectStreamOutput(
             eventBus: eventBus,
-            displayBounds: SemanticRect(display.frame)
+            displayBounds: SemanticRect(display.frame),
+            onSystemAudioLevel: onAudio
         )
         try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: captureQueue)
+        try stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: audioQueue)
         try await stream.startCapture()
-        WingsuitLog.sensors.info("Started ScreenCaptureKit dirty-rect stream (fpsCap=\(fpsCap))")
+        WingsuitLog.sensors.info("Started ScreenCaptureKit dirty-rect + system-audio stream (fpsCap=\(fpsCap))")
 
         let previous = lock.withLock { state -> StreamBox in
             let old = state.stream

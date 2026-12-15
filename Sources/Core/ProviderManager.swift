@@ -1059,7 +1059,15 @@ public final class ProviderManager: @unchecked Sendable {
                 role: .system1,
                 baseURL: "http://127.0.0.1:8000/v1",
                 defaultModel: "Qwen3.5-4B-4bit",
-                availableModels: ["Qwen3.5-4B-4bit", "qwen2.5-3b-instruct-4bit", "Qwen3-4B-4bit"],
+                availableModels: [
+                    "Qwen3.5-4B-4bit",
+                    "mlx-community/LFM2.5-VL-1.6B-4bit",
+                    "mlx-community/LFM2.5-VL-3B-4bit",
+                    "mlx-community/UI-TARS-1.5-7B-4bit",
+                    "mlx-community/Qwen2.5-VL-3B-Instruct-4bit",
+                    "qwen2.5-3b-instruct-4bit",
+                    "Qwen3-4B-4bit"
+                ],
                 authMethod: .none,
                 capabilities: ProviderCapabilities(supportsStructuredOutputs: true, supportsVision: false, supportsStreaming: true),
                 timeoutMs: 5000,

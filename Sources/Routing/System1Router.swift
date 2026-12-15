@@ -11,9 +11,36 @@ public enum System1Decision: Sendable, Equatable {
 }
 
 private struct ChatCompletionRequest: Encodable {
+    enum MessageContent: Encodable {
+        case text(String)
+        case multimodal(text: String, jpegBase64: String)
+
+        func encode(to encoder: Encoder) throws {
+            switch self {
+            case .text(let s):
+                var container = encoder.singleValueContainer()
+                try container.encode(s)
+            case .multimodal(let text, let jpegBase64):
+                var container = encoder.unkeyedContainer()
+                let textPart: [String: JSONValue] = [
+                    "type": .string("text"),
+                    "text": .string(text)
+                ]
+                let imagePart: [String: JSONValue] = [
+                    "type": .string("image_url"),
+                    "image_url": .object([
+                        "url": .string("data:image/png;base64,\(jpegBase64)")
+                    ])
+                ]
+                try container.encode(textPart)
+                try container.encode(imagePart)
+            }
+        }
+    }
+
     struct Message: Encodable {
         let role: String
-        let content: String
+        let content: MessageContent
     }
 
     let model: String
@@ -98,67 +125,127 @@ public final class System1Router: @unchecked Sendable {
         task?.cancel()
     }
 
-    /// Phase A: 250ms debounced speculative tracking over pruned AX nodes.
+    /// Phase A: Fast deterministic predictive painting (<80ms) + debounced MLX fallback over pruned AX nodes.
     public func handlePartialTranscript(
         text: String,
         mode: ModeManifest,
         semanticMap: SemanticMap?,
+        desktopContext: DesktopContext? = nil,
+        onPredictivePreview: (@Sendable (String?) -> Void)? = nil,
         onSpeculativeStep: @escaping @Sendable (ActionStep) async -> Void
     ) {
-        guard let spec = mode.trigger.speculativeExecution,
-              spec.enabled,
-              !spec.allowedSpeculativeTools.isEmpty,
-              mode.routing.system1?.provider == "openai_compatible" else {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            onPredictivePreview?(nil)
             return
         }
 
-        let debounceMs = max(50, spec.partialDebounceMs)
+        let spec = mode.trigger.speculativeExecution
+        let specEnabled = spec?.enabled ?? true
+        let allowedSpec = spec?.allowedSpeculativeTools ?? ["hud.highlight_node", "ui.hover"]
+        guard specEnabled else { return }
+
         let task = Task { [weak self] in
+            // 60ms deterministic predictive paint (app target, tab, or AX element)
             do {
-                try await Task.sleep(for: .milliseconds(debounceMs))
+                try await Task.sleep(for: .milliseconds(60))
             } catch {
                 return
             }
             guard let self, !Task.isCancelled else { return }
 
-            // Phase A step 1: 0ms deterministic fuzzy match against pruned AX node titles
-            if let fuzzy = self.fuzzyMatchNode(utterance: text, semanticMap: semanticMap) {
-                let tool = spec.allowedSpeculativeTools.contains("hud.highlight_node")
-                    ? "hud.highlight_node"
-                    : (spec.allowedSpeculativeTools.first ?? "hud.highlight_node")
-
-                if fuzzy.score >= 0.80 {
-                    let directStep = ActionStep(
-                        tool: tool,
-                        nodeId: fuzzy.node.id,
-                        expectedBounds: fuzzy.node.bounds,
-                        arguments: ["label": .string("\(fuzzy.node.id) · \(fuzzy.node.displayName)")],
-                        isSpeculative: true
-                    )
+            if let det = self.deterministicAction(
+                for: trimmed,
+                semanticMap: semanticMap,
+                mode: mode,
+                desktopContext: desktopContext
+            ), case .toolCall(let detStep, _) = det {
+                if let nodeId = detStep.nodeId, let node = semanticMap?.node(id: nodeId) {
+                    let preview = "→ \(node.displayName)"
+                    onPredictivePreview?(preview)
+                    if allowedSpec.contains("hud.highlight_node") {
+                        let paintStep = ActionStep(
+                            tool: "hud.highlight_node",
+                            nodeId: node.id,
+                            expectedBounds: node.bounds,
+                            arguments: [
+                                "label": .string(preview),
+                                "ttl_seconds": .number(1.8)
+                            ],
+                            isSpeculative: true
+                        )
+                        self.stateStore.updateHUDStatus(.speculating)
+                        self.eventBus.publish(.hudStatusChanged(.speculating))
+                        await onSpeculativeStep(paintStep)
+                    }
+                    return
+                } else if detStep.tool == "app.focus" || detStep.tool == "app.launch",
+                          let appName = detStep.arguments["app"]?.stringValue {
+                    onPredictivePreview?("→ Focus \(appName)")
                     self.stateStore.updateHUDStatus(.speculating)
                     self.eventBus.publish(.hudStatusChanged(.speculating))
-                    await onSpeculativeStep(directStep)
+                    return
+                } else if detStep.tool == "ui.key_chord",
+                          let key = detStep.arguments["key"]?.stringValue {
+                    let preview = (1...9).map(String.init).contains(key) ? "→ Tab \(key)" : "→ Key \(key)"
+                    onPredictivePreview?(preview)
+                    return
+                }
+            }
+
+            if let fuzzy = self.fuzzyMatchNode(utterance: trimmed, semanticMap: semanticMap) {
+                if fuzzy.score >= 0.72 {
+                    let preview = "→ \(fuzzy.node.displayName)"
+                    onPredictivePreview?(preview)
+                    let tool = allowedSpec.contains("hud.highlight_node")
+                        ? "hud.highlight_node"
+                        : (allowedSpec.first ?? "hud.highlight_node")
+                    if allowedSpec.contains(tool) {
+                        let directStep = ActionStep(
+                            tool: tool,
+                            nodeId: fuzzy.node.id,
+                            expectedBounds: fuzzy.node.bounds,
+                            arguments: [
+                                "label": .string(preview),
+                                "ttl_seconds": .number(1.8)
+                            ],
+                            isSpeculative: true
+                        )
+                        self.stateStore.updateHUDStatus(.speculating)
+                        self.eventBus.publish(.hudStatusChanged(.speculating))
+                        await onSpeculativeStep(directStep)
+                    }
                     return
                 } else if fuzzy.score < 0.45 {
+                    onPredictivePreview?(nil)
                     return
                 }
             } else {
+                onPredictivePreview?(nil)
                 return
             }
 
-            // Phase A step 2: fuzzy score in 0.45...0.80 -> query System 1 MLX restricted to highlight/hover
+            // Fuzzy score in 0.45...0.72 -> optional MLX speculative lookup if configured
+            guard mode.routing.system1?.provider == "openai_compatible" else { return }
+            let extraDelay = max(0, (spec?.partialDebounceMs ?? 120) - 60)
+            if extraDelay > 0 {
+                try? await Task.sleep(for: .milliseconds(extraDelay))
+            }
+            guard !Task.isCancelled else { return }
+
             let decision = await self.route(
-                utterance: text,
+                utterance: trimmed,
                 kind: .command,
                 mode: mode,
                 semanticMap: semanticMap,
-                isSpeculative: true
+                isSpeculative: true,
+                desktopContext: desktopContext
             )
             guard !Task.isCancelled else { return }
 
             if case .toolCall(let step, let confidence) = decision,
                confidence >= 0.55,
-               spec.allowedSpeculativeTools.contains(step.tool) {
+               allowedSpec.contains(step.tool) {
                 self.stateStore.updateHUDStatus(.speculating)
                 self.eventBus.publish(.hudStatusChanged(.speculating))
                 let speculativeStep = ActionStep(
@@ -187,7 +274,8 @@ public final class System1Router: @unchecked Sendable {
         mode: ModeManifest,
         semanticMap: SemanticMap?,
         isSpeculative: Bool = false,
-        desktopContext: DesktopContext? = nil
+        desktopContext: DesktopContext? = nil,
+        screenshotJPEGData: Data? = nil
     ) async -> System1Decision {
         if !isSpeculative {
             cancelSpeculativeWork()
@@ -263,11 +351,19 @@ public final class System1Router: @unchecked Sendable {
             ? Self.system1ResponseSchema
             : nil
 
+        let supportsVision = (resolvedProfile?.capabilities.supportsVision ?? false) || modelName.lowercased().contains("-vl") || modelName.lowercased().contains("ui-tars")
+        let userMessage: ChatCompletionRequest.Message
+        if supportsVision, let screenshotJPEGData {
+            userMessage = .init(role: "user", content: .multimodal(text: userPrompt, jpegBase64: screenshotJPEGData.base64EncodedString()))
+        } else {
+            userMessage = .init(role: "user", content: .text(userPrompt))
+        }
+
         let bodyObj = ChatCompletionRequest(
             model: modelName,
             messages: [
-                .init(role: "system", content: systemPrompt),
-                .init(role: "user", content: userPrompt)
+                .init(role: "system", content: .text(systemPrompt)),
+                userMessage
             ],
             temperature: 0.0,
             maxTokens: 110,
@@ -327,6 +423,74 @@ public final class System1Router: @unchecked Sendable {
         }
     }
 
+    public static func stripConversationalLeadIn(_ raw: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let leadingFillers = [
+            "all right ", "alright ", "okay ", "ok ", "hey wingsuit ", "wingsuit ", "hey ",
+            "please ", "can you ", "could you ", "would you ", "will you ",
+            "let's go look at ", "lets go look at ", "let's look at ", "lets look at ",
+            "go look at ", "let's switch to ", "lets switch to ", "let's open ", "lets open ",
+            "take me to ", "pull up "
+        ]
+        var changed = true
+        while changed {
+            changed = false
+            let lower = value.lowercased()
+            for filler in leadingFillers where lower.hasPrefix(filler) {
+                value = String(value.dropFirst(filler.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                changed = true
+                break
+            }
+            if lower.hasPrefix("can iterm will you ") || lower.hasPrefix("can i term will you ") {
+                value = String(value.dropFirst(lower.hasPrefix("can iterm will you ") ? 19 : 20))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                changed = true
+            }
+        }
+
+        let trailingFillers = [" please", " thanks", " thank you", " now"]
+        changed = true
+        while changed {
+            changed = false
+            let lower = value.lowercased()
+            for filler in trailingFillers where lower.hasSuffix(filler) {
+                value = String(value.dropLast(filler.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                changed = true
+                break
+            }
+        }
+        return value.trimmingCharacters(in: CharacterSet(charactersIn: ".!? "))
+    }
+
+    public static func parseTabNumber(from lower: String) -> Int? {
+        let wordMap: [(token: String, num: Int)] = [
+            ("1", 1), ("one", 1), ("first", 1),
+            ("2", 2), ("two", 2), ("second", 2),
+            ("3", 3), ("three", 3), ("third", 3),
+            ("4", 4), ("four", 4), ("fourth", 4),
+            ("5", 5), ("five", 5), ("fifth", 5),
+            ("6", 6), ("six", 6), ("sixth", 6),
+            ("7", 7), ("seven", 7), ("seventh", 7),
+            ("8", 8), ("eight", 8), ("eighth", 8),
+            ("9", 9), ("nine", 9), ("ninth", 9)
+        ]
+        let tokens = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        guard let tabPos = tokens.firstIndex(of: "tab") else { return nil }
+        if tabPos + 1 < tokens.count {
+            let nextTok = tokens[tabPos + 1]
+            if let hit = wordMap.first(where: { $0.token == nextTok }) {
+                return hit.num
+            }
+        }
+        if tabPos > 0 {
+            let prevTok = tokens[tabPos - 1]
+            if let hit = wordMap.first(where: { $0.token == prevTok }) {
+                return hit.num
+            }
+        }
+        return nil
+    }
+
     /// Fast deterministic executor for explicit, unambiguous UI commands (works offline even before MLX/System 2 warms up).
     public func deterministicAction(
         for utterance: String,
@@ -334,10 +498,65 @@ public final class System1Router: @unchecked Sendable {
         mode: ModeManifest,
         desktopContext: DesktopContext? = nil
     ) -> System1Decision? {
-        let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = Self.stripConversationalLeadIn(utterance)
+        let trimmed = stripped.isEmpty ? utterance.trimmingCharacters(in: .whitespacesAndNewlines) : stripped
         guard !trimmed.isEmpty else { return nil }
         let lower = trimmed.lowercased()
         let allowed = Set(mode.tools)
+
+        // Priority 1: Tab switching ("Focus tab three", "next tab", "previous tab", named tab)
+        if lower == "next tab" || lower.hasSuffix(" next tab"), allowed.contains("ui.key_chord") {
+            let step = ActionStep(tool: "ui.key_chord", arguments: ["key": .string("]"), "modifiers": .array([.string("cmd"), .string("shift")])])
+            return .toolCall(step, confidence: 0.96)
+        }
+        if lower == "previous tab" || lower == "prev tab" || lower == "prior tab" || lower.hasSuffix(" previous tab"),
+           allowed.contains("ui.key_chord") {
+            let step = ActionStep(tool: "ui.key_chord", arguments: ["key": .string("["), "modifiers": .array([.string("cmd"), .string("shift")])])
+            return .toolCall(step, confidence: 0.96)
+        }
+        if let tabNum = Self.parseTabNumber(from: lower) {
+            if allowed.contains("ui.click"),
+               let tabNode = semanticMap?.nodes.first(where: { $0.tabIndex == tabNum }) {
+                let step = ActionStep(tool: "ui.click", nodeId: tabNode.id, expectedBounds: tabNode.bounds)
+                return .toolCall(step, confidence: 0.97)
+            }
+            if allowed.contains("ui.key_chord") {
+                let step = ActionStep(tool: "ui.key_chord", arguments: ["key": .string("\(tabNum)"), "modifiers": .array([.string("cmd")])])
+                return .toolCall(step, confidence: 0.94)
+            }
+        }
+        if lower.contains(" tab"), allowed.contains("ui.click"),
+           let tabs = semanticMap?.nodes.filter({ $0.tabIndex != nil }), !tabs.isEmpty {
+            let queryTokens = Set(lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+                .subtracting(["switch", "to", "focus", "on", "tab", "open", "the", "go"])
+            if !queryTokens.isEmpty,
+               let namedTab = tabs.first(where: { tab in
+                   let nameLower = tab.displayName.lowercased()
+                   return queryTokens.contains(where: { $0.count >= 3 && nameLower.contains($0) })
+               }) {
+                let step = ActionStep(tool: "ui.click", nodeId: namedTab.id, expectedBounds: namedTab.bounds)
+                return .toolCall(step, confidence: 0.93)
+            }
+        }
+
+        // Priority 2: Previous / last app switching
+        let previousAppPhrases = [
+            "switch back", "go back to the last app", "last app", "previous app",
+            "last application", "previous application", "last window", "previous window",
+            "last application window", "switch back to the last"
+        ]
+        if previousAppPhrases.contains(where: { lower == $0 || lower.contains($0) }) {
+            if let prev = desktopContext?.previousApp, (allowed.contains("app.focus") || allowed.contains("app.launch")) {
+                var args: [String: JSONValue] = ["app": .string(prev.name)]
+                if let bid = prev.bundleId { args["bundle_id"] = .string(bid) }
+                let tool = allowed.contains("app.focus") ? "app.focus" : "app.launch"
+                return .toolCall(ActionStep(tool: tool, arguments: args), confidence: 0.96)
+            }
+            if allowed.contains("ui.key_chord") {
+                let step = ActionStep(tool: "ui.key_chord", arguments: ["key": .string("tab"), "modifiers": .array([.string("cmd")])])
+                return .toolCall(step, confidence: 0.91)
+            }
+        }
 
         // 1. Typing: "type hello world" / "write foo"
         for prefix in ["type ", "write ", "enter text "] where lower.hasPrefix(prefix) {
@@ -462,7 +681,7 @@ public final class System1Router: @unchecked Sendable {
             }
         }
 
-        // Bare running app name (1-3 words, e.g. "Vivaldi")
+        // Bare running app or browser alias (1-3 words, e.g. "Vivaldi", "browser", "the browser", "eye term")
         if trimmed.split(whereSeparator: \.isWhitespace).count <= 3,
            (allowed.contains("app.focus") || allowed.contains("app.launch")),
            let running = desktopContext?.resolveRunningApp(matching: trimmed) {
@@ -472,6 +691,13 @@ public final class System1Router: @unchecked Sendable {
             }
             let tool = allowed.contains("app.focus") ? "app.focus" : "app.launch"
             return .toolCall(ActionStep(tool: tool, arguments: args), confidence: 0.91)
+        }
+        let normalizedStandalone = DesktopContext.phoneticNormalizeAppQuery(trimmed).lowercased()
+        if ["browser", "web browser", "default browser"].contains(normalizedStandalone),
+           (allowed.contains("app.focus") || allowed.contains("app.launch")) {
+            let target = desktopContext?.defaultBrowserName ?? "browser"
+            let tool = allowed.contains("app.focus") ? "app.focus" : "app.launch"
+            return .toolCall(ActionStep(tool: tool, arguments: ["app": .string(target)]), confidence: 0.91)
         }
 
         // 5. Targeted AX node actions: highlight, double click, right click, hover, click/tap/press

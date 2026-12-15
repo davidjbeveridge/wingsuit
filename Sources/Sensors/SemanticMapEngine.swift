@@ -2,7 +2,9 @@ import AppKit
 import ApplicationServices
 @preconcurrency import Dispatch
 import Foundation
+import ImageIO
 import os
+import Vision
 import WingsuitCore
 
 private struct CachedAppLayout: Codable, Sendable {
@@ -15,14 +17,18 @@ private struct FrontmostAppInfo: Sendable {
     let pid: pid_t
     let bundleId: String
     let appName: String
+    let bundleURLPath: String?
 }
 
 /// Walks the frontmost macOS window's AXUIElement hierarchy off the main thread on a dedicated utility queue
-/// with a 250ms AX IPC timeout, 180ms traversal budget, single-flight coalescing, and per-app layout caching.
+/// with a 250ms AX IPC timeout, 180ms traversal budget, single-flight coalescing, Chromium/Electron AX enablement,
+/// tab indexing, previous-app tracking, Vision OCR fallback, and per-app layout caching.
 public final class SemanticMapEngine: @unchecked Sendable {
     private struct State: Sendable {
         var latestMap: SemanticMap?
         var lastExternalApp: FrontmostAppInfo?
+        var previousExternalApp: RunningAppInfo?
+        var enhancedAXPids: Set<pid_t> = []
         var isCapturing: Bool = false
         var lastCaptureStartedAt: Date?
     }
@@ -51,6 +57,10 @@ public final class SemanticMapEngine: @unchecked Sendable {
 
     public func latestMap() -> SemanticMap? {
         lock.withLock { $0.latestMap }
+    }
+
+    public func previousExternalAppInfo() -> RunningAppInfo? {
+        lock.withLock { $0.previousExternalApp }
     }
 
     /// Captures a live AX semantic map of the frontmost application's focused window without blocking `@MainActor`.
@@ -89,14 +99,25 @@ public final class SemanticMapEngine: @unchecked Sendable {
             return FrontmostAppInfo(
                 pid: app.processIdentifier,
                 bundleId: app.bundleIdentifier ?? "unknown.bundle",
-                appName: app.localizedName ?? app.bundleIdentifier ?? "Unknown"
+                appName: app.localizedName ?? app.bundleIdentifier ?? "Unknown",
+                bundleURLPath: app.bundleURL?.path
             )
         }
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let targetApp: FrontmostAppInfo?
         if let frontApp, frontApp.pid != ownPID {
-            lock.withLock { $0.lastExternalApp = frontApp }
+            lock.withLock { state in
+                if let old = state.lastExternalApp, old.pid != frontApp.pid {
+                    state.previousExternalApp = RunningAppInfo(
+                        name: old.appName,
+                        bundleId: old.bundleId,
+                        bundleURLPath: old.bundleURLPath,
+                        pid: old.pid
+                    )
+                }
+                state.lastExternalApp = frontApp
+            }
             targetApp = frontApp
         } else {
             // When Wingsuit pill/panel temporarily holds focus, continue targeting the last external app.
@@ -173,10 +194,101 @@ public final class SemanticMapEngine: @unchecked Sendable {
         }
     }
 
+    /// Vision OCR fallback when an app (e.g. Electron, Chromium canvas, or custom view) exposes < 3 interactive AX nodes.
+    public func augmentWithOCRIfSparse(map: SemanticMap, pngData: Data) async -> SemanticMap {
+        guard map.prunedForSystem1().count < 3 else { return map }
+
+        let existing = map
+        return await withCheckedContinuation { continuation in
+            axQueue.async {
+                guard let source = CGImageSourceCreateWithData(pngData as CFData, nil),
+                      let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                    continuation.resume(returning: existing)
+                    return
+                }
+
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = .fast
+                request.usesLanguageCorrection = false
+
+                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+                do {
+                    try handler.perform([request])
+                } catch {
+                    WingsuitLog.sensors.debug("Vision OCR fallback failed: \(error.localizedDescription, privacy: .public)")
+                    continuation.resume(returning: existing)
+                    return
+                }
+
+                guard let observations = request.results, !observations.isEmpty else {
+                    continuation.resume(returning: existing)
+                    return
+                }
+
+                var ocrNodes: [SemanticNode] = []
+                let win = existing.windowBounds
+                var idx = 0
+                for obs in observations {
+                    guard ocrNodes.count < 40,
+                          let candidate = obs.topCandidates(1).first else { continue }
+                    let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard text.count >= 2 && text.count <= 60 else { continue }
+                    idx += 1
+                    let box = obs.boundingBox
+                    // Vision origin is bottom-left normalized; Quartz origin is top-left.
+                    let rect = SemanticRect(
+                        x: win.x + box.origin.x * win.width,
+                        y: win.y + (1.0 - box.origin.y - box.size.height) * win.height,
+                        width: max(12, box.size.width * win.width),
+                        height: max(12, box.size.height * win.height)
+                    )
+                    let normRect = SemanticRect(
+                        x: box.origin.x,
+                        y: 1.0 - box.origin.y - box.size.height,
+                        width: box.size.width,
+                        height: box.size.height
+                    )
+                    ocrNodes.append(SemanticNode(
+                        id: "ocr_\(idx)",
+                        role: "AXButton",
+                        subrole: "ocr_text",
+                        title: text,
+                        enabled: true,
+                        focused: false,
+                        bounds: rect,
+                        normalizedBounds: normRect
+                    ))
+                }
+
+                let combined = SemanticMap(
+                    timestamp: existing.timestamp,
+                    bundleId: existing.bundleId,
+                    appName: existing.appName,
+                    windowTitle: existing.windowTitle,
+                    windowBounds: existing.windowBounds,
+                    nodes: existing.nodes + ocrNodes
+                )
+                continuation.resume(returning: combined)
+            }
+        }
+    }
+
     private func extractWindowMap(appInfo: FrontmostAppInfo, config: AXTreeConfig) -> SemanticMap? {
         let start = Date()
         let appElement = AXUIElementCreateApplication(appInfo.pid)
         AXUIElementSetMessagingTimeout(appElement, axMessagingTimeoutSec)
+
+        let needsEnhancedAX = lock.withLock { state -> Bool in
+            if state.enhancedAXPids.contains(appInfo.pid) {
+                return false
+            }
+            state.enhancedAXPids.insert(appInfo.pid)
+            return true
+        }
+        if needsEnhancedAX {
+            AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
 
         let windowElement: AXUIElement? = axElementAttribute(appElement, kAXFocusedWindowAttribute)
             ?? (axArrayAttribute(appElement, kAXWindowsAttribute)?.first)
@@ -189,6 +301,7 @@ public final class SemanticMapEngine: @unchecked Sendable {
 
         var nodes: [SemanticNode] = []
         var counter = 0
+        var tabCounter = 0
         let deadline = start.addingTimeInterval(walkDeadlineSeconds)
 
         walkElement(
@@ -198,6 +311,8 @@ public final class SemanticMapEngine: @unchecked Sendable {
             includeOffscreen: config.includeOffscreen,
             windowBounds: windowBounds,
             deadline: deadline,
+            inTabGroup: false,
+            tabCounter: &tabCounter,
             counter: &counter,
             into: &nodes
         )
@@ -224,6 +339,8 @@ public final class SemanticMapEngine: @unchecked Sendable {
         includeOffscreen: Bool,
         windowBounds: CGRect,
         deadline: Date,
+        inTabGroup: Bool,
+        tabCounter: inout Int,
         counter: inout Int,
         into nodes: inout [SemanticNode]
     ) {
@@ -239,8 +356,26 @@ public final class SemanticMapEngine: @unchecked Sendable {
         let focused = axBoolAttribute(element, kAXFocusedAttribute) ?? false
         let frame = axRect(element) ?? .zero
 
+        let isTabItem = inTabGroup && (role == "AXRadioButton" || role == "AXTab")
+        var assignedTabIndex: Int?
+        if isTabItem {
+            tabCounter += 1
+            assignedTabIndex = tabCounter
+        }
+
         let isVisible = frame.width > 1 && frame.height > 1 && (includeOffscreen || windowBounds.intersects(frame))
-        let hasSemanticIdentity = !(title?.isEmpty ?? true) || !(label?.isEmpty ?? true) || !(identifier?.isEmpty ?? true) || role == "AXButton" || role == "AXTextField" || role == "AXTextArea" || role == "AXCheckBox" || role == "AXPopUpButton" || role == "AXLink" || role == "AXMenuItem"
+        let hasSemanticIdentity = !(title?.isEmpty ?? true)
+            || !(label?.isEmpty ?? true)
+            || !(identifier?.isEmpty ?? true)
+            || role == "AXButton"
+            || role == "AXRadioButton"
+            || role == "AXTab"
+            || role == "AXTextField"
+            || role == "AXTextArea"
+            || role == "AXCheckBox"
+            || role == "AXPopUpButton"
+            || role == "AXLink"
+            || role == "AXMenuItem"
 
         if isVisible && (depth == 0 || hasSemanticIdentity) {
             counter += 1
@@ -260,6 +395,7 @@ public final class SemanticMapEngine: @unchecked Sendable {
                     identifier: identifier,
                     enabled: enabled,
                     focused: focused,
+                    tabIndex: assignedTabIndex,
                     bounds: SemanticRect(frame),
                     normalizedBounds: SemanticRect(x: normX, y: normY, width: normW, height: normH)
                 )
@@ -267,18 +403,40 @@ public final class SemanticMapEngine: @unchecked Sendable {
         }
 
         guard depth < maxDepth, Date() < deadline, let children = axArrayAttribute(element, kAXChildrenAttribute) else { return }
-        for child in children {
-            if nodes.count >= maxNodes || Date() >= deadline { break }
-            walkElement(
-                child,
-                depth: depth + 1,
-                maxDepth: maxDepth,
-                includeOffscreen: includeOffscreen,
-                windowBounds: windowBounds,
-                deadline: deadline,
-                counter: &counter,
-                into: &nodes
-            )
+
+        if role == "AXTabGroup" {
+            var localTabCounter = 0
+            for child in children {
+                if nodes.count >= maxNodes || Date() >= deadline { break }
+                walkElement(
+                    child,
+                    depth: depth + 1,
+                    maxDepth: maxDepth,
+                    includeOffscreen: includeOffscreen,
+                    windowBounds: windowBounds,
+                    deadline: deadline,
+                    inTabGroup: true,
+                    tabCounter: &localTabCounter,
+                    counter: &counter,
+                    into: &nodes
+                )
+            }
+        } else {
+            for child in children {
+                if nodes.count >= maxNodes || Date() >= deadline { break }
+                walkElement(
+                    child,
+                    depth: depth + 1,
+                    maxDepth: maxDepth,
+                    includeOffscreen: includeOffscreen,
+                    windowBounds: windowBounds,
+                    deadline: deadline,
+                    inTabGroup: inTabGroup,
+                    tabCounter: &tabCounter,
+                    counter: &counter,
+                    into: &nodes
+                )
+            }
         }
     }
 
@@ -340,7 +498,8 @@ public final class SemanticMapEngine: @unchecked Sendable {
 }
 
 public extension SemanticMap {
-    /// Filters to interactive/visible AX nodes ranked by focus proximity + window center and capped at `maxNodes` (default 45).
+    /// Filters to interactive/visible AX nodes ranked by focus proximity + tabs + window center and capped at `maxNodes` (default 45).
+    /// Excludes raw `AXWindow` and giant container `AXGroup` nodes so System 1 never blindly clicks a whole window.
     func prunedForSystem1(maxNodes: Int = 45) -> [SemanticNode] {
         let interactiveRoles: Set<String> = [
             "AXButton", "AXTextField", "AXTextArea", "AXCheckBox",
@@ -348,16 +507,26 @@ public extension SemanticMap {
             "AXPopUpButton", "AXSlider", "AXComboBox", "AXSearchField"
         ]
         let winCenter = windowBounds.center
+        let windowArea = max(1.0, windowBounds.width * windowBounds.height)
 
         let candidates = nodes.filter { node in
             guard node.enabled else { return false }
-            let isInteractive = interactiveRoles.contains(node.role)
+            if node.role == "AXWindow" { return false }
+            let nodeArea = node.bounds.width * node.bounds.height
+            if node.role == "AXGroup" && nodeArea > windowArea * 0.70 { return false }
+            let isInteractive = interactiveRoles.contains(node.role) || node.tabIndex != nil
             let hasName = !node.displayName.isEmpty && node.displayName != node.role
             return isInteractive || (node.focused && hasName)
         }
 
         let sorted = candidates.sorted { lhs, rhs in
             if lhs.focused != rhs.focused { return lhs.focused }
+            let lhsHasTab = lhs.tabIndex != nil
+            let rhsHasTab = rhs.tabIndex != nil
+            if lhsHasTab != rhsHasTab { return lhsHasTab }
+            if let lt = lhs.tabIndex, let rt = rhs.tabIndex, lt != rt {
+                return lt < rt
+            }
             let lhsInteractive = interactiveRoles.contains(lhs.role)
             let rhsInteractive = interactiveRoles.contains(rhs.role)
             if lhsInteractive != rhsInteractive { return lhsInteractive }
@@ -377,15 +546,19 @@ public extension SemanticMap {
         }
         let lines = pruned.map { node -> String in
             let shortRole: String
-            switch node.role {
-            case "AXButton": shortRole = "btn"
-            case "AXTextField", "AXTextArea", "AXSearchField": shortRole = "input"
-            case "AXCheckBox": shortRole = "chk"
-            case "AXMenuItem": shortRole = "menu"
-            case "AXLink": shortRole = "link"
-            case "AXPopUpButton", "AXComboBox": shortRole = "pop"
-            case "AXTab": shortRole = "tab"
-            default: shortRole = node.role.replacingOccurrences(of: "AX", with: "").lowercased()
+            if let tabIdx = node.tabIndex {
+                shortRole = "tab#\(tabIdx)"
+            } else {
+                switch node.role {
+                case "AXButton": shortRole = "btn"
+                case "AXTextField", "AXTextArea", "AXSearchField": shortRole = "input"
+                case "AXCheckBox": shortRole = "chk"
+                case "AXMenuItem": shortRole = "menu"
+                case "AXLink": shortRole = "link"
+                case "AXPopUpButton", "AXComboBox": shortRole = "pop"
+                case "AXTab", "AXRadioButton": shortRole = "tab"
+                default: shortRole = node.role.replacingOccurrences(of: "AX", with: "").lowercased()
+                }
             }
             let safeName = node.displayName
                 .replacingOccurrences(of: "\"", with: "'")

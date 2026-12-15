@@ -70,6 +70,7 @@ private final class SettingsContainerModel: ObservableObject {
         mcpInstaller: MCPAgentInstaller,
         mcpClientManager: MCPClientManager?,
         onFeedbackModeChanged: @escaping (FeedbackMode) -> Void,
+        onSettingsSaved: @escaping (WingsuitSettings) -> Void,
         onTestVoice: @escaping (String) -> Void,
         onTestRoutine: @escaping (RoutineManifest) -> Void,
         onLaunchSetupWizard: @escaping () -> Void,
@@ -78,6 +79,7 @@ private final class SettingsContainerModel: ObservableObject {
         self.generalVM = GeneralVoiceViewModel(
             settingsStore: settingsStore,
             onFeedbackModeChanged: onFeedbackModeChanged,
+            onSettingsSaved: onSettingsSaved,
             onTestVoice: onTestVoice,
             onLaunchSetupWizard: onLaunchSetupWizard,
             onResetConfig: onResetConfig
@@ -169,6 +171,7 @@ public final class SettingsWindowController: NSWindowController {
         mcpInstaller: MCPAgentInstaller,
         mcpClientManager: MCPClientManager? = nil,
         onFeedbackModeChanged: @escaping (FeedbackMode) -> Void = { _ in },
+        onSettingsSaved: @escaping (WingsuitSettings) -> Void = { _ in },
         onTestVoice: @escaping (String) -> Void = { _ in },
         onTestRoutine: @escaping (RoutineManifest) -> Void = { _ in },
         onLaunchSetupWizard: @escaping () -> Void = {},
@@ -182,6 +185,7 @@ public final class SettingsWindowController: NSWindowController {
             mcpInstaller: mcpInstaller,
             mcpClientManager: mcpClientManager,
             onFeedbackModeChanged: onFeedbackModeChanged,
+            onSettingsSaved: onSettingsSaved,
             onTestVoice: onTestVoice,
             onTestRoutine: onTestRoutine,
             onLaunchSetupWizard: onLaunchSetupWizard,

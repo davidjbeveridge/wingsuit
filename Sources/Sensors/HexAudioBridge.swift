@@ -178,7 +178,19 @@ private struct HexTranscriptLine: Decodable {
     let final: Bool?
 }
 
-/// Connects to Hex local API / JSONL transcript feeds, meters live microphone audio, and runs DelimiterFSM.
+public enum EmergencyStopAction: Sendable, Equatable {
+    case abortOnly
+    case abortAndMute
+}
+
+private struct HexCorrectionPairEntry: Decodable {
+    let term: String?
+    let misheard: String?
+}
+
+/// Connects to Hex local API / JSONL transcript feeds / Hex CLI, meters live microphone audio
+/// with ScreenCaptureKit system-audio speaker-bleed cancellation, runs instant stop detection,
+/// populates contextual speech vocabulary, and runs DelimiterFSM.
 public final class HexAudioBridge: @unchecked Sendable {
     private struct State: @unchecked Sendable {
         var fsm = DelimiterFSM()
@@ -198,10 +210,41 @@ public final class HexAudioBridge: @unchecked Sendable {
         var speechConverter: AVAudioConverter?
         var speechTargetFormat: AVAudioFormat?
         var isTTSPlaybackActive = false
+        var suppressDuringSystemAudio = true
+        var recentSystemAudioPeak: Float = 0
+        var lastSystemAudioPeakAt: Date = .distantPast
+        var isSystemAudioSuppressed = false
+        var sttEngine: STTEngineChoice = .hexWithAppleFallback
+        var hexCLIProcess: Process?
+        var dynamicVocabulary: [String] = []
+        var correctionPairs: [(misheard: String, term: String)] = []
         var latestSpeechPartial: String = ""
         var speechCommitWorkItem: DispatchWorkItem?
         var didRequestSpeechAuth = false
         var onSpeechActivity: (@Sendable () -> Void)?
+    }
+
+    public static func shouldSuppressForSpeakerBleed(micLevel: Float, systemPeak: Float, enabled: Bool) -> Bool {
+        enabled && systemPeak >= 0.035 && micLevel <= max(0.32, systemPeak * 1.85)
+    }
+
+    public static func detectEmergencyStop(_ partial: String) -> EmergencyStopAction? {
+        let lower = partial
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet.punctuationCharacters)
+        guard !lower.isEmpty else { return nil }
+
+        let mutePhrases = ["stop listening", "mute mic", "mute microphone", "stop stop"]
+        if mutePhrases.contains(where: { lower.contains($0) }) {
+            return .abortAndMute
+        }
+
+        let abortPhrases = ["stop now", "wingsuit stop"]
+        if abortPhrases.contains(where: { lower.contains($0) }) || lower == "abort" || lower == "cancel" {
+            return .abortOnly
+        }
+        return nil
     }
 
     public static func speechAuthorizationStatus() -> SFSpeechRecognizerAuthorizationStatus {
@@ -238,6 +281,7 @@ public final class HexAudioBridge: @unchecked Sendable {
         cfg.timeoutIntervalForResource = 86400
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.urlSession = URLSession(configuration: cfg)
+        loadHexVocabularyAndCorrections()
     }
 
     deinit {
@@ -260,6 +304,136 @@ public final class HexAudioBridge: @unchecked Sendable {
         lock.withLock { $0.isTTSPlaybackActive = active }
     }
 
+    public func setSystemAudioSuppressionEnabled(_ enabled: Bool) {
+        let shouldPublishClear = lock.withLock { state -> Bool in
+            state.suppressDuringSystemAudio = enabled
+            if !enabled && state.isSystemAudioSuppressed {
+                state.isSystemAudioSuppressed = false
+                return true
+            }
+            return false
+        }
+        if shouldPublishClear {
+            eventBus.publish(.systemAudioSuppressionChanged(false))
+        }
+    }
+
+    public func updateSystemAudioLevel(_ level: Float) {
+        let now = Date()
+        let transition: Bool? = lock.withLock { state in
+            if level > state.recentSystemAudioPeak || now.timeIntervalSince(state.lastSystemAudioPeakAt) > 0.35 {
+                state.recentSystemAudioPeak = level
+            } else {
+                state.recentSystemAudioPeak = max(level, state.recentSystemAudioPeak * 0.85)
+            }
+            if level >= 0.035 {
+                state.lastSystemAudioPeakAt = now
+            } else if state.isSystemAudioSuppressed && now.timeIntervalSince(state.lastSystemAudioPeakAt) > 0.55 {
+                state.recentSystemAudioPeak = 0
+                state.isSystemAudioSuppressed = false
+                return false
+            }
+            return nil
+        }
+        if let suppressed = transition {
+            eventBus.publish(.systemAudioSuppressionChanged(suppressed))
+        }
+    }
+
+    public func setSTTEngine(_ engine: STTEngineChoice) {
+        let changed = lock.withLock { state -> Bool in
+            let diff = state.sttEngine != engine
+            state.sttEngine = engine
+            return diff
+        }
+        guard changed, isListeningEnabled() else { return }
+        if engine == .hexCLI {
+            stopBuiltInSpeechRecognition()
+            ioQueue.async { [weak self] in
+                self?.startHexCLIIfSelected()
+            }
+        } else {
+            stopHexCLIProcess()
+            ioQueue.async { [weak self] in
+                self?.startBuiltInSpeechRecognitionIfAuthorized()
+            }
+        }
+    }
+
+    public func updateContextualVocabulary(_ terms: [String]) {
+        let cleaned = Array(Set(
+            terms.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { $0.count >= 2 && $0.count <= 48 }
+        )).sorted()
+        lock.withLock { state in
+            state.dynamicVocabulary = Array(cleaned.prefix(180))
+        }
+    }
+
+    public func loadHexVocabularyAndCorrections() {
+        var pairs: [(misheard: String, term: String)] = [
+            ("eye term two", "iTerm2"),
+            ("eye term", "iTerm2"),
+            ("i term", "iTerm2"),
+            ("eye turn", "iTerm2"),
+            ("vivelle", "Vivaldi"),
+            ("vivaldy", "Vivaldi"),
+            ("vivalde", "Vivaldi"),
+            ("ex code", "Xcode")
+        ]
+        var vocabTerms: [String] = []
+
+        let hexSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("hex", isDirectory: true)
+            ?? URL(fileURLWithPath: WingsuitConfig.expandTilde("~/Library/Application Support/hex"))
+
+        let corrURL = hexSupport.appendingPathComponent("correction-pairs.json")
+        if let data = try? Data(contentsOf: corrURL),
+           let decoded = try? JSONDecoder().decode([HexCorrectionPairEntry].self, from: data) {
+            for item in decoded {
+                if let mis = item.misheard?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   let term = item.term?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !mis.isEmpty, !term.isEmpty {
+                    pairs.append((mis.lowercased(), term))
+                    vocabTerms.append(term)
+                }
+            }
+        }
+
+        let settingsURL = hexSupport.appendingPathComponent("settings.json")
+        if let data = try? Data(contentsOf: settingsURL),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let vocabArr = obj["vocabulary"] as? [[String: Any]] {
+            for entry in vocabArr {
+                if let word = entry["word"] as? String ?? entry["term"] as? String, !word.isEmpty {
+                    vocabTerms.append(word)
+                }
+            }
+        }
+
+        let sortedPairs = pairs.sorted { $0.misheard.count > $1.misheard.count }
+        let immutableVocab = vocabTerms
+        lock.withLock { state in
+            state.correctionPairs = sortedPairs
+            if !immutableVocab.isEmpty {
+                state.dynamicVocabulary = Array(Set(state.dynamicVocabulary + immutableVocab)).sorted()
+            }
+        }
+    }
+
+    public func applyTranscriptCorrections(_ raw: String) -> String {
+        let pairs = lock.withLock { $0.correctionPairs }
+        var result = raw
+        for pair in pairs {
+            let escaped = NSRegularExpression.escapedPattern(for: pair.misheard)
+            if let regex = try? NSRegularExpression(pattern: "\\b\(escaped)\\b", options: [.caseInsensitive]) {
+                let range = NSRange(result.startIndex..<result.endIndex, in: result)
+                result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: pair.term)
+            }
+        }
+        return result
+    }
+
     public func isListeningEnabled() -> Bool {
         lock.withLock { $0.isListeningEnabled }
     }
@@ -280,6 +454,7 @@ public final class HexAudioBridge: @unchecked Sendable {
                 state.isMicRunning = false
                 return EngineBox(engine: e)
             }
+            stopHexCLIProcess()
             stopBuiltInSpeechRecognition()
             engine.engine?.stop()
             engine.engine?.inputNode.removeTap(onBus: 0)
@@ -316,6 +491,7 @@ public final class HexAudioBridge: @unchecked Sendable {
             state.isMicRunning = false
             return r
         }
+        stopHexCLIProcess()
         stopBuiltInSpeechRecognition()
         resources.tailSource?.cancel()
         resources.streamTask?.cancel()
@@ -453,7 +629,36 @@ public final class HexAudioBridge: @unchecked Sendable {
                 cb?()
             }
 
-            if !ttsActive {
+            let nowForBleed = Date()
+            let (suppressForBleed, bleedTransition) = bridgeLock.withLock { state -> (Bool, Bool?) in
+                let peakValid = nowForBleed.timeIntervalSince(state.lastSystemAudioPeakAt) <= 0.55
+                let effectivePeak: Float = peakValid ? state.recentSystemAudioPeak : 0
+                if !peakValid && state.recentSystemAudioPeak > 0 {
+                    state.recentSystemAudioPeak = 0
+                }
+                let shouldSuppress = Self.shouldSuppressForSpeakerBleed(
+                    micLevel: normalized,
+                    systemPeak: effectivePeak,
+                    enabled: state.suppressDuringSystemAudio
+                )
+                var transition: Bool?
+                if shouldSuppress != state.isSystemAudioSuppressed {
+                    state.isSystemAudioSuppressed = shouldSuppress
+                    transition = shouldSuppress
+                }
+                if shouldSuppress {
+                    state.speechCommitWorkItem?.cancel()
+                    state.speechCommitWorkItem = nil
+                    state.latestSpeechPartial = ""
+                }
+                return (shouldSuppress, transition)
+            }
+
+            if let bleedTransition {
+                bus.publish(.systemAudioSuppressionChanged(bleedTransition))
+            }
+
+            if !ttsActive && !suppressForBleed {
                 let reqBox = bridgeLock.withLock { state -> SpeechTapState in
                     SpeechTapState(
                         request: state.speechRequest,
@@ -541,8 +746,11 @@ public final class HexAudioBridge: @unchecked Sendable {
 
     private func startBuiltInSpeechRecognitionIfAuthorized() {
         guard isListeningEnabled() else { return }
-        let hexActive = lock.withLock { $0.hexStreamConnected }
+        let (hexActive, selectedEngine) = lock.withLock { ($0.hexStreamConnected, $0.sttEngine) }
         guard !hexActive else { return }
+        if selectedEngine == .hexCLI, startHexCLIIfSelected() {
+            return
+        }
 
         let authStatus = SFSpeechRecognizer.authorizationStatus()
         if authStatus == .notDetermined {
@@ -579,6 +787,17 @@ public final class HexAudioBridge: @unchecked Sendable {
         if recognizer.supportsOnDeviceRecognition {
             request.requiresOnDeviceRecognition = true
         }
+        let dynamicVocab = lock.withLock { $0.dynamicVocabulary }
+        let coreStrings = [
+            "Wingsuit", "iTerm2", "iTerm", "Vivaldi", "Safari", "Arc", "Finder", "Xcode",
+            "Terminal", "Ghostty", "Cursor", "Visual Studio Code", "Obsidian", "Slack",
+            "Codex", "Hermes", "OpenCode", "Claude",
+            "focus", "switch to", "switch back", "tab", "tab one", "tab two", "tab three",
+            "next tab", "previous tab", "scroll up", "scroll down", "highlight", "stop listening",
+            "default browser", "the browser", "last application", "previous window"
+        ]
+        let combinedVocab = Array(Set(coreStrings + dynamicVocab)).sorted()
+        request.contextualStrings = Array(combinedVocab.prefix(250))
 
         let micFmt = lock.withLock { FormatBox(format: $0.micFormat) }.format
         let desiredFormat = request.nativeAudioFormat
@@ -601,13 +820,31 @@ public final class HexAudioBridge: @unchecked Sendable {
         let task = recognizer.recognitionTask(with: request) { [weak self] result, error in
             guard let self else { return }
             if let result {
-                let transcript = result.bestTranscription.formattedString
+                let rawTranscript = result.bestTranscription.formattedString
                     .trimmingCharacters(in: .whitespacesAndNewlines)
+                let transcript = self.applyTranscriptCorrections(rawTranscript)
                 if !transcript.isEmpty {
+                    let suppressed = self.lock.withLock { $0.isSystemAudioSuppressed }
+                    if suppressed { return }
+
                     let isChanged = self.lock.withLock { state -> Bool in
                         let changed = state.latestSpeechPartial != transcript
                         state.latestSpeechPartial = transcript
                         return changed
+                    }
+                    if let emergency = Self.detectEmergencyStop(transcript) {
+                        WingsuitLog.sensors.notice("Instant emergency stop detected in partial: '\(transcript, privacy: .public)'")
+                        self.lock.withLock { state in
+                            state.speechCommitWorkItem?.cancel()
+                            state.speechCommitWorkItem = nil
+                            state.latestSpeechPartial = ""
+                        }
+                        self.eventBus.publish(.predictivePreviewChanged(nil))
+                        self.eventBus.publish(.hardAbortTriggered(reason: emergency == .abortAndMute ? "spoken_emergency_stop" : "spoken_stop_now"))
+                        if emergency == .abortAndMute {
+                            self.setListeningEnabled(false)
+                        }
+                        return
                     }
                     if result.isFinal {
                         WingsuitLog.sensors.notice("Speech final: \(transcript, privacy: .public)")
@@ -615,7 +852,7 @@ public final class HexAudioBridge: @unchecked Sendable {
                     } else if isChanged {
                         WingsuitLog.sensors.notice("Speech partial: \(transcript, privacy: .public)")
                         self.handleBuiltInSpeechPartial(transcript)
-                        self.scheduleSpeechSilenceCommit()
+                        self.scheduleSpeechSilenceCommit(for: transcript)
                     }
                 }
             }
@@ -655,13 +892,19 @@ public final class HexAudioBridge: @unchecked Sendable {
         }
     }
 
-    private func scheduleSpeechSilenceCommit() {
+    private func scheduleSpeechSilenceCommit(for partial: String = "") {
+        let lower = partial.lowercased()
+        let wordCount = lower.split(whereSeparator: \.isWhitespace).count
+        let conciseVerbs = ["focus ", "open ", "switch ", "click ", "tap ", "scroll ", "highlight ", "tab ", "next tab", "previous tab"]
+        let isConciseCommand = wordCount <= 6 && conciseVerbs.contains(where: { lower.hasPrefix($0) || lower.contains("tab ") })
+        let delayMs = isConciseCommand ? 380 : 520
+
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.commitPendingSpeechTranscript()
             self.stopBuiltInSpeechRecognition()
             if self.isListeningEnabled() {
-                self.ioQueue.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
+                self.ioQueue.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
                     self?.startBuiltInSpeechRecognitionIfAuthorized()
                 }
             }
@@ -671,7 +914,76 @@ public final class HexAudioBridge: @unchecked Sendable {
             state.speechCommitWorkItem?.cancel()
             state.speechCommitWorkItem = workBox.work
         }
-        ioQueue.asyncAfter(deadline: .now() + .milliseconds(1150), execute: work)
+        ioQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: work)
+    }
+
+    @discardableResult
+    private func startHexCLIIfSelected() -> Bool {
+        let alreadyRunning = lock.withLock { $0.hexCLIProcess?.isRunning == true }
+        if alreadyRunning { return true }
+        let candidates = ["/opt/homebrew/bin/hex", "/usr/local/bin/hex"]
+        guard let hexPath = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            WingsuitLog.sensors.warning("Hex CLI binary not found; falling back to Apple Speech")
+            return false
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: hexPath)
+        proc.arguments = ["listen"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = Pipe()
+
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let self,
+                  let text = String(data: data, encoding: .utf8) else { return }
+            for rawLine in text.split(whereSeparator: \.isNewline) {
+                let line = self.applyTranscriptCorrections(String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines))
+                guard !line.isEmpty else { continue }
+                if let emergency = Self.detectEmergencyStop(line) {
+                    self.eventBus.publish(.hardAbortTriggered(reason: "hex_cli_stop"))
+                    if emergency == .abortAndMute {
+                        self.setListeningEnabled(false)
+                    }
+                    continue
+                }
+                self.ingestTranscript(line, channel: .mic, isFinal: true)
+            }
+        }
+
+        proc.terminationHandler = { [weak self] _ in
+            pipe.fileHandleForReading.readabilityHandler = nil
+            self?.lock.withLock { state in
+                state.hexCLIProcess = nil
+            }
+        }
+
+        do {
+            try proc.run()
+            let box = ProcessBox(process: proc)
+            lock.withLock { $0.hexCLIProcess = box.process }
+            WingsuitLog.sensors.notice("Started Hex CLI (`hex listen`) STT stream")
+            return true
+        } catch {
+            WingsuitLog.sensors.error("Failed starting Hex CLI: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    private func stopHexCLIProcess() {
+        let box = lock.withLock { state -> ProcessBox in
+            let p = state.hexCLIProcess
+            state.hexCLIProcess = nil
+            return ProcessBox(process: p)
+        }
+        if let proc = box.process, proc.isRunning {
+            proc.terminate()
+        }
+    }
+
+    private struct ProcessBox: @unchecked Sendable {
+        let process: Process?
     }
 
     private func commitPendingSpeechTranscript() {

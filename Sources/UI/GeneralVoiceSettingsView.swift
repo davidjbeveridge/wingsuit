@@ -11,6 +11,7 @@ public final class GeneralVoiceViewModel: ObservableObject {
 
     public let settingsStore: SettingsStore
     public let onFeedbackModeChanged: (FeedbackMode) -> Void
+    public let onSettingsSaved: (WingsuitSettings) -> Void
     public let onTestVoice: (String) -> Void
     public let onLaunchSetupWizard: () -> Void
     public let onResetConfig: () -> Void
@@ -18,6 +19,7 @@ public final class GeneralVoiceViewModel: ObservableObject {
     public init(
         settingsStore: SettingsStore,
         onFeedbackModeChanged: @escaping (FeedbackMode) -> Void = { _ in },
+        onSettingsSaved: @escaping (WingsuitSettings) -> Void = { _ in },
         onTestVoice: @escaping (String) -> Void = { _ in },
         onLaunchSetupWizard: @escaping () -> Void = {},
         onResetConfig: @escaping () -> Void = {}
@@ -25,6 +27,7 @@ public final class GeneralVoiceViewModel: ObservableObject {
         self.settingsStore = settingsStore
         self.settings = settingsStore.current()
         self.onFeedbackModeChanged = onFeedbackModeChanged
+        self.onSettingsSaved = onSettingsSaved
         self.onTestVoice = onTestVoice
         self.onLaunchSetupWizard = onLaunchSetupWizard
         self.onResetConfig = onResetConfig
@@ -47,6 +50,7 @@ public final class GeneralVoiceViewModel: ObservableObject {
     public func save() {
         settingsStore.save(settings)
         onFeedbackModeChanged(settings.defaultFeedbackMode)
+        onSettingsSaved(settings)
         statusMessage = "Saved General & Voice preferences."
     }
 
@@ -141,6 +145,9 @@ public struct GeneralVoiceSettingsView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         Toggle("Enable Microphone Listening Automatically on Launch (Toggle: ⌘⇧L)", isOn: $viewModel.settings.listeningEnabledByDefault)
                             .onChange(of: viewModel.settings.listeningEnabledByDefault) { _, _ in viewModel.save() }
+
+                        Toggle("Shield Microphone from Computer Audio (YouTube / Media Bleed Cancellation)", isOn: $viewModel.settings.suppressMicDuringSystemAudio)
+                            .onChange(of: viewModel.settings.suppressMicDuringSystemAudio) { _, _ in viewModel.save() }
 
                         HStack(spacing: 16) {
                             VStack(alignment: .leading, spacing: 4) {

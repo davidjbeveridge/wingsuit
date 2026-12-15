@@ -218,10 +218,10 @@ public final class System2Client: @unchecked Sendable {
             return try await runAgentCLI(binary: "claude", arguments: ["-p", prompt, "--output-format", "text"])
 
         case .codexCLI:
-            return try await runAgentCLI(binary: "codex", arguments: ["exec", prompt])
+            return try await runAgentCLI(binary: "codex", arguments: ["exec", "--skip-git-repo-check", prompt])
 
         case .hermes:
-            return try await runAgentCLI(binary: "hermes", arguments: ["ask", prompt])
+            return try await runAgentCLI(binary: "hermes", arguments: ["-z", prompt])
 
         default:
             if let profile {

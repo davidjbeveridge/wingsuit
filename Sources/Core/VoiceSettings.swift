@@ -55,13 +55,15 @@ public enum FeedbackMode: String, Codable, Sendable, CaseIterable, Identifiable 
 public enum STTEngineChoice: String, Codable, Sendable, CaseIterable, Identifiable {
     case hexWithAppleFallback = "hex_with_apple_fallback"
     case appleSpeech = "apple_speech"
+    case hexCLI = "hex_cli"
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .hexWithAppleFallback: return "Hex Stream (Apple Speech fallback)"
+        case .hexWithAppleFallback: return "Apple Speech + Hex Vocabulary (Fast Partials)"
         case .appleSpeech: return "Apple On-Device Speech"
+        case .hexCLI: return "Hex CLI (Parakeet)"
         }
     }
 }
@@ -88,6 +90,7 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
     public var conversationalIdleTimeoutSec: Int
     public var launchAtLogin: Bool
     public var listeningEnabledByDefault: Bool
+    public var suppressMicDuringSystemAudio: Bool
     public var hasCompletedOnboarding: Bool
 
     enum CodingKeys: String, CodingKey {
@@ -98,6 +101,7 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         case conversationalIdleTimeoutSec = "conversational_idle_timeout_sec"
         case launchAtLogin = "launch_at_login"
         case listeningEnabledByDefault = "listening_enabled_by_default"
+        case suppressMicDuringSystemAudio = "suppress_mic_during_system_audio"
         case hasCompletedOnboarding = "has_completed_onboarding"
     }
 
@@ -109,6 +113,7 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         conversationalIdleTimeoutSec: Int = 30,
         launchAtLogin: Bool = false,
         listeningEnabledByDefault: Bool = true,
+        suppressMicDuringSystemAudio: Bool = true,
         hasCompletedOnboarding: Bool = false
     ) {
         self.defaultFeedbackMode = defaultFeedbackMode
@@ -118,6 +123,7 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         self.conversationalIdleTimeoutSec = conversationalIdleTimeoutSec
         self.launchAtLogin = launchAtLogin
         self.listeningEnabledByDefault = listeningEnabledByDefault
+        self.suppressMicDuringSystemAudio = suppressMicDuringSystemAudio
         self.hasCompletedOnboarding = hasCompletedOnboarding
     }
 
@@ -130,6 +136,7 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         self.conversationalIdleTimeoutSec = try c.decodeIfPresent(Int.self, forKey: .conversationalIdleTimeoutSec) ?? 30
         self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
         self.listeningEnabledByDefault = try c.decodeIfPresent(Bool.self, forKey: .listeningEnabledByDefault) ?? true
+        self.suppressMicDuringSystemAudio = try c.decodeIfPresent(Bool.self, forKey: .suppressMicDuringSystemAudio) ?? true
         self.hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
     }
 }

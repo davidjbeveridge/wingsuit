@@ -369,4 +369,175 @@ struct AutoIntentRouterAndRoutineTests {
         let card = CoachCard(title: "Notice", bullets: ["Done"])
         #expect(card.ttlSeconds == 4.5)
     }
+
+    @Test("HexAudioBridge speaker-bleed cancellation and instant emergency stop detection")
+    func speakerBleedAndEmergencyStop() {
+        #expect(HexAudioBridge.shouldSuppressForSpeakerBleed(micLevel: 0.14, systemPeak: 0.12, enabled: true) == true)
+        #expect(HexAudioBridge.shouldSuppressForSpeakerBleed(micLevel: 0.45, systemPeak: 0.12, enabled: true) == false)
+        #expect(HexAudioBridge.shouldSuppressForSpeakerBleed(micLevel: 0.14, systemPeak: 0.01, enabled: true) == false)
+        #expect(HexAudioBridge.shouldSuppressForSpeakerBleed(micLevel: 0.14, systemPeak: 0.12, enabled: false) == false)
+
+        #expect(HexAudioBridge.detectEmergencyStop("stop listening") == .abortAndMute)
+        #expect(HexAudioBridge.detectEmergencyStop("Stop stop stop") == .abortAndMute)
+        #expect(HexAudioBridge.detectEmergencyStop("mute microphone") == .abortAndMute)
+        #expect(HexAudioBridge.detectEmergencyStop("stop now") == .abortOnly)
+        #expect(HexAudioBridge.detectEmergencyStop("abort") == .abortOnly)
+        #expect(HexAudioBridge.detectEmergencyStop("open vivaldi") == nil)
+    }
+
+    @Test("DesktopContext default browser priority, phonetic normalization, and fuzzy app matching")
+    func desktopContextDefaultBrowserAndPhonetics() {
+        let ctx = DesktopContext(
+            frontmostAppName: "Vivaldi",
+            frontmostBundleId: "com.vivaldi.Vivaldi",
+            runningApps: [
+                RunningAppInfo(name: "iTerm2", bundleId: "com.googlecode.iterm2", pid: 101),
+                RunningAppInfo(name: "Safari", bundleId: "com.apple.Safari", pid: 102),
+                RunningAppInfo(name: "Vivaldi", bundleId: "com.vivaldi.Vivaldi", pid: 103)
+            ],
+            defaultBrowserName: "Vivaldi",
+            defaultBrowserBundleId: "com.vivaldi.Vivaldi",
+            previousApp: RunningAppInfo(name: "iTerm2", bundleId: "com.googlecode.iterm2", pid: 101)
+        )
+
+        #expect(ctx.resolveRunningApp(matching: "the browser")?.name == "Vivaldi")
+        #expect(ctx.resolveRunningApp(matching: "eye term")?.name == "iTerm2")
+        #expect(ctx.resolveRunningApp(matching: "eye term.app")?.name == "iTerm2")
+        #expect(ctx.resolveRunningApp(matching: "vivelle")?.name == "Vivaldi")
+    }
+
+    @Test("System1Router handles tab switching, previous app, and conversational lead-in fast-path")
+    func tabPreviousAppAndConversationalFastPath() {
+        let bus = EventBus()
+        let store = RuntimeStateStore()
+        let router = System1Router(
+            eventBus: bus,
+            stateStore: store,
+            toolRegistry: ExternalToolRegistry()
+        )
+        let mode = ModeManifest(
+            id: "auto",
+            name: "Auto",
+            description: "Test",
+            icon: "paperplane",
+            accentColor: "#06B6D4",
+            trigger: TriggerConfig(type: .hybridVadOrDelimiter),
+            sensors: SensorsConfig(),
+            arbitration: ArbitrationConfig(),
+            hud: HUDConfig(visibleInScreenshare: false, pillStyle: "expanded_hybrid", renderTargets: ["floating_pill"]),
+            routing: RoutingConfig(),
+            tools: ["ui.click", "ui.key_chord", "app.focus", "app.launch", "hud.highlight_node"]
+        )
+        let ctx = DesktopContext(
+            frontmostAppName: "Vivaldi",
+            frontmostBundleId: "com.vivaldi.Vivaldi",
+            runningApps: [
+                RunningAppInfo(name: "iTerm2", bundleId: "com.googlecode.iterm2", pid: 101),
+                RunningAppInfo(name: "Vivaldi", bundleId: "com.vivaldi.Vivaldi", pid: 103)
+            ],
+            defaultBrowserName: "Vivaldi",
+            defaultBrowserBundleId: "com.vivaldi.Vivaldi",
+            previousApp: RunningAppInfo(name: "iTerm2", bundleId: "com.googlecode.iterm2", pid: 101)
+        )
+        let tabBounds = SemanticRect(x: 320, y: 40, width: 120, height: 26)
+        let winBounds = SemanticRect(x: 0, y: 0, width: 1400, height: 900)
+        let mapWithTabs = SemanticMap(
+            bundleId: "com.googlecode.iterm2",
+            appName: "iTerm2",
+            windowTitle: "agy",
+            windowBounds: winBounds,
+            nodes: [
+                SemanticNode(id: "ax_1", role: "AXWindow", title: "agy", bounds: winBounds, normalizedBounds: winBounds),
+                SemanticNode(id: "ax_2", role: "AXGroup", title: "YouTube", bounds: winBounds, normalizedBounds: winBounds),
+                SemanticNode(id: "ax_3", role: "AXRadioButton", title: "Kin", tabIndex: 3, bounds: tabBounds, normalizedBounds: tabBounds)
+            ]
+        )
+
+        // Excludes whole-window containers and formats tab#3 cleanly
+        let pruned = mapWithTabs.prunedForSystem1()
+        #expect(pruned.count == 1)
+        #expect(pruned.first?.id == "ax_3")
+        #expect(mapWithTabs.compactTSV().contains("ax_3|tab#3|\"Kin\""))
+
+        // Clicking tab 3 directly when AX tab is present
+        for tabUtterance in ["Focus tab three", "All right can I term will you focus on tab three please"] {
+            if case .toolCall(let step, _) = router.deterministicAction(for: tabUtterance, semanticMap: mapWithTabs, mode: mode, desktopContext: ctx) {
+                #expect(step.tool == "ui.click")
+                #expect(step.nodeId == "ax_3")
+            } else {
+                Issue.record("Expected ui.click on tab 3 for '\(tabUtterance)'")
+            }
+        }
+
+        // Falling back to Cmd+3 when tab nodes are unavailable
+        let emptyMap = SemanticMap(bundleId: "com.googlecode.iterm2", appName: "iTerm2", windowTitle: "agy", windowBounds: winBounds, nodes: [])
+        if case .toolCall(let chordStep, _) = router.deterministicAction(for: "Focus tab three", semanticMap: emptyMap, mode: mode, desktopContext: ctx) {
+            #expect(chordStep.tool == "ui.key_chord")
+            #expect(chordStep.arguments["key"]?.stringValue == "3")
+        } else {
+            Issue.record("Expected ui.key_chord Cmd+3 fallback")
+        }
+
+        // Conversational lead-in to default browser
+        if case .toolCall(let browserStep, _) = router.deterministicAction(for: "Let's go look at the browser", semanticMap: emptyMap, mode: mode, desktopContext: ctx) {
+            #expect(browserStep.tool == "app.focus")
+            #expect(browserStep.arguments["app"]?.stringValue == "Vivaldi")
+        } else {
+            Issue.record("Expected app.focus Vivaldi for conversational lead-in")
+        }
+
+        // Switch back to previous application window
+        if case .toolCall(let prevStep, _) = router.deterministicAction(for: "Switch back to the last application window", semanticMap: emptyMap, mode: mode, desktopContext: ctx) {
+            #expect(prevStep.tool == "app.focus")
+            #expect(prevStep.arguments["app"]?.stringValue == "iTerm2")
+        } else {
+            Issue.record("Expected app.focus iTerm2 for previous app switch")
+        }
+    }
+
+    @Test("AutoIntentRouter fast-paths conversational UI and never auto-dispatches ambient chatter to coding agents")
+    func autoIntentConversationalAndSafeAmbientGate() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wingsuit-ambient-\(UUID().uuidString)", isDirectory: true)
+        let modesDir = tempDir.appendingPathComponent("modes", isDirectory: true)
+        let routinesDir = tempDir.appendingPathComponent("routines", isDirectory: true)
+        try FileManager.default.createDirectory(at: modesDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: routinesDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let bus = EventBus()
+        let modeManager = ModeManager(modesDirectory: modesDir, eventBus: bus)
+        let routineManager = RoutineManager(routinesDirectory: routinesDir)
+        let providerManager = ProviderManager(
+            fileURL: tempDir.appendingPathComponent("providers.json"),
+            secretStore: InMemorySecretStore()
+        )
+        let router = AutoIntentRouter(
+            routineManager: routineManager,
+            modeManager: modeManager,
+            providerManager: providerManager,
+            appleIntelligence: AppleIntelligenceClient()
+        )
+        let ctx = DesktopContext(
+            frontmostAppName: "iTerm2",
+            runningApps: [RunningAppInfo(name: "Vivaldi", bundleId: "com.vivaldi.Vivaldi", pid: 200)],
+            defaultBrowserName: "Vivaldi"
+        )
+
+        #expect(await router.classify(utterance: "Let's go look at the browser", activeAppName: "iTerm2", contextVariables: [:], desktopContext: ctx) == .uiPilot(utterance: "Let's go look at the browser"))
+        #expect(await router.classify(utterance: "Switch back to the last application window", activeAppName: "Vivaldi", contextVariables: [:], desktopContext: ctx) == .uiPilot(utterance: "Switch back to the last application window"))
+
+        let ambientLane = await router.classify(
+            utterance: "A massive project that's gonna take tens of millions of dollars",
+            activeAppName: "Vivaldi",
+            contextVariables: [:],
+            desktopContext: ctx
+        )
+        switch ambientLane {
+        case .agentDispatch:
+            Issue.record("Unaddressed ambient chatter must never auto-dispatch to a coding agent")
+        default:
+            break
+        }
+    }
 }

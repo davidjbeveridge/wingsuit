@@ -14,6 +14,8 @@ public final class FloatingPillModel: ObservableObject {
     @Published public var isInputFocused: Bool = false
     @Published public var isCompact: Bool = false
     @Published public var isListening: Bool = true
+    @Published public var isSystemAudioSuppressed: Bool = false
+    @Published public var predictivePreview: String? = nil
     @Published public var feedbackMode: FeedbackMode = .silentHUD
     @Published public var dockPosition: PillDockPosition? = .topCenter
     @Published public var autoOrientation: PillOrientation = .horizontal
@@ -197,24 +199,28 @@ public struct FloatingPillView: View {
         HStack(spacing: 8) {
             DragGripHandle(vertical: false)
 
-            // Mic Listening Toggle Button + Waveform
+            // Mic Listening Toggle Button + Waveform + Speaker-Bleed Shield indicator
             Button(action: onToggleListening) {
                 HStack(spacing: 4) {
-                    Image(systemName: model.isListening ? "mic.fill" : "mic.slash.fill")
+                    Image(systemName: model.isSystemAudioSuppressed ? "speaker.slash.fill" : (model.isListening ? "mic.fill" : "mic.slash.fill"))
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(model.isListening ? modeAccent : Color(wingsuitRGBA: tokens.colors.text.muted, fallback: .gray))
-                    AudioWaveformBars(level: model.isListening ? model.audioLevel : 0, accent: model.isListening ? modeAccent : .gray)
+                        .foregroundStyle(
+                            model.isSystemAudioSuppressed
+                                ? Color(wingsuitRGBA: tokens.colors.accent.yieldAmber, fallback: .orange)
+                                : (model.isListening ? modeAccent : Color(wingsuitRGBA: tokens.colors.text.muted, fallback: .gray))
+                        )
+                    AudioWaveformBars(level: (model.isListening && !model.isSystemAudioSuppressed) ? model.audioLevel : 0, accent: model.isListening ? modeAccent : .gray)
                         .frame(width: 22, height: 16)
                 }
                 .padding(.horizontal, 6)
                 .padding(.vertical, 4)
                 .background(
-                    (model.isListening ? modeAccent : Color.gray).opacity(0.12),
+                    (model.isSystemAudioSuppressed ? Color.orange : (model.isListening ? modeAccent : Color.gray)).opacity(0.12),
                     in: Capsule()
                 )
             }
             .buttonStyle(.plain)
-            .help(model.isListening ? "Listening ON — Click to Mute (⌘⇧L)" : "Listening OFF — Click to Unmute (⌘⇧L)")
+            .help(model.isSystemAudioSuppressed ? "Mic Shielded (Computer Audio Playing)" : (model.isListening ? "Listening ON — Click to Mute (⌘⇧L)" : "Listening OFF — Click to Unmute (⌘⇧L)"))
 
             // Mode Switcher Menu
             Menu {
@@ -247,12 +253,23 @@ public struct FloatingPillView: View {
             .menuStyle(.borderlessButton)
             .fixedSize()
 
-            // Click-to-focus Inline Hybrid Input
+            // Click-to-focus Inline Hybrid Input + Live Predictive Preview
             if !model.isCompact || model.isInputFocused {
+                let placeholderText: String = {
+                    if let preview = model.predictivePreview, !preview.isEmpty, !model.partialTranscript.isEmpty {
+                        return "🎙 \(model.partialTranscript)  \(preview)"
+                    } else if let preview = model.predictivePreview, !preview.isEmpty {
+                        return preview
+                    } else if !model.partialTranscript.isEmpty {
+                        return "🎙 \(model.partialTranscript)"
+                    } else {
+                        return "Ask or command… (⌘D)"
+                    }
+                }()
                 HybridCommandTextField(
                     text: $model.inputText,
                     isFocused: $model.isInputFocused,
-                    placeholder: model.partialTranscript.isEmpty ? "Ask or command… (⌘D)" : "🎙 \(model.partialTranscript)",
+                    placeholder: placeholderText,
                     onFocusRequested: onRequestInputFocus,
                     onSubmit: onSubmitCommand,
                     onCancel: onCancelInput
@@ -808,8 +825,13 @@ public final class FloatingPillPanel: NSPanel {
                     self.model.audioLevel = level
                 case .transcriptPartial(let partial, _):
                     self.model.partialTranscript = partial
-                case .transcriptCommitted, .hardAbortTriggered:
+                case .predictivePreviewChanged(let preview):
+                    self.model.predictivePreview = preview
+                case .systemAudioSuppressionChanged(let suppressed):
+                    self.model.isSystemAudioSuppressed = suppressed
+                case .transcriptCommitted, .hardAbortTriggered, .hudClear:
                     self.model.partialTranscript = ""
+                    self.model.predictivePreview = nil
                 case .listeningToggled(let listening):
                     self.model.isListening = listening
                 case .feedbackModeChanged(let fbMode):

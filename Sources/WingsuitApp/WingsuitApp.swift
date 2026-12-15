@@ -177,10 +177,24 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         case .transcriptPartial(let text, _):
             guard let mode = modeManager.activeMode() else { return }
             let map = semanticMapEngine.latestMap()
-            system1Router.handlePartialTranscript(text: text, mode: mode, semanticMap: map) { [weak self] step in
+            let ctx = await DesktopContext.capture(previousApp: semanticMapEngine.previousExternalAppInfo())
+            system1Router.handlePartialTranscript(
+                text: text,
+                mode: mode,
+                semanticMap: map,
+                desktopContext: ctx,
+                onPredictivePreview: { [eventBus] preview in
+                    eventBus.publish(.predictivePreviewChanged(preview))
+                }
+            ) { [weak self] step in
                 guard let self else { return }
                 _ = await self.actionExecutor.execute(steps: [step], mode: mode)
             }
+
+        case .semanticMapUpdated(let map):
+            let appNames = await DesktopContext.capture(previousApp: semanticMapEngine.previousExternalAppInfo()).runningApps.map(\.name)
+            let nodeNames = map.nodes.prefix(40).map(\.displayName)
+            hexAudioBridge.updateContextualVocabulary(appNames + nodeNames)
 
         case .transcriptCommitted(let text, let kind, let channel, let initialContext):
             guard let mode = modeManager.activeMode() else { return }
@@ -276,6 +290,7 @@ final class WingsuitOrchestrator: @unchecked Sendable {
     ) async {
         system1Router.cancelSpeculativeWork()
         arbitrator.clearHumanYieldForExplicitCommand()
+        eventBus.publish(.predictivePreviewChanged(nil))
         WingsuitLog.routing.notice("Processing utterance (\(kind.rawValue, privacy: .public)) in mode '\(mode.id, privacy: .public)': \(text, privacy: .public)")
 
         // Onboarding 10s Live Test trigger ("Highlight the Done button")
@@ -315,7 +330,7 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             currentMap = semanticMapEngine.latestMap()
         }
 
-        let desktopContext = await DesktopContext.capture()
+        let desktopContext = await DesktopContext.capture(previousApp: semanticMapEngine.previousExternalAppInfo())
 
         // Always-On Intent Router when running Auto mode or explicit `/` slash command
         if mode.id == "auto" || mode.id == "continuous-voice" || text.trimmingCharacters(in: .whitespaces).hasPrefix("/") {
@@ -412,13 +427,25 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         axConfig: AXTreeConfig,
         enrichedContext: [String: JSONValue]
     ) async {
+        var effectiveMap = currentMap
+        var screenshotData: Data?
+        if (effectiveMap?.prunedForSystem1().count ?? 0) < 3, ScreenStream.hasScreenCapturePermission() {
+            if let png = try? await screenStream.capturePNGSnapshot() {
+                screenshotData = png
+                if let map = effectiveMap {
+                    effectiveMap = await semanticMapEngine.augmentWithOCRIfSparse(map: map, pngData: png)
+                }
+            }
+        }
+
         let decision = await system1Router.route(
             utterance: utterance,
             kind: kind,
             mode: mode,
-            semanticMap: currentMap,
+            semanticMap: effectiveMap,
             isSpeculative: false,
-            desktopContext: desktopContext
+            desktopContext: desktopContext,
+            screenshotJPEGData: screenshotData
         )
 
         switch decision {
@@ -825,6 +852,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let launchSettings = settingsStore.current()
         hexAudioBridge.setListeningEnabled(launchSettings.listeningEnabledByDefault)
+        hexAudioBridge.setSystemAudioSuppressionEnabled(launchSettings.suppressMicDuringSystemAudio)
+        hexAudioBridge.setSTTEngine(launchSettings.sttEngine)
+        screenStream.setOnSystemAudioLevel { [hexAudioBridge] level in
+            hexAudioBridge.updateSystemAudioLevel(level)
+        }
         hexAudioBridge.setOnSpeechActivity { [voiceFeedback] in
             voiceFeedback.stopSpeaking()
         }
@@ -832,6 +864,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hexAudioBridge.setTTSPlaybackActive(speaking)
         }
         voiceFeedback.setFeedbackMode(launchSettings.defaultFeedbackMode, persist: false)
+        let initialAppNames = DesktopContext.capture().runningApps.map(\.name)
+        hexAudioBridge.updateContextualVocabulary(initialAppNames)
 
         let pill = FloatingPillPanel(
             eventBus: eventBus,
@@ -1000,6 +1034,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 mcpClientManager: mcpClientManager,
                 onFeedbackModeChanged: { [weak self] mode in
                     self?.voiceFeedback.setFeedbackMode(mode, persist: true)
+                },
+                onSettingsSaved: { [weak self] saved in
+                    guard let self else { return }
+                    self.hexAudioBridge.setSystemAudioSuppressionEnabled(saved.suppressMicDuringSystemAudio)
+                    self.hexAudioBridge.setSTTEngine(saved.sttEngine)
                 },
                 onTestVoice: { [weak self] text in
                     guard let self else { return }
