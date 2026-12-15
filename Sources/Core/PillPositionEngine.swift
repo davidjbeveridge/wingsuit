@@ -139,9 +139,10 @@ public enum PillPositionEngine {
         isDirectionInvertedFromDevice: Bool
     ) -> CGVector {
         // Under natural scrolling (`isDirectionInvertedFromDevice == true`), moving fingers UP emits negative scrollingDeltaY,
-        // and moving fingers RIGHT emits negative scrollingDeltaX. Under classic scrolling, UP emits positive scrollingDeltaY.
-        let sign: CGFloat = isDirectionInvertedFromDevice ? -1.0 : 1.0
-        return CGVector(dx: scrollingDeltaX * sign, dy: scrollingDeltaY * sign)
+        // while moving fingers RIGHT emits positive scrollingDeltaX. Classic scrolling inverts both.
+        let dx = isDirectionInvertedFromDevice ? scrollingDeltaX : -scrollingDeltaX
+        let dy = isDirectionInvertedFromDevice ? -scrollingDeltaY : scrollingDeltaY
+        return CGVector(dx: dx, dy: dy)
     }
 
     /// Resolves the target perimeter dock position from a swipe vector (`+dx` right, `+dy` up).

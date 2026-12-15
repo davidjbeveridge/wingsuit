@@ -71,12 +71,17 @@ struct PillPositionEngineTests {
 
     @Test("Normalizes natural and classic trackpad deltas into screen-space swipe direction")
     func trackpadDirectionNormalization() {
-        // Natural scrolling: fingers swipe UP -> deltaY < 0, isDirectionInvertedFromDevice = true -> +dy
-        let naturalUp = PillPositionEngine.screenSpaceVector(scrollingDeltaX: 0, scrollingDeltaY: -80, isDirectionInvertedFromDevice: true)
-        #expect(naturalUp.dy == 80)
+        // Natural scrolling: fingers swipe UP -> deltaY < 0 -> +dy; fingers swipe RIGHT -> deltaX > 0 -> +dx
+        let naturalUpRight = PillPositionEngine.screenSpaceVector(scrollingDeltaX: 60, scrollingDeltaY: -80, isDirectionInvertedFromDevice: true)
+        #expect(naturalUpRight.dx == 60)
+        #expect(naturalUpRight.dy == 80)
 
-        // Classic scrolling: fingers swipe UP -> deltaY > 0, isDirectionInvertedFromDevice = false -> +dy
-        let classicUp = PillPositionEngine.screenSpaceVector(scrollingDeltaX: 0, scrollingDeltaY: 80, isDirectionInvertedFromDevice: false)
-        #expect(classicUp.dy == 80)
+        let naturalLeft = PillPositionEngine.screenSpaceVector(scrollingDeltaX: -60, scrollingDeltaY: 0, isDirectionInvertedFromDevice: true)
+        #expect(naturalLeft.dx == -60)
+
+        // Classic scrolling: fingers swipe UP -> deltaY > 0 -> +dy; fingers swipe RIGHT -> deltaX < 0 -> +dx
+        let classicUpRight = PillPositionEngine.screenSpaceVector(scrollingDeltaX: -60, scrollingDeltaY: 80, isDirectionInvertedFromDevice: false)
+        #expect(classicUpRight.dx == 60)
+        #expect(classicUpRight.dy == 80)
     }
 }
