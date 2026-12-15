@@ -40,11 +40,35 @@ cp "$REPO_ROOT"/Resources/AppIcon.appiconset/icon_*.png "$TMP_ICONSET/"
 iconutil -c icns -o "$RESOURCES_DIR/AppIcon.icns" "$TMP_ICONSET"
 rm -rf "$TMP_ICONSET_PARENT"
 
-# Ad-hoc codesign with stable bundle identifier and entitlements so macOS TCC permissions persist
-codesign --force --deep --sign - \
-    --identifier "com.wingsuit.app" \
-    --entitlements "$REPO_ROOT/Wingsuit.entitlements" \
-    "$BUNDLE_DIR"
+# Select signing identity: explicit CODESIGN_IDENTITY env -> Developer ID Application -> Apple Development -> ad-hoc (-)
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+        | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
+fi
+if [[ -z "$SIGN_IDENTITY" ]]; then
+    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+        | awk -F'"' '/Apple Development:/ { print $2; exit }')"
+fi
+if [[ -z "$SIGN_IDENTITY" ]]; then
+    SIGN_IDENTITY="-"
+fi
+
+echo "Signing with identity: $SIGN_IDENTITY"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    codesign --force --deep --sign - \
+        --identifier "com.wingsuit.app" \
+        --entitlements "$REPO_ROOT/Wingsuit.entitlements" \
+        "$BUNDLE_DIR"
+else
+    codesign --force --deep --sign "$SIGN_IDENTITY" \
+        --options runtime \
+        --timestamp \
+        --identifier "com.wingsuit.app" \
+        --entitlements "$REPO_ROOT/Wingsuit.entitlements" \
+        "$BUNDLE_DIR"
+fi
 
 codesign --verify --verbose=2 "$BUNDLE_DIR"
+codesign -dr - "$BUNDLE_DIR"
 echo "Successfully built and signed: $BUNDLE_DIR"
