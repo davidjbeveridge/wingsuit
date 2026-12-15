@@ -30,6 +30,40 @@ public final class AutoIntentRouter: @unchecked Sendable {
         self.appleIntelligence = appleIntelligence
     }
 
+    /// Extracts a wake-addressed assistant query (`"Hey Wingsuit ..."`, `"OK Wingsuit ..."`, `"Ask Wingsuit ..."`, `"Wingsuit, ..."`)
+    /// while preserving reserved control/override phrases (`"wingsuit stop"`, `"wingsuit resume"`, `"wingsuit online"`, `"wingsuit command"`).
+    public static func extractWakeQuery(from utterance: String) -> String? {
+        let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+
+        let reservedAfterWake = [
+            "stop", "pause", "mute", "off", "stand down", "abort", "cancel",
+            "resume", "online", "wake up", "back", "on", "command", "end command"
+        ]
+
+        let wakePrefixes = ["hey wingsuit", "ok wingsuit", "okay wingsuit", "ask wingsuit", "wingsuit"]
+        for prefix in wakePrefixes {
+            guard lower.hasPrefix(prefix) else { continue }
+            let remainderStart = trimmed.index(trimmed.startIndex, offsetBy: prefix.count)
+            if remainderStart < trimmed.endIndex {
+                let nextChar = trimmed[remainderStart]
+                guard nextChar.isWhitespace || nextChar == "," || nextChar == ":" || nextChar == "." else {
+                    continue
+                }
+            }
+            let rest = String(trimmed[remainderStart...])
+                .trimmingCharacters(in: CharacterSet(charactersIn: ",:. \t\n\r"))
+            guard !rest.isEmpty else { return nil }
+            let restLower = rest.lowercased()
+            if reservedAfterWake.contains(where: { restLower == $0 || restLower.hasPrefix($0 + " ") }) {
+                return nil
+            }
+            return rest
+        }
+        return nil
+    }
+
     public func classify(
         utterance: String,
         activeAppName: String,
@@ -39,6 +73,73 @@ public final class AutoIntentRouter: @unchecked Sendable {
         let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
 
+        // 0. Wake-addressed queries ("Hey Wingsuit ...", "Wingsuit, ...")
+        if let wakeQuery = Self.extractWakeQuery(from: trimmed) {
+            if let coreLane = classifyDeterministicCore(
+                trimmed: wakeQuery,
+                lower: wakeQuery.lowercased(),
+                contextVariables: contextVariables,
+                desktopContext: desktopContext
+            ) {
+                return coreLane
+            }
+            return .hudAnswer(prompt: wakeQuery)
+        }
+
+        if let coreLane = classifyDeterministicCore(
+            trimmed: trimmed,
+            lower: lower,
+            contextVariables: contextVariables,
+            desktopContext: desktopContext
+        ) {
+            return coreLane
+        }
+
+        // 5. On-device Apple FoundationModels intent classification when available
+        let agentIds = providerManager.profiles(in: .localCodingAgents).map(\.id)
+        let routineSummaries = routineManager.allRoutines().map { "\($0.id): \($0.name)" }
+        let modeIds = modeManager.allModes().map(\.id)
+        let openApps = desktopContext?.runningApps.map(\.name) ?? []
+
+        if let classified = await appleIntelligence.classifyIntent(
+            utterance: trimmed,
+            activeApp: activeAppName,
+            openApps: openApps,
+            availableAgents: agentIds,
+            routineSummaries: routineSummaries,
+            modeIds: modeIds
+        ) {
+            switch classified.lane {
+            case "agent_dispatch":
+                // Safety gate: unaddressed speech without an explicit agent prefix/routine must never auto-invoke CLI agents.
+                return .ignore
+            case "mode_handoff":
+                if let mId = classified.modeId, modeManager.mode(id: mId) != nil {
+                    return .modeHandoff(modeId: mId)
+                }
+            case "routine":
+                if let rId = classified.routineId, let r = routineManager.routine(id: rId) {
+                    let rendered = RoutineManager.renderTemplate(r.template, variables: contextVariables)
+                    return .routine(r, renderedPrompt: rendered)
+                }
+            case "hud_answer":
+                return .hudAnswer(prompt: trimmed)
+            case "ignore", "noop":
+                return .ignore
+            default:
+                break
+            }
+        }
+
+        return .uiPilot(utterance: trimmed)
+    }
+
+    private func classifyDeterministicCore(
+        trimmed: String,
+        lower: String,
+        contextVariables: [String: String],
+        desktopContext: DesktopContext?
+    ) -> IntentLane? {
         // 1. Explicit Routine slash command or voice trigger phrase
         if let matched = routineManager.match(utterance: trimmed) {
             if matched.routine.targetKind == .modeHandoff, let modeId = matched.routine.modeHandoffId {
@@ -87,12 +188,16 @@ public final class AutoIntentRouter: @unchecked Sendable {
         // 4. Deterministic UI & app-control action verbs stay directly on the fast ui_pilot path (0ms)
         let uiVerbs = [
             "click ", "tap ", "press ", "hit ", "hover ", "move to ", "point at ",
-            "highlight ", "focus ", "open ", "launch ", "start ", "switch ", "switched ",
-            "bring ", "activate ", "go to ", "show ", "hide ", "minimize ", "close ",
-            "quit ", "type ", "write ", "enter text ", "scroll ", "select ",
+            "highlight ", "focus ", "open ", "launch ", "start ", "run ", "switch ", "switched ",
+            "bring ", "activate ", "go to ", "show ", "hide ", "minimize", "close ",
+            "quit ", "type ", "write ", "enter text ", "scroll ", "select ", "select all",
             "double click", "double-click", "right click", "right-click",
-            "new tab", "close tab", "next tab", "previous tab", "go back", "go forward",
-            "copy ", "paste ", "undo", "let's go look at", "let's look at", "lets look at",
+            "new tab", "new window", "close tab", "next tab", "previous tab", "go back", "go forward",
+            "refresh", "reload", "full screen", "fullscreen", "open settings", "preferences",
+            "copy ", "paste ", "cut", "undo", "redo", "save",
+            "zoom in", "zoom out", "reset zoom", "page up", "page down",
+            "play", "pause", "find ", "search for ", "google ",
+            "let's go look at", "let's look at", "lets look at",
             "look at ", "let's switch to", "let's open", "take me to", "pull up",
             "go look at", "switch back", "last app", "previous app",
             "last application", "previous window", "last window"
@@ -117,42 +222,6 @@ public final class AutoIntentRouter: @unchecked Sendable {
             }
         }
 
-        // 5. On-device Apple FoundationModels intent classification when available
-        let agentIds = providerManager.profiles(in: .localCodingAgents).map(\.id)
-        let routineSummaries = routineManager.allRoutines().map { "\($0.id): \($0.name)" }
-        let modeIds = modeManager.allModes().map(\.id)
-        let openApps = desktopContext?.runningApps.map(\.name) ?? []
-
-        if let classified = await appleIntelligence.classifyIntent(
-            utterance: trimmed,
-            activeApp: activeAppName,
-            openApps: openApps,
-            availableAgents: agentIds,
-            routineSummaries: routineSummaries,
-            modeIds: modeIds
-        ) {
-            switch classified.lane {
-            case "agent_dispatch":
-                // Safety gate: unaddressed speech without an explicit agent prefix/routine must never auto-invoke CLI agents.
-                return .ignore
-            case "mode_handoff":
-                if let mId = classified.modeId, modeManager.mode(id: mId) != nil {
-                    return .modeHandoff(modeId: mId)
-                }
-            case "routine":
-                if let rId = classified.routineId, let r = routineManager.routine(id: rId) {
-                    let rendered = RoutineManager.renderTemplate(r.template, variables: contextVariables)
-                    return .routine(r, renderedPrompt: rendered)
-                }
-            case "hud_answer":
-                return .hudAnswer(prompt: trimmed)
-            case "ignore", "noop":
-                return .ignore
-            default:
-                break
-            }
-        }
-
-        return .uiPilot(utterance: trimmed)
+        return nil
     }
 }

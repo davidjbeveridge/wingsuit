@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+@testable import WingsuitActuators
 @testable import WingsuitArbitration
 @testable import WingsuitCore
 @testable import WingsuitRouting
@@ -672,5 +673,212 @@ struct AutoIntentRouterAndRoutineTests {
         #expect(await intentRouter.classify(utterance: "Let's look at the Walmart tab", activeAppName: "Vivaldi", contextVariables: [:], desktopContext: ctx) == .uiPilot(utterance: "Let's look at the Walmart tab"))
         #expect(await intentRouter.classify(utterance: "Look at the Walmart", activeAppName: "Vivaldi", contextVariables: [:], desktopContext: ctx) == .uiPilot(utterance: "Look at the Walmart"))
         #expect(await intentRouter.classify(utterance: "walmart.com tab switch", activeAppName: "Vivaldi", contextVariables: [:], desktopContext: ctx) == .uiPilot(utterance: "walmart.com tab switch"))
+    }
+
+    @Test("Wake-addressed assistant queries vs UI commands and reserved stop/resume words")
+    func wakeQueryAndOverrideExclusion() async throws {
+        #expect(AutoIntentRouter.extractWakeQuery(from: "Hey Wingsuit, what is on my screen?") == "what is on my screen?")
+        #expect(AutoIntentRouter.extractWakeQuery(from: "Wingsuit: explain this Swift error") == "explain this Swift error")
+        #expect(AutoIntentRouter.extractWakeQuery(from: "OK Wingsuit how many tabs are open") == "how many tabs are open")
+        #expect(AutoIntentRouter.extractWakeQuery(from: "wingsuit stop") == nil)
+        #expect(AutoIntentRouter.extractWakeQuery(from: "wingsuit resume") == nil)
+        #expect(AutoIntentRouter.extractWakeQuery(from: "wingsuit online") == nil)
+        #expect(AutoIntentRouter.extractWakeQuery(from: "wingsuit command") == nil)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wingsuit-wake-\(UUID().uuidString)", isDirectory: true)
+        let modesDir = tempDir.appendingPathComponent("modes", isDirectory: true)
+        let routinesDir = tempDir.appendingPathComponent("routines", isDirectory: true)
+        try FileManager.default.createDirectory(at: modesDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: routinesDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let bus = EventBus()
+        let intentRouter = AutoIntentRouter(
+            routineManager: RoutineManager(routinesDirectory: routinesDir),
+            modeManager: ModeManager(modesDirectory: modesDir, eventBus: bus),
+            providerManager: ProviderManager(fileURL: tempDir.appendingPathComponent("providers.json"), secretStore: InMemorySecretStore()),
+            appleIntelligence: AppleIntelligenceClient()
+        )
+        let ctx = DesktopContext(frontmostAppName: "Xcode", runningApps: [])
+
+        #expect(await intentRouter.classify(utterance: "Hey Wingsuit, what is on my screen?", activeAppName: "Xcode", contextVariables: [:], desktopContext: ctx) == .hudAnswer(prompt: "what is on my screen?"))
+        #expect(await intentRouter.classify(utterance: "Wingsuit, click the Done button", activeAppName: "Wingsuit", contextVariables: [:], desktopContext: ctx) == .uiPilot(utterance: "click the Done button"))
+    }
+
+    @Test("System1 deterministic coverage: setup buttons, macOS shortcuts, multi-step find/navigate & hallucination guard")
+    func system1ExtendedDeterministicAndHallucinationGuard() {
+        let bus = EventBus()
+        let store = RuntimeStateStore()
+        let router = System1Router(eventBus: bus, stateStore: store, toolRegistry: ExternalToolRegistry())
+        let mode = ModeManifest(
+            id: "auto",
+            name: "Auto",
+            description: "Test",
+            icon: "paperplane",
+            accentColor: "#06B6D4",
+            trigger: TriggerConfig(type: .hybridVadOrDelimiter),
+            sensors: SensorsConfig(),
+            arbitration: ArbitrationConfig(),
+            hud: HUDConfig(visibleInScreenshare: false, pillStyle: "expanded_hybrid", renderTargets: ["floating_pill"]),
+            routing: RoutingConfig(),
+            tools: ["ui.click", "ui.key_chord", "ui.type_text", "app.focus", "hud.highlight_node"]
+        )
+
+        let doneRect = SemanticRect(x: 520, y: 580, width: 110, height: 34)
+        let runTestRect = SemanticRect(x: 340, y: 580, width: 160, height: 34)
+        let setupMap = SemanticMap(
+            timestamp: Date(),
+            bundleId: "com.wingsuit.app",
+            appName: "Wingsuit",
+            windowTitle: "Wingsuit Setup",
+            windowBounds: SemanticRect(x: 100, y: 100, width: 700, height: 550),
+            nodes: [
+                SemanticNode(id: "ax_1", role: "AXButton", title: "Done", bounds: doneRect, normalizedBounds: doneRect),
+                SemanticNode(id: "ax_2", role: "AXButton", title: "Run Highlight Test", bounds: runTestRect, normalizedBounds: runTestRect)
+            ]
+        )
+
+        if case .toolCall(let doneClick, _) = router.deterministicAction(for: "Click the done button", semanticMap: setupMap, mode: mode) {
+            #expect(doneClick.tool == "ui.click")
+            #expect(doneClick.nodeId == "ax_1")
+        } else {
+            Issue.record("Expected deterministic click on Done button")
+        }
+
+        if case .toolCall(let runClick, _) = router.deterministicAction(for: "Run highlight test now", semanticMap: setupMap, mode: mode) {
+            #expect(runClick.tool == "ui.click")
+            #expect(runClick.nodeId == "ax_2")
+        } else {
+            Issue.record("Expected deterministic click on Run Highlight Test button")
+        }
+
+        if case .toolCall(let closeChord, _) = router.deterministicAction(for: "Close Wingsuit setup", semanticMap: setupMap, mode: mode) {
+            #expect(closeChord.tool == "ui.key_chord")
+            #expect(closeChord.arguments["key"] == .string("w"))
+            #expect(closeChord.arguments["modifiers"] == .array([.string("cmd")]))
+        } else {
+            Issue.record("Expected cmd+w for Close Wingsuit setup")
+        }
+
+        if case .toolCall(let refreshChord, _) = router.deterministicAction(for: "Refresh", semanticMap: setupMap, mode: mode) {
+            #expect(refreshChord.tool == "ui.key_chord")
+            #expect(refreshChord.arguments["key"] == .string("r"))
+        } else {
+            Issue.record("Expected cmd+r for Refresh")
+        }
+
+        if case .toolCall(let minChord, _) = router.deterministicAction(for: "Minimize window", semanticMap: setupMap, mode: mode) {
+            #expect(minChord.tool == "ui.key_chord")
+            #expect(minChord.arguments["key"] == .string("m"))
+        } else {
+            Issue.record("Expected cmd+m for Minimize window")
+        }
+
+        if case .toolCall(let zoomChord, _) = router.deterministicAction(for: "Zoom in", semanticMap: setupMap, mode: mode) {
+            #expect(zoomChord.tool == "ui.key_chord")
+            #expect(zoomChord.arguments["key"] == .string("="))
+        } else {
+            Issue.record("Expected cmd+= for Zoom in")
+        }
+
+        if case .toolSteps(let findSteps, _) = router.deterministicAction(for: "Find Walmart", semanticMap: setupMap, mode: mode) {
+            #expect(findSteps.count == 3)
+            #expect(findSteps[0].tool == "ui.key_chord")
+            #expect(findSteps[0].arguments["key"] == .string("f"))
+            #expect(findSteps[1].tool == "ui.type_text")
+            #expect(findSteps[1].arguments["text"] == .string("Walmart"))
+            #expect(findSteps[2].tool == "ui.key_chord")
+            #expect(findSteps[2].arguments["key"] == .string("return"))
+        } else {
+            Issue.record("Expected 3-step find sequence for 'Find Walmart'")
+        }
+
+        if case .toolSteps(let navSteps, _) = router.deterministicAction(for: "Go to github.com", semanticMap: setupMap, mode: mode) {
+            #expect(navSteps.count == 3)
+            #expect(navSteps[0].arguments["key"] == .string("l"))
+            #expect(navSteps[1].arguments["text"] == .string("github.com"))
+            #expect(navSteps[2].arguments["key"] == .string("return"))
+        } else {
+            Issue.record("Expected 3-step URL sequence for 'Go to github.com'")
+        }
+
+        // Hallucinated node_id rejection
+        let rawHallucination = #"{"tool":"ui.click","node_id":"ax_99","arguments":{},"confidence":0.92}"#
+        let parsedMissingMap = router.parseModelDecision(rawHallucination, semanticMap: nil, isSpeculative: false)
+        #expect(parsedMissingMap == .escalate(reason: "hallucinated_node_id_ax_99"))
+        let parsedMissingNode = router.parseModelDecision(rawHallucination, semanticMap: setupMap, isSpeculative: false)
+        #expect(parsedMissingNode == .escalate(reason: "hallucinated_node_id_ax_99"))
+    }
+
+    @Test("HexAudioBridge WAV encoding and hex transcribe --json parsing")
+    func hexTranscribeWAVAndJSONHelpers() {
+        let samples: [Int16] = [0, 1000, -1000, 32767, -32768]
+        let wav = HexAudioBridge.encodeWAV16kMono(samples: samples)
+        #expect(wav.count == 44 + samples.count * 2)
+        #expect(String(data: wav.subdata(in: 0..<4), encoding: .ascii) == "RIFF")
+        #expect(String(data: wav.subdata(in: 8..<12), encoding: .ascii) == "WAVE")
+        #expect(String(data: wav.subdata(in: 36..<40), encoding: .ascii) == "data")
+
+        let okJSON = Data(#"{"version":6,"status":"transcript","text":"  Click Done  "}"#.utf8)
+        #expect(HexAudioBridge.parseHexTranscribeJSON(okJSON) == "Click Done")
+
+        let silentJSON = Data(#"{"version":6,"status":"error","code":"no-speech","message":"no speech"}"#.utf8)
+        #expect(HexAudioBridge.parseHexTranscribeJSON(silentJSON) == nil)
+    }
+
+    @Test("Configurable Neural TTS settings backward compatibility, novelty filter, WAV wrapper & Keychain reuse")
+    func neuralTTSSettingsNoveltyAndKeychain() throws {
+        let defaults = WingsuitSettings()
+        #expect(defaults.ttsEngine == .appleAVSpeech)
+
+        let legacyJSON = Data(#"{"tts_engine":"kokoro_with_avspeech_fallback","stt_engine":"hex_cli"}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(WingsuitSettings.self, from: legacyJSON)
+        #expect(decodedLegacy.ttsEngine == .kokoroLocal)
+        #expect(decodedLegacy.sttEngine == .hexCLI)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wingsuit-ttssettings-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = SettingsStore(fileURL: tempDir.appendingPathComponent("settings.json"))
+        var updated = WingsuitSettings(
+            ttsEngine: .openAI,
+            ttsVoiceName: "coral",
+            ttsModel: "gpt-4o-mini-tts",
+            ttsBaseURL: "https://example.local/v1/audio/speech",
+            ttsStyleInstructions: "Warm and natural"
+        )
+        store.save(updated)
+        store.load()
+        updated = store.current()
+        #expect(updated.ttsEngine == .openAI)
+        #expect(updated.ttsVoiceName == "coral")
+        #expect(updated.ttsModel == "gpt-4o-mini-tts")
+        #expect(updated.ttsStyleInstructions == "Warm and natural")
+
+        #expect(VoiceFeedbackController.isNoveltyVoiceIdentifier("com.apple.speech.synthesis.voice.Whisper"))
+        #expect(VoiceFeedbackController.isNoveltyVoiceIdentifier("com.apple.eloquence.en-US.Reed"))
+        #expect(!VoiceFeedbackController.isNoveltyVoiceIdentifier("com.apple.siri.natural.Nora"))
+
+        let pcm = Data([0x01, 0x00, 0xFF, 0x7F])
+        let geminiWav = VoiceFeedbackController.wrapPCM16AsWAV(pcmData: pcm, sampleRate: 24_000)
+        #expect(geminiWav.count == 48)
+        #expect(String(data: geminiWav.subdata(in: 0..<4), encoding: .ascii) == "RIFF")
+
+        let secrets = InMemorySecretStore()
+        let pm = ProviderManager(fileURL: tempDir.appendingPathComponent("providers.json"), secretStore: secrets)
+        try pm.setAPIKey("sk-provider-openai", for: "openai-api")
+        try pm.setAPIKey("gem-provider-key", for: "google-gemini")
+        #expect(pm.resolvedOpenAITTSKey() == "sk-provider-openai")
+        #expect(pm.resolvedGeminiTTSKey() == "gem-provider-key")
+
+        try pm.setTTSSecret("sk-dedicated-tts", for: .openAI)
+        #expect(pm.hasTTSSecret(for: .openAI))
+        #expect(pm.resolvedOpenAITTSKey() == "sk-dedicated-tts")
+        try pm.clearTTSSecret(for: .openAI)
+        #expect(!pm.hasTTSSecret(for: .openAI))
+        #expect(pm.resolvedOpenAITTSKey() == "sk-provider-openai")
     }
 }

@@ -50,7 +50,10 @@ public final class ActionExecutor: @unchecked Sendable {
     public func execute(steps: [ActionStep], mode: ModeManifest) async -> ActionExecutionResult {
         guard !steps.isEmpty else { return .executed }
 
-        for step in steps {
+        for (index, step) in steps.enumerated() {
+            if index > 0 {
+                try? await Task.sleep(for: .milliseconds(90))
+            }
             if arbitrator.isAborted() {
                 return .aborted
             }
@@ -619,7 +622,17 @@ public final class ActionExecutor: @unchecked Sendable {
             "return": kVK_Return, "enter": kVK_Return, "tab": kVK_Tab,
             "space": kVK_Space, "escape": kVK_Escape, "esc": kVK_Escape,
             "backspace": kVK_Delete, "delete": kVK_ForwardDelete,
-            "left": kVK_LeftArrow, "right": kVK_RightArrow, "up": kVK_UpArrow, "down": kVK_DownArrow
+            "left": kVK_LeftArrow, "right": kVK_RightArrow, "up": kVK_UpArrow, "down": kVK_DownArrow,
+            "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket,
+            "=": kVK_ANSI_Equal, "+": kVK_ANSI_Equal, "equal": kVK_ANSI_Equal, "plus": kVK_ANSI_Equal,
+            "-": kVK_ANSI_Minus, "minus": kVK_ANSI_Minus,
+            ",": kVK_ANSI_Comma, "comma": kVK_ANSI_Comma,
+            ".": kVK_ANSI_Period, "period": kVK_ANSI_Period,
+            "/": kVK_ANSI_Slash, "slash": kVK_ANSI_Slash,
+            ";": kVK_ANSI_Semicolon, "'": kVK_ANSI_Quote, "\\": kVK_ANSI_Backslash, "`": kVK_ANSI_Grave,
+            "pageup": kVK_PageUp, "page_up": kVK_PageUp,
+            "pagedown": kVK_PageDown, "page_down": kVK_PageDown,
+            "home": kVK_Home, "end": kVK_End
         ]
         return map[name.lowercased()].map { CGKeyCode($0) }
     }

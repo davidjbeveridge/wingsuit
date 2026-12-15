@@ -387,8 +387,11 @@ final class WingsuitOrchestrator: @unchecked Sendable {
 
         let desktopContext = await DesktopContext.capture(previousApp: semanticMapEngine.previousExternalAppInfo())
 
-        // Always-On Intent Router when running Auto mode or explicit `/` slash command
-        if mode.id == "auto" || mode.id == "continuous-voice" || text.trimmingCharacters(in: .whitespaces).hasPrefix("/") {
+        // Always-On Intent Router when running Auto mode, explicit `/` slash command, or wake-addressed query ("Hey Wingsuit ...")
+        if mode.id == "auto" ||
+            mode.id == "continuous-voice" ||
+            text.trimmingCharacters(in: .whitespaces).hasPrefix("/") ||
+            AutoIntentRouter.extractWakeQuery(from: text) != nil {
             let vars = buildContextVariables(utterance: text, map: currentMap, base: enrichedContext)
             let appName = currentMap?.appName ?? desktopContext.frontmostAppName ?? ""
             let lane = await autoIntentRouter.classify(
@@ -430,7 +433,13 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             case .hudAnswer(let prompt):
                 stateStore.updateHUDStatus(.escalatedSys2)
                 eventBus.publish(.hudStatusChanged(.escalatedSys2))
-                if let card = await appleIntelligence.generateCardResponse(prompt: prompt, title: mode.name) {
+                let promptLower = prompt.lowercased()
+                let screenMarkers = ["screen", "window", "this", "what am i", "what's on", "tab", "error", "button"]
+                let includeScreen = screenMarkers.contains(where: { promptLower.contains($0) })
+                let screenCtx: String? = includeScreen
+                    ? (currentMap?.compactTSV(maxNodes: 25) ?? desktopContext.promptSummary())
+                    : nil
+                if let card = await system2Client.answerQuery(prompt: prompt, screenContext: screenCtx) {
                     eventBus.publish(.coachCardPush(card))
                     let spoken = await appleIntelligence.summarizeForSpeech(card.bullets.joined(separator: " "))
                     await voiceFeedback.speakIfEnabled(spoken)
@@ -494,6 +503,18 @@ final class WingsuitOrchestrator: @unchecked Sendable {
                         pngData: png,
                         imageBounds: cropRect.map { SemanticRect($0) }
                     )
+                } else {
+                    let screenSize = await MainActor.run {
+                        NSScreen.screens.first?.frame.size ?? NSSize(width: 1440, height: 900)
+                    }
+                    let fallbackBounds = cropRect.map { SemanticRect($0) }
+                        ?? SemanticRect(x: 0, y: 0, width: screenSize.width, height: screenSize.height)
+                    effectiveMap = await semanticMapEngine.buildOCRMapFromScreenshot(
+                        pngData: png,
+                        appName: desktopContext?.frontmostAppName ?? "Screen",
+                        bundleId: desktopContext?.frontmostBundleId ?? "screen.ocr",
+                        imageBounds: fallbackBounds
+                    )
                 }
             }
         }
@@ -510,42 +531,26 @@ final class WingsuitOrchestrator: @unchecked Sendable {
 
         switch decision {
         case .toolCall(let step, _):
-            WingsuitLog.actuators.notice("Executing step '\(step.tool, privacy: .public)' (node=\(step.nodeId ?? "none", privacy: .public))")
-            let execResult = await actionExecutor.execute(steps: [step], mode: mode)
-            switch execResult {
-            case .staleTarget:
-                await escalateToSystem2(
-                    utterance: utterance,
-                    kind: kind,
-                    reason: "stale_target_bounds",
-                    semanticMap: await semanticMapEngine.captureFrontmostMap(config: axConfig, throttleBackground: false),
-                    context: enrichedContext,
-                    mode: mode
-                )
-            case .executed:
-                if let targetDesc = step.nodeId ?? step.arguments["text"]?.stringValue ?? step.arguments["app"]?.stringValue {
-                    await voiceFeedback.speakIfEnabled("Done: \(step.tool) on \(targetDesc).")
-                } else {
-                    await voiceFeedback.speakIfEnabled("Executed \(step.tool).")
-                }
-            case .blocked(let reason), .failed(let reason):
-                WingsuitLog.actuators.error("ActionExecutor \(step.tool, privacy: .public) did not complete: \(reason, privacy: .public)")
-                eventBus.publish(.coachCardPush(CoachCard(
-                    title: "Action Blocked / Failed",
-                    bullets: [reason],
-                    accentHex: "#F59E0B",
-                    ttlSeconds: 4.5
-                )))
-                stateStore.updateHUDStatus(.idle)
-                eventBus.publish(.hudStatusChanged(.idle))
-            case .yieldedToHuman:
-                WingsuitLog.actuators.notice("ActionExecutor yielded to human cursor")
-                stateStore.updateHUDStatus(.humanYield)
-                eventBus.publish(.hudStatusChanged(.humanYield))
-            case .aborted:
-                stateStore.updateHUDStatus(.idle)
-                eventBus.publish(.hudStatusChanged(.idle))
-            }
+            await executePilotSteps(
+                [step],
+                utterance: utterance,
+                kind: kind,
+                effectiveMap: effectiveMap,
+                axConfig: axConfig,
+                enrichedContext: enrichedContext,
+                mode: mode
+            )
+
+        case .toolSteps(let steps, _):
+            await executePilotSteps(
+                steps,
+                utterance: utterance,
+                kind: kind,
+                effectiveMap: effectiveMap,
+                axConfig: axConfig,
+                enrichedContext: enrichedContext,
+                mode: mode
+            )
 
         case .coachCard(let card):
             eventBus.publish(.coachCardPush(card))
@@ -558,12 +563,62 @@ final class WingsuitOrchestrator: @unchecked Sendable {
                 utterance: utterance,
                 kind: kind,
                 reason: reason,
-                semanticMap: currentMap,
+                semanticMap: effectiveMap ?? currentMap,
                 context: enrichedContext,
                 mode: mode
             )
 
         case .noop:
+            stateStore.updateHUDStatus(.idle)
+            eventBus.publish(.hudStatusChanged(.idle))
+        }
+    }
+
+    private func executePilotSteps(
+        _ steps: [ActionStep],
+        utterance: String,
+        kind: UtteranceKind,
+        effectiveMap: SemanticMap?,
+        axConfig: AXTreeConfig,
+        enrichedContext: [String: JSONValue],
+        mode: ModeManifest
+    ) async {
+        guard let primary = steps.first else { return }
+        WingsuitLog.actuators.notice("Executing \(steps.count) step(s) starting with '\(primary.tool, privacy: .public)' (node=\(primary.nodeId ?? "none", privacy: .public))")
+        let execResult = await actionExecutor.execute(steps: steps, mode: mode)
+        switch execResult {
+        case .staleTarget:
+            await escalateToSystem2(
+                utterance: utterance,
+                kind: kind,
+                reason: "stale_target_bounds",
+                semanticMap: await semanticMapEngine.captureFrontmostMap(config: axConfig, throttleBackground: false) ?? effectiveMap,
+                context: enrichedContext,
+                mode: mode
+            )
+        case .executed:
+            if steps.count > 1 {
+                await voiceFeedback.speakIfEnabled("Done.")
+            } else if let targetDesc = primary.nodeId ?? primary.arguments["text"]?.stringValue ?? primary.arguments["app"]?.stringValue {
+                await voiceFeedback.speakIfEnabled("Done: \(primary.tool) on \(targetDesc).")
+            } else {
+                await voiceFeedback.speakIfEnabled("Executed \(primary.tool).")
+            }
+        case .blocked(let reason), .failed(let reason):
+            WingsuitLog.actuators.error("ActionExecutor \(primary.tool, privacy: .public) did not complete: \(reason, privacy: .public)")
+            eventBus.publish(.coachCardPush(CoachCard(
+                title: "Action Blocked / Failed",
+                bullets: [reason],
+                accentHex: "#F59E0B",
+                ttlSeconds: 4.5
+            )))
+            stateStore.updateHUDStatus(.idle)
+            eventBus.publish(.hudStatusChanged(.idle))
+        case .yieldedToHuman:
+            WingsuitLog.actuators.notice("ActionExecutor yielded to human cursor")
+            stateStore.updateHUDStatus(.humanYield)
+            eventBus.publish(.hudStatusChanged(.humanYield))
+        case .aborted:
             stateStore.updateHUDStatus(.idle)
             eventBus.publish(.hudStatusChanged(.idle))
         }
@@ -837,7 +892,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var voiceFeedback = VoiceFeedbackController(
         eventBus: eventBus,
         stateStore: stateStore,
-        settingsStore: settingsStore
+        settingsStore: settingsStore,
+        providerManager: providerManager
     )
     private lazy var autoIntentRouter = AutoIntentRouter(
         routineManager: routineManager,
@@ -1101,10 +1157,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.hexAudioBridge.setSTTEngine(saved.sttEngine)
                 },
                 onTestVoice: { [weak self] text in
-                    guard let self else { return }
-                    Task.detached(priority: .userInitiated) { [voiceFeedback = self.voiceFeedback] in
-                        await voiceFeedback.speakIfEnabled(text, force: true)
-                    }
+                    guard let self else { return "Unavailable" }
+                    return await self.voiceFeedback.speakIfEnabled(text, force: true)
                 },
                 onTestRoutine: { [weak self] routine in
                     guard let self else { return }

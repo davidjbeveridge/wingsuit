@@ -1519,6 +1519,62 @@ public final class ProviderManager: @unchecked Sendable {
         try secretStore.delete(account: oauthAccount(profileId))
     }
 
+    // MARK: - TTS Provider Secrets (Keychain)
+
+    public func setTTSSecret(_ secret: String, for engine: TTSEngineChoice) throws {
+        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        let account = ttsSecretAccount(engine)
+        if trimmed.isEmpty {
+            try secretStore.delete(account: account)
+        } else {
+            try secretStore.set(trimmed, forAccount: account)
+        }
+    }
+
+    public func ttsSecret(for engine: TTSEngineChoice) -> String? {
+        guard let raw = secretStore.get(account: ttsSecretAccount(engine)),
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func hasTTSSecret(for engine: TTSEngineChoice) -> Bool {
+        ttsSecret(for: engine) != nil
+    }
+
+    public func clearTTSSecret(for engine: TTSEngineChoice) throws {
+        try secretStore.delete(account: ttsSecretAccount(engine))
+    }
+
+    public func resolvedOpenAITTSKey() -> String? {
+        if let dedicated = ttsSecret(for: .openAI) {
+            return dedicated
+        }
+        if let providerKey = secretStore.get(account: apiKeyAccount("openai-api"))?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !providerKey.isEmpty {
+            return providerKey
+        }
+        return nil
+    }
+
+    public func resolvedGeminiTTSKey() -> String? {
+        if let dedicated = ttsSecret(for: .gemini) {
+            return dedicated
+        }
+        if let providerKey = secretStore.get(account: apiKeyAccount("google-gemini"))?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !providerKey.isEmpty {
+            return providerKey
+        }
+        return nil
+    }
+
+    private func ttsSecretAccount(_ engine: TTSEngineChoice) -> String {
+        "tts.\(engine.rawValue)"
+    }
+
     public func startOAuthPKCE(for profileId: String) async throws -> OAuthTokenSet {
         guard let prof = profile(id: profileId), let config = prof.oauthConfig else {
             throw ProviderManagerError.profileNotFound(profileId)

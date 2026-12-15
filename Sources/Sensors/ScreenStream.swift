@@ -202,8 +202,13 @@ public final class ScreenStream: @unchecked Sendable {
         }
 
         let selfBundleId = Bundle.main.bundleIdentifier ?? WingsuitConfig.bundleIdentifier
-        let excludedApps = content.applications.filter { $0.bundleIdentifier == selfBundleId }
-        let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
+        let hudWindows = content.windows.filter { window in
+            guard window.owningApplication?.bundleIdentifier == selfBundleId else {
+                return false
+            }
+            return window.windowLayer != 0 || (window.title ?? "").isEmpty
+        }
+        let filter = SCContentFilter(display: display, excludingWindows: hudWindows)
 
         let config = SCStreamConfiguration()
         config.width = display.width
@@ -262,8 +267,13 @@ public final class ScreenStream: @unchecked Sendable {
         }
 
         let selfBundleId = Bundle.main.bundleIdentifier ?? WingsuitConfig.bundleIdentifier
-        let excludedApps = content.applications.filter { $0.bundleIdentifier == selfBundleId }
-        let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
+        let hudWindows = content.windows.filter { window in
+            guard window.owningApplication?.bundleIdentifier == selfBundleId else {
+                return false
+            }
+            return window.windowLayer != 0 || (window.title ?? "").isEmpty
+        }
+        let filter = SCContentFilter(display: display, excludingWindows: hudWindows)
 
         let config = SCStreamConfiguration()
         if let cropRect, !cropRect.isEmpty {

@@ -270,7 +270,11 @@ public final class HexAudioBridge: @unchecked Sendable {
         var lastSystemAudioPeakAt: Date = .distantPast
         var isSystemAudioSuppressed = false
         var sttEngine: STTEngineChoice = .hexWithAppleFallback
-        var hexCLIProcess: Process?
+        var hexBinaryAvailable = false
+        var hexPreRollSamples: [Int16] = []
+        var hexUtteranceSamples: [Int16] = []
+        var isRecordingHexUtterance = false
+        var hexSpeechLastActiveAt: Date = .distantPast
         var dynamicVocabulary: [String] = []
         var correctionPairs: [(misheard: String, term: String)] = []
         var latestSpeechPartial: String = ""
@@ -401,6 +405,7 @@ public final class HexAudioBridge: @unchecked Sendable {
     private let hexDiscoveryURL: URL
     private let lock = OSAllocatedUnfairLock(initialState: State())
     private let ioQueue = DispatchQueue(label: "com.wingsuit.hex-bridge", qos: .userInitiated)
+    private let hexTranscribeQueue = DispatchQueue(label: "com.wingsuit.hex-transcribe", qos: .userInitiated)
     private let urlSession: URLSession
 
     public init(
@@ -419,6 +424,8 @@ public final class HexAudioBridge: @unchecked Sendable {
         cfg.timeoutIntervalForResource = 86400
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.urlSession = URLSession(configuration: cfg)
+        let hasHex = Self.findHexBinaryPath() != nil
+        lock.withLock { $0.hexBinaryAvailable = hasHex }
         loadHexVocabularyAndCorrections()
     }
 
@@ -508,19 +515,28 @@ public final class HexAudioBridge: @unchecked Sendable {
     }
 
     public func setSTTEngine(_ engine: STTEngineChoice) {
+        let hasHex = Self.findHexBinaryPath() != nil
         let changed = lock.withLock { state -> Bool in
             let diff = state.sttEngine != engine
             state.sttEngine = engine
+            state.hexBinaryAvailable = hasHex
+            state.hexPreRollSamples.removeAll(keepingCapacity: false)
+            state.hexUtteranceSamples.removeAll(keepingCapacity: false)
+            state.isRecordingHexUtterance = false
             return diff
         }
         guard changed, isListeningEnabled() else { return }
         if engine == .hexCLI {
             stopBuiltInSpeechRecognition()
-            ioQueue.async { [weak self] in
-                self?.startHexCLIIfSelected()
+            if hasHex {
+                WingsuitLog.sensors.notice("Hex Parakeet STT active via VAD + hex transcribe")
+            } else {
+                WingsuitLog.sensors.warning("Hex CLI binary not found; falling back to Apple Speech")
+                ioQueue.async { [weak self] in
+                    self?.startBuiltInSpeechRecognitionIfAuthorized()
+                }
             }
         } else {
-            stopHexCLIProcess()
             ioQueue.async { [weak self] in
                 self?.startBuiltInSpeechRecognitionIfAuthorized()
             }
@@ -546,7 +562,9 @@ public final class HexAudioBridge: @unchecked Sendable {
             ("vivelle", "Vivaldi"),
             ("vivaldy", "Vivaldi"),
             ("vivalde", "Vivaldi"),
-            ("ex code", "Xcode")
+            ("ex code", "Xcode"),
+            ("wing suit", "Wingsuit"),
+            ("wings suit", "Wingsuit")
         ]
         var vocabTerms: [String] = []
 
@@ -619,9 +637,11 @@ public final class HexAudioBridge: @unchecked Sendable {
                 state.audioEngine = nil
                 state.micFormat = nil
                 state.isMicRunning = false
+                state.hexPreRollSamples.removeAll(keepingCapacity: false)
+                state.hexUtteranceSamples.removeAll(keepingCapacity: false)
+                state.isRecordingHexUtterance = false
                 return EngineBox(engine: e)
             }
-            stopHexCLIProcess()
             stopBuiltInSpeechRecognition()
             engine.engine?.stop()
             engine.engine?.inputNode.removeTap(onBus: 0)
@@ -656,9 +676,11 @@ public final class HexAudioBridge: @unchecked Sendable {
             state.hexStreamTask = nil
             state.audioEngine = nil
             state.isMicRunning = false
+            state.hexPreRollSamples.removeAll(keepingCapacity: false)
+            state.hexUtteranceSamples.removeAll(keepingCapacity: false)
+            state.isRecordingHexUtterance = false
             return r
         }
-        stopHexCLIProcess()
         stopBuiltInSpeechRecognition()
         resources.tailSource?.cancel()
         resources.streamTask?.cancel()
@@ -779,12 +801,15 @@ public final class HexAudioBridge: @unchecked Sendable {
 
         let bus = eventBus
         let bridgeLock = lock
+        let transcribeQueue = hexTranscribeQueue
+        let hasHex = Self.findHexBinaryPath() != nil
+        bridgeLock.withLock { $0.hexBinaryAvailable = hasHex }
         let throttleState = OSAllocatedUnfairLock<(lastSent: Date, lastValue: Float)>(
             initialState: (.distantPast, -1)
         )
         startBuiltInSpeechRecognitionIfAuthorized()
 
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
             guard let samples = buffer.floatChannelData?[0] else { return }
             let frameCount = Int(buffer.frameLength)
             guard frameCount > 0 else { return }
@@ -832,15 +857,62 @@ public final class HexAudioBridge: @unchecked Sendable {
             }
 
             if !ttsActive && !suppressForBleed {
-                bridgeLock.withLock { state in
+                let isHexVADMode = bridgeLock.withLock { state -> Bool in
+                    state.sttEngine == .hexCLI && state.hexBinaryAvailable
+                }
+                let hexSamples: [Int16] = isHexVADMode ? Self.downsampleTo16kMonoPCM16(buffer) : []
+
+                let utteranceToTranscribe: [Int16]? = bridgeLock.withLock { state in
                     if normalized < max(0.055, state.noiseFloorRMS * 1.8) {
                         state.noiseFloorRMS = state.noiseFloorRMS * 0.96 + normalized * 0.04
                     }
                     let speechActiveThreshold = max(0.065, state.noiseFloorRMS * 2.4)
-                    if normalized >= speechActiveThreshold {
+                    let isActiveSpeech = normalized >= speechActiveThreshold
+                    if isActiveSpeech {
                         state.lastVoiceActivityAt = nowForBleed
                     }
+
+                    guard isHexVADMode, !hexSamples.isEmpty else { return nil }
+                    state.hexPreRollSamples.append(contentsOf: hexSamples)
+                    if state.hexPreRollSamples.count > 6400 {
+                        state.hexPreRollSamples.removeFirst(state.hexPreRollSamples.count - 6400)
+                    }
+
+                    if isActiveSpeech {
+                        if !state.isRecordingHexUtterance {
+                            state.isRecordingHexUtterance = true
+                            state.hexUtteranceSamples = state.hexPreRollSamples
+                        } else {
+                            state.hexUtteranceSamples.append(contentsOf: hexSamples)
+                        }
+                        state.hexSpeechLastActiveAt = nowForBleed
+                        if state.hexUtteranceSamples.count >= 240_000 {
+                            let captured = state.hexUtteranceSamples
+                            state.hexUtteranceSamples.removeAll(keepingCapacity: false)
+                            state.isRecordingHexUtterance = false
+                            return captured
+                        }
+                    } else if state.isRecordingHexUtterance {
+                        state.hexUtteranceSamples.append(contentsOf: hexSamples)
+                        let silenceElapsed = nowForBleed.timeIntervalSince(state.hexSpeechLastActiveAt)
+                        if silenceElapsed >= 0.55 || state.hexUtteranceSamples.count >= 240_000 {
+                            let captured = state.hexUtteranceSamples
+                            state.hexUtteranceSamples.removeAll(keepingCapacity: false)
+                            state.isRecordingHexUtterance = false
+                            if captured.count >= 4000 {
+                                return captured
+                            }
+                        }
+                    }
+                    return nil
                 }
+
+                if let captured = utteranceToTranscribe {
+                    transcribeQueue.async { [weak self] in
+                        self?.transcribeSamplesWithHex(captured)
+                    }
+                }
+
                 let reqBox = bridgeLock.withLock { state -> SpeechTapState in
                     SpeechTapState(
                         request: state.speechRequest,
@@ -855,6 +927,12 @@ public final class HexAudioBridge: @unchecked Sendable {
                         converter: reqBox.converter,
                         targetFormat: reqBox.targetFormat
                     )
+                }
+            } else {
+                bridgeLock.withLock { state in
+                    state.isRecordingHexUtterance = false
+                    state.hexUtteranceSamples.removeAll(keepingCapacity: false)
+                    state.hexPreRollSamples.removeAll(keepingCapacity: false)
                 }
             }
 
@@ -928,10 +1006,14 @@ public final class HexAudioBridge: @unchecked Sendable {
 
     private func startBuiltInSpeechRecognitionIfAuthorized() {
         guard isListeningEnabled() else { return }
-        let (hexActive, selectedEngine) = lock.withLock { ($0.hexStreamConnected, $0.sttEngine) }
+        let (hexActive, selectedEngine, hasHex) = lock.withLock { ($0.hexStreamConnected, $0.sttEngine, $0.hexBinaryAvailable) }
         guard !hexActive else { return }
-        if selectedEngine == .hexCLI, startHexCLIIfSelected() {
+        if selectedEngine == .hexCLI && hasHex {
+            WingsuitLog.sensors.notice("Hex Parakeet STT active via VAD + hex transcribe")
             return
+        }
+        if selectedEngine == .hexCLI {
+            WingsuitLog.sensors.warning("Hex CLI binary not found; falling back to Apple Speech")
         }
 
         let authStatus = SFSpeechRecognizer.authorizationStatus()
@@ -971,7 +1053,8 @@ public final class HexAudioBridge: @unchecked Sendable {
         }
         let dynamicVocab = lock.withLock { $0.dynamicVocabulary }
         let coreStrings = [
-            "Wingsuit", "iTerm2", "iTerm", "Vivaldi", "Safari", "Arc", "Finder", "Xcode",
+            "Wingsuit", "Hey Wingsuit", "OK Wingsuit", "Ask Wingsuit",
+            "iTerm2", "iTerm", "Vivaldi", "Safari", "Arc", "Finder", "Xcode",
             "Terminal", "Ghostty", "Cursor", "Visual Studio Code", "Obsidian", "Slack",
             "Codex", "Hermes", "OpenCode", "Claude",
             "focus", "switch to", "switch back", "tab", "tab one", "tab two", "tab three",
@@ -1173,81 +1256,150 @@ public final class HexAudioBridge: @unchecked Sendable {
         ioQueue.asyncAfter(deadline: .now() + .milliseconds(100), execute: work)
     }
 
-    @discardableResult
-    private func startHexCLIIfSelected() -> Bool {
-        let alreadyRunning = lock.withLock { $0.hexCLIProcess?.isRunning == true }
-        if alreadyRunning { return true }
-        let candidates = ["/opt/homebrew/bin/hex", "/usr/local/bin/hex"]
-        guard let hexPath = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-            WingsuitLog.sensors.warning("Hex CLI binary not found; falling back to Apple Speech")
-            return false
+    // MARK: - Hex CLI (VAD-segmented `hex transcribe --json`)
+
+    public static func findHexBinaryPath() -> String? {
+        let candidates = [
+            "/opt/homebrew/bin/hex",
+            "/usr/local/bin/hex",
+            "/Applications/Hex.app/Contents/MacOS/hex"
+        ]
+        return candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+    }
+
+    public static func encodeWAV16kMono(samples: [Int16]) -> Data {
+        let dataSize = UInt32(samples.count * 2)
+        let chunkSize = 36 &+ dataSize
+        var wav = Data(capacity: 44 + Int(dataSize))
+        wav.append(contentsOf: "RIFF".utf8)
+        wav.appendUInt32LE(chunkSize)
+        wav.append(contentsOf: "WAVE".utf8)
+        wav.append(contentsOf: "fmt ".utf8)
+        wav.appendUInt32LE(16)      // PCM header size
+        wav.appendUInt16LE(1)       // Linear PCM
+        wav.appendUInt16LE(1)       // Mono
+        wav.appendUInt32LE(16_000)  // Sample rate
+        wav.appendUInt32LE(32_000)  // Byte rate
+        wav.appendUInt16LE(2)       // Block align
+        wav.appendUInt16LE(16)      // Bits per sample
+        wav.append(contentsOf: "data".utf8)
+        wav.appendUInt32LE(dataSize)
+        samples.withUnsafeBufferPointer { buf in
+            for sample in buf {
+                var le = sample.littleEndian
+                withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) }
+            }
+        }
+        return wav
+    }
+
+    public static func parseHexTranscribeJSON(_ data: Data) -> String? {
+        struct Reply: Decodable {
+            let status: String?
+            let text: String?
+        }
+        guard let decoded = try? JSONDecoder().decode(Reply.self, from: data),
+              decoded.status == "transcript",
+              let text = decoded.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else {
+            return nil
+        }
+        return text
+    }
+
+    private static func downsampleTo16kMonoPCM16(_ buffer: AVAudioPCMBuffer) -> [Int16] {
+        guard let floatData = buffer.floatChannelData?[0] else { return [] }
+        let inputCount = Int(buffer.frameLength)
+        guard inputCount > 0 else { return [] }
+        let inputRate = buffer.format.sampleRate
+        guard inputRate > 0 else { return [] }
+
+        if abs(inputRate - 16_000.0) < 1.0 {
+            var out = [Int16]()
+            out.reserveCapacity(inputCount)
+            for i in 0..<inputCount {
+                let clamped = max(-1.0 as Float, min(1.0 as Float, floatData[i]))
+                out.append(Int16(clamped * 32767.0))
+            }
+            return out
+        }
+
+        let step = inputRate / 16_000.0
+        let outputCount = max(1, Int(Double(inputCount) / step))
+        var out = [Int16]()
+        out.reserveCapacity(outputCount)
+        var pos = 0.0
+        for _ in 0..<outputCount {
+            let i0 = min(inputCount - 1, Int(pos))
+            let i1 = min(inputCount - 1, i0 + 1)
+            let frac = Float(pos - Double(i0))
+            let sample = floatData[i0] + (floatData[i1] - floatData[i0]) * frac
+            let clamped = max(-1.0 as Float, min(1.0 as Float, sample))
+            out.append(Int16(clamped * 32767.0))
+            pos += step
+        }
+        return out
+    }
+
+    private func transcribeSamplesWithHex(_ samples: [Int16]) {
+        guard isListeningEnabled(), !samples.isEmpty else { return }
+        guard let hexPath = Self.findHexBinaryPath() else { return }
+
+        let started = Date()
+        let wavData = Self.encodeWAV16kMono(samples: samples)
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wingsuit-hex-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+        do {
+            try wavData.write(to: tmpURL, options: .atomic)
+        } catch {
+            WingsuitLog.sensors.error("Failed writing temporary WAV for Hex: \(error.localizedDescription, privacy: .public)")
+            return
         }
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: hexPath)
-        proc.arguments = ["listen"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = Pipe()
-
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard !data.isEmpty, let self,
-                  let text = String(data: data, encoding: .utf8) else { return }
-            for rawLine in text.split(whereSeparator: \.isNewline) {
-                let line = self.applyTranscriptCorrections(String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines))
-                guard !line.isEmpty else { continue }
-                if self.isUserOverrideActive() {
-                    if Self.detectOverrideResume(line) {
-                        self.setUserOverride(false, reason: "hex_cli_resume")
-                    }
-                    continue
-                }
-                if let emergency = Self.detectEmergencyStop(line) {
-                    self.eventBus.publish(.hardAbortTriggered(reason: "hex_cli_stop"))
-                    if emergency == .abortAndMute {
-                        self.setListeningEnabled(false)
-                    } else {
-                        self.setUserOverride(true, reason: "hex_cli_override")
-                    }
-                    continue
-                }
-                self.ingestTranscript(line, channel: .mic, isFinal: true)
-            }
-        }
-
-        proc.terminationHandler = { [weak self] _ in
-            pipe.fileHandleForReading.readabilityHandler = nil
-            self?.lock.withLock { state in
-                state.hexCLIProcess = nil
-            }
-        }
+        proc.arguments = ["transcribe", "--json", tmpURL.path]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
 
         do {
             try proc.run()
-            let box = ProcessBox(process: proc)
-            lock.withLock { $0.hexCLIProcess = box.process }
-            WingsuitLog.sensors.notice("Started Hex CLI (`hex listen`) STT stream")
-            return true
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            let elapsedMs = Int(Date().timeIntervalSince(started) * 1000.0)
+
+            if proc.terminationStatus == 0, let rawText = Self.parseHexTranscribeJSON(outData) {
+                let text = applyTranscriptCorrections(rawText)
+                guard !text.isEmpty else { return }
+                WingsuitLog.sensors.notice("Hex Parakeet (\(elapsedMs)ms): '\(text, privacy: .public)'")
+                if isUserOverrideActive() {
+                    if Self.detectOverrideResume(text) {
+                        setUserOverride(false, reason: "hex_transcribe_resume")
+                    }
+                    return
+                }
+                if let emergency = Self.detectEmergencyStop(text) {
+                    eventBus.publish(.hardAbortTriggered(reason: "hex_transcribe_stop"))
+                    if emergency == .abortAndMute {
+                        setListeningEnabled(false)
+                    } else {
+                        setUserOverride(true, reason: "hex_transcribe_override")
+                    }
+                    return
+                }
+                ingestTranscript(text, channel: .mic, isFinal: true)
+            } else if proc.terminationStatus != 0 && proc.terminationStatus != 4 {
+                let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                WingsuitLog.sensors.error("hex transcribe exited \(proc.terminationStatus): \(errStr, privacy: .public)")
+            }
         } catch {
-            WingsuitLog.sensors.error("Failed starting Hex CLI: \(error.localizedDescription, privacy: .public)")
-            return false
+            WingsuitLog.sensors.error("Failed running hex transcribe: \(error.localizedDescription, privacy: .public)")
         }
-    }
-
-    private func stopHexCLIProcess() {
-        let box = lock.withLock { state -> ProcessBox in
-            let p = state.hexCLIProcess
-            state.hexCLIProcess = nil
-            return ProcessBox(process: p)
-        }
-        if let proc = box.process, proc.isRunning {
-            proc.terminate()
-        }
-    }
-
-    private struct ProcessBox: @unchecked Sendable {
-        let process: Process?
     }
 
     private func commitPendingSpeechTranscript() {
@@ -1424,5 +1576,17 @@ public final class HexAudioBridge: @unchecked Sendable {
         } catch {
             // Hex global /events SSE is optional; local transcript JSONL tail & direct input remain active.
         }
+    }
+}
+
+private extension Data {
+    mutating func appendUInt16LE(_ value: UInt16) {
+        var le = value.littleEndian
+        Swift.withUnsafeBytes(of: &le) { append(contentsOf: $0) }
+    }
+
+    mutating func appendUInt32LE(_ value: UInt32) {
+        var le = value.littleEndian
+        Swift.withUnsafeBytes(of: &le) { append(contentsOf: $0) }
     }
 }

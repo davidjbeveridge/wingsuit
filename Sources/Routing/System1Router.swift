@@ -5,6 +5,7 @@ import WingsuitSensors
 
 public enum System1Decision: Sendable, Equatable {
     case toolCall(ActionStep, confidence: Double)
+    case toolSteps([ActionStep], confidence: Double)
     case coachCard(CoachCard)
     case escalate(reason: String)
     case noop
@@ -598,7 +599,7 @@ public final class System1Router: @unchecked Sendable {
             return .toolCall(step, confidence: 0.94)
         }
 
-        // 3. Key chords & editing shortcuts
+        // 3. Key chords & editing / macOS window shortcuts
         let keyMappings: [(phrases: [String], key: String, modifiers: [String])] = [
             (["press enter", "hit enter", "press return", "hit return"], "return", []),
             (["press tab", "hit tab"], "tab", []),
@@ -607,10 +608,30 @@ public final class System1Router: @unchecked Sendable {
             (["copy that", "copy selection", "command c"], "c", ["cmd"]),
             (["paste that", "paste here", "command v"], "v", ["cmd"]),
             (["undo that", "command z"], "z", ["cmd"]),
+            (["redo that", "redo"], "z", ["cmd", "shift"]),
+            (["select all", "highlight all"], "a", ["cmd"]),
+            (["save file", "save changes", "save"], "s", ["cmd"]),
+            (["cut that", "cut selection", "cut"], "x", ["cmd"]),
             (["new tab", "open tab"], "t", ["cmd"]),
+            (["new window", "open new window"], "n", ["cmd"]),
             (["close tab"], "w", ["cmd"]),
+            (["close window", "close this window", "close current window", "close setup", "close wingsuit setup", "close settings", "close panel"], "w", ["cmd"]),
+            (["minimize window", "minimize this window", "minimize"], "m", ["cmd"]),
+            (["hide window", "hide this app", "hide app", "hide this"], "h", ["cmd"]),
+            (["quit this app", "quit app", "quit"], "q", ["cmd"]),
+            (["full screen", "fullscreen", "toggle full screen", "enter full screen", "exit full screen"], "f", ["cmd", "ctrl"]),
+            (["refresh page", "refresh", "reload page", "reload"], "r", ["cmd"]),
+            (["open settings", "open preferences", "settings", "preferences"], ",", ["cmd"]),
             (["go back", "navigate back"], "[", ["cmd"]),
-            (["go forward", "navigate forward"], "]", ["cmd"])
+            (["go forward", "navigate forward"], "]", ["cmd"]),
+            (["zoom in", "make bigger"], "=", ["cmd"]),
+            (["zoom out", "make smaller"], "-", ["cmd"]),
+            (["reset zoom", "actual size"], "0", ["cmd"]),
+            (["page down", "next page"], "pagedown", []),
+            (["page up", "previous page"], "pageup", []),
+            (["scroll to top", "top of page", "go to top"], "up", ["cmd"]),
+            (["scroll to bottom", "bottom of page", "go to bottom"], "down", ["cmd"]),
+            (["play pause", "toggle play", "play", "pause"], "space", [])
         ]
         if allowed.contains("ui.key_chord") {
             for mapping in keyMappings where mapping.phrases.contains(where: { lower == $0 || lower.hasPrefix($0 + " ") }) {
@@ -622,6 +643,47 @@ public final class System1Router: @unchecked Sendable {
                     ]
                 )
                 return .toolCall(step, confidence: 0.94)
+            }
+        }
+
+        // 3.5 Multi-step find, web search, and URL navigation
+        if allowed.contains("ui.key_chord") && allowed.contains("ui.type_text") {
+            for findPrefix in ["search page for ", "find in page ", "find "] where lower.hasPrefix(findPrefix) {
+                let query = String(trimmed.dropFirst(findPrefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !query.isEmpty && !lower.contains("finder") {
+                    let steps = [
+                        ActionStep(tool: "ui.key_chord", arguments: ["key": .string("f"), "modifiers": .array([.string("cmd")])]),
+                        ActionStep(tool: "ui.type_text", arguments: ["text": .string(query)]),
+                        ActionStep(tool: "ui.key_chord", arguments: ["key": .string("return"), "modifiers": .array([])])
+                    ]
+                    return .toolSteps(steps, confidence: 0.93)
+                }
+            }
+
+            for searchPrefix in ["search web for ", "search for ", "google "] where lower.hasPrefix(searchPrefix) {
+                let query = String(trimmed.dropFirst(searchPrefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !query.isEmpty {
+                    let steps = [
+                        ActionStep(tool: "ui.key_chord", arguments: ["key": .string("l"), "modifiers": .array([.string("cmd")])]),
+                        ActionStep(tool: "ui.type_text", arguments: ["text": .string(query)]),
+                        ActionStep(tool: "ui.key_chord", arguments: ["key": .string("return"), "modifiers": .array([])])
+                    ]
+                    return .toolSteps(steps, confidence: 0.93)
+                }
+            }
+
+            for navPrefix in ["navigate to ", "go to ", "open "] where lower.hasPrefix(navPrefix) {
+                let rawDest = String(trimmed.dropFirst(navPrefix.count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " .,!?\"'"))
+                let destLower = rawDest.lowercased()
+                if Self.looksLikeURLOrDomain(destLower) {
+                    let steps = [
+                        ActionStep(tool: "ui.key_chord", arguments: ["key": .string("l"), "modifiers": .array([.string("cmd")])]),
+                        ActionStep(tool: "ui.type_text", arguments: ["text": .string(rawDest)]),
+                        ActionStep(tool: "ui.key_chord", arguments: ["key": .string("return"), "modifiers": .array([])])
+                    ]
+                    return .toolSteps(steps, confidence: 0.94)
+                }
             }
         }
 
@@ -726,15 +788,16 @@ public final class System1Router: @unchecked Sendable {
             }
         }
 
-        let targetTools: [(prefixes: [String], tool: String)] = [
-            (["double click ", "double-click "], "ui.double_click"),
-            (["right click ", "right-click ", "context click "], "ui.right_click"),
-            (["hover over ", "hover ", "move to ", "point at "], "ui.hover"),
-            (["click on ", "click ", "tap on ", "tap ", "press ", "select "], "ui.click")
+        let targetTools: [(prefixes: [String], tool: String, minScore: Double)] = [
+            (["double click ", "double-click "], "ui.double_click", 0.62),
+            (["right click ", "right-click ", "context click "], "ui.right_click", 0.62),
+            (["hover over ", "hover ", "move to ", "point at "], "ui.hover", 0.62),
+            (["run ", "execute ", "trigger "], "ui.click", 0.72),
+            (["click on ", "click ", "tap on ", "tap ", "press ", "select "], "ui.click", 0.62)
         ]
         for entry in targetTools {
             if entry.prefixes.contains(where: { lower.hasPrefix($0) }), allowed.contains(entry.tool) {
-                if let match = fuzzyMatchNode(utterance: trimmed, semanticMap: semanticMap), match.score >= 0.62 {
+                if let match = fuzzyMatchNode(utterance: trimmed, semanticMap: semanticMap), match.score >= entry.minScore {
                     let step = ActionStep(
                         tool: entry.tool,
                         nodeId: match.node.id,
@@ -754,6 +817,21 @@ public final class System1Router: @unchecked Sendable {
         }
 
         return nil
+    }
+
+    private static func looksLikeURLOrDomain(_ rawLower: String) -> Bool {
+        guard !rawLower.isEmpty,
+              !rawLower.contains(" "),
+              !rawLower.hasSuffix(".app") else {
+            return false
+        }
+        if rawLower.hasPrefix("http://") || rawLower.hasPrefix("https://") || rawLower.hasPrefix("localhost") {
+            return true
+        }
+        return rawLower.range(
+            of: #"^[a-z0-9-]+(\.[a-z0-9-]+)+(\:[0-9]+)?(/.*)?$"#,
+            options: .regularExpression
+        ) != nil
     }
 
     public func fuzzyMatchNode(utterance: String, semanticMap: SemanticMap?) -> (node: SemanticNode, score: Double)? {
@@ -881,6 +959,10 @@ public final class System1Router: @unchecked Sendable {
                 }
                 resolvedNodeId = nil
             }
+        }
+
+        if let nid = resolvedNodeId, semanticMap?.node(id: nid) == nil {
+            return .escalate(reason: "hallucinated_node_id_\(nid)")
         }
 
         let expectedBounds = resolvedNodeId.flatMap { id in semanticMap?.node(id: id)?.bounds }

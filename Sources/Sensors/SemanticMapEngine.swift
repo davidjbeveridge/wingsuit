@@ -118,14 +118,20 @@ public final class SemanticMapEngine: @unchecked Sendable {
             lock.withLock { $0.isCapturing = false }
         }
 
-        let frontApp: FrontmostAppInfo? = await MainActor.run {
-            guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
-            return FrontmostAppInfo(
+        let (frontApp, hasVisibleOwnNormalWindow): (FrontmostAppInfo?, Bool) = await MainActor.run {
+            let ownNormalVisible = NSApp?.windows.contains { window in
+                window.isVisible && window.styleMask.contains(.titled) && window.level == .normal
+            } ?? false
+            guard let app = NSWorkspace.shared.frontmostApplication else {
+                return (nil, ownNormalVisible)
+            }
+            let info = FrontmostAppInfo(
                 pid: app.processIdentifier,
                 bundleId: app.bundleIdentifier ?? "unknown.bundle",
                 appName: app.localizedName ?? app.bundleIdentifier ?? "Unknown",
                 bundleURLPath: app.bundleURL?.path
             )
+            return (info, ownNormalVisible)
         }
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
@@ -142,6 +148,9 @@ public final class SemanticMapEngine: @unchecked Sendable {
                 }
                 state.lastExternalApp = frontApp
             }
+            targetApp = frontApp
+        } else if let frontApp, frontApp.pid == ownPID && hasVisibleOwnNormalWindow {
+            // Allow targeting Wingsuit's own Setup/Settings standard titled windows.
             targetApp = frontApp
         } else {
             // When Wingsuit pill/panel temporarily holds focus, continue targeting the last external app.
@@ -178,14 +187,21 @@ public final class SemanticMapEngine: @unchecked Sendable {
         tolerancePt: Double = WingsuitConfig.preflightBoundsTolerancePt
     ) async -> SemanticNode? {
         let config = AXTreeConfig(enabled: true, maxDepth: 12, includeOffscreen: false, cacheAppSchemas: false)
-        guard let freshMap = await captureFrontmostMap(config: config, throttleBackground: false),
-              let node = freshMap.node(id: id) else {
+        guard let freshMap = await captureFrontmostMap(config: config, throttleBackground: false) else {
             return nil
         }
-        if let expectedBounds, !node.bounds.matches(expectedBounds, tolerancePt: tolerancePt) {
-            return nil
+        if let node = freshMap.node(id: id) {
+            if let expectedBounds, !node.bounds.matches(expectedBounds, tolerancePt: tolerancePt) {
+                return nil
+            }
+            return node
         }
-        return node
+        if let expectedBounds {
+            return freshMap.nodes.first { node in
+                node.enabled && node.bounds.matches(expectedBounds, tolerancePt: max(tolerancePt, 24.0))
+            }
+        }
+        return nil
     }
 
     public func loadCachedLayout(bundleId: String) -> SemanticMap? {
@@ -340,6 +356,25 @@ public final class SemanticMapEngine: @unchecked Sendable {
         return combined
     }
 
+    /// Builds a synthetic OCR-backed SemanticMap from a raw display PNG when AX returned nil.
+    public func buildOCRMapFromScreenshot(
+        pngData: Data,
+        appName: String = "Screen",
+        bundleId: String = "screen.ocr",
+        windowTitle: String? = nil,
+        imageBounds: SemanticRect
+    ) async -> SemanticMap {
+        let seedMap = SemanticMap(
+            timestamp: Date(),
+            bundleId: bundleId,
+            appName: appName,
+            windowTitle: windowTitle,
+            windowBounds: imageBounds,
+            nodes: []
+        )
+        return await augmentWithOCRIfSparse(map: seedMap, pngData: pngData, imageBounds: imageBounds)
+    }
+
     private func extractWindowMap(appInfo: FrontmostAppInfo, config: AXTreeConfig) -> SemanticMap? {
         let start = Date()
         let appElement = AXUIElementCreateApplication(appInfo.pid)
@@ -357,8 +392,17 @@ public final class SemanticMapEngine: @unchecked Sendable {
             AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         }
 
-        let windowElement: AXUIElement? = axElementAttribute(appElement, kAXFocusedWindowAttribute)
-            ?? (axArrayAttribute(appElement, kAXWindowsAttribute)?.first)
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let windowElement: AXUIElement?
+        if appInfo.pid == ownPID {
+            let ownWindows = axArrayAttribute(appElement, kAXWindowsAttribute) ?? []
+            windowElement = ownWindows.first(where: {
+                axStringAttribute($0, kAXSubroleAttribute) == "AXStandardWindow"
+            }) ?? axElementAttribute(appElement, kAXFocusedWindowAttribute)
+        } else {
+            windowElement = axElementAttribute(appElement, kAXFocusedWindowAttribute)
+                ?? (axArrayAttribute(appElement, kAXWindowsAttribute)?.first)
+        }
 
         guard let window = windowElement else { return nil }
         AXUIElementSetMessagingTimeout(window, axMessagingTimeoutSec)

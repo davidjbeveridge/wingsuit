@@ -244,6 +244,82 @@ public final class System2Client: @unchecked Sendable {
         }
     }
 
+    /// Answers a conversational or screen-aware assistant query (`"Hey Wingsuit ..."`)
+    /// using the configured System 2 provider (OpenAI / Anthropic / OpenRouter / Gemini) or Apple Intelligence fallback.
+    public func answerQuery(prompt: String, screenContext: String? = nil) async -> CoachCard? {
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPrompt.isEmpty else { return nil }
+
+        let userText: String
+        if let screenContext, !screenContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            userText = "Active screen context:\n\(screenContext)\n\nQuestion: \(trimmedPrompt)"
+        } else {
+            userText = trimmedPrompt
+        }
+
+        let sysPrompt = """
+        You are Wingsuit, a concise macOS voice & desktop assistant.
+        Answer directly in 1 to 4 brief, helpful sentences or bullet points without JSON or markdown headers.
+        """
+
+        if let profile = providerManager?.defaultProfile(for: .system2) {
+            do {
+                switch profile.wireProtocol {
+                case .openaiChat:
+                    let text = try await invokeOpenAIChatText(
+                        systemPrompt: sysPrompt,
+                        userText: userText,
+                        profile: profile
+                    )
+                    if let card = Self.makeAnswerCard(title: profile.name, text: text) {
+                        return card
+                    }
+                case .anthropicMessages:
+                    let text = try await invokeAnthropicText(
+                        systemPrompt: sysPrompt,
+                        userText: userText,
+                        profile: profile
+                    )
+                    if let card = Self.makeAnswerCard(title: profile.name, text: text) {
+                        return card
+                    }
+                case .appleFoundationModels, .agentDispatch:
+                    break
+                }
+            } catch {
+                WingsuitLog.routing.warning("System 2 query answer failed (\(profile.name, privacy: .public)): \(error.localizedDescription, privacy: .public); falling back to Apple Intelligence")
+            }
+        }
+
+        if let card = await appleIntelligence.generateCardResponse(prompt: userText, title: "Wingsuit") {
+            return CoachCard(
+                id: card.id,
+                title: card.title,
+                subtitle: card.subtitle,
+                bullets: card.bullets,
+                accentHex: card.accentHex,
+                ttlSeconds: 8.5
+            )
+        }
+        return nil
+    }
+
+    private static func makeAnswerCard(title: String, text: String) -> CoachCard? {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        let lines = cleaned
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "^[-*•]\\s*", with: "", options: .regularExpression) }
+            .filter { !$0.isEmpty }
+        let bullets = lines.isEmpty ? [String(cleaned.prefix(400))] : Array(lines.prefix(4)).map { String($0.prefix(240)) }
+        return CoachCard(
+            title: title,
+            bullets: bullets,
+            accentHex: "#8B5CF6",
+            ttlSeconds: 8.5
+        )
+    }
+
     // MARK: - Wire Adapters
 
     private func invokeOpenAIChat(
@@ -251,21 +327,29 @@ public final class System2Client: @unchecked Sendable {
         profile: ProviderProfile,
         mode: ModeManifest?
     ) async throws -> System2Response {
-        let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let sysPrompt = """
         You are Wingsuit System 2 planner. Reply with JSON matching:
         {"steps":[{"tool":"ui.click","node_id":"ax_1","arguments":{}}],"cards":[{"title":"...","bullets":["..."]}],"message":"short 1-sentence summary"}
         """
         let mapTSV = payload.semanticMap?.compactTSV(maxNodes: 45) ?? "No semantic map"
         let userText = "Utterance: \(payload.utterance)\nReason: \(payload.reason)\n\(mapTSV)"
+        let content = try await invokeOpenAIChatText(systemPrompt: sysPrompt, userText: userText, profile: profile)
+        return parseModelJSONOrText(content, title: mode?.name ?? profile.name)
+    }
+
+    private func invokeOpenAIChatText(
+        systemPrompt: String,
+        userText: String,
+        profile: ProviderProfile
+    ) async throws -> String {
+        let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 
         if base.contains("chatgpt.com/backend-api/codex") {
-            return try await invokeChatGPTCodexResponses(
+            return try await invokeChatGPTCodexText(
                 baseURL: base,
                 profile: profile,
-                systemPrompt: sysPrompt,
-                userText: userText,
-                title: mode?.name ?? profile.name
+                systemPrompt: systemPrompt,
+                userText: userText
             )
         }
 
@@ -288,7 +372,7 @@ public final class System2Client: @unchecked Sendable {
             "model": .string(profile.defaultModel),
             "temperature": .number(0.1),
             "messages": .array([
-                .object(["role": .string("system"), "content": .string(sysPrompt)]),
+                .object(["role": .string("system"), "content": .string(systemPrompt)]),
                 .object(["role": .string("user"), "content": .string(userText)])
             ])
         ]
@@ -316,17 +400,15 @@ public final class System2Client: @unchecked Sendable {
             let choices: [Choice]
         }
         let decoded = try JSONDecoder().decode(OpenAIComp.self, from: data)
-        let content = decoded.choices.first?.message.content ?? ""
-        return parseModelJSONOrText(content, title: mode?.name ?? profile.name)
+        return decoded.choices.first?.message.content ?? ""
     }
 
-    private func invokeChatGPTCodexResponses(
+    private func invokeChatGPTCodexText(
         baseURL: String,
         profile: ProviderProfile,
         systemPrompt: String,
-        userText: String,
-        title: String
-    ) async throws -> System2Response {
+        userText: String
+    ) async throws -> String {
         guard let url = URL(string: "\(baseURL)/responses") else {
             throw System2Error.invalidEndpoint(baseURL)
         }
@@ -370,10 +452,7 @@ public final class System2Client: @unchecked Sendable {
                 accumulated = outputText
             }
         }
-        if accumulated.isEmpty {
-            accumulated = rawText
-        }
-        return parseModelJSONOrText(accumulated, title: title)
+        return accumulated.isEmpty ? rawText : accumulated
     }
 
     private func invokeAnthropicMessages(
@@ -381,30 +460,43 @@ public final class System2Client: @unchecked Sendable {
         profile: ProviderProfile,
         mode: ModeManifest?
     ) async throws -> System2Response {
-        let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(base)/messages") else {
-            throw System2Error.invalidEndpoint(profile.baseURL)
-        }
-
         let mapTSV = payload.semanticMap?.compactTSV(maxNodes: 45) ?? "No semantic map"
         let sysPrompt = """
         You are Wingsuit System 2 planner. Reply with JSON:
         {"steps":[{"tool":"ui.click","node_id":"ax_1","arguments":{}}],"cards":[{"title":"...","bullets":["..."]}],"message":"short 1-sentence summary"}
         """
+        let text = try await invokeAnthropicText(
+            systemPrompt: sysPrompt,
+            userText: "Utterance: \(payload.utterance)\n\(mapTSV)",
+            profile: profile
+        )
+        return parseModelJSONOrText(text, title: mode?.name ?? "Claude")
+    }
+
+    private func invokeAnthropicText(
+        systemPrompt: String,
+        userText: String,
+        profile: ProviderProfile
+    ) async throws -> String {
+        let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/messages") else {
+            throw System2Error.invalidEndpoint(profile.baseURL)
+        }
+
         let reqBody: [String: JSONValue] = [
             "model": .string(profile.defaultModel),
             "max_tokens": .number(1024),
             "system": .array([
                 .object([
                     "type": .string("text"),
-                    "text": .string(sysPrompt),
+                    "text": .string(systemPrompt),
                     "cache_control": .object(["type": .string("ephemeral")])
                 ])
             ]),
             "messages": .array([
                 .object([
                     "role": .string("user"),
-                    "content": .string("Utterance: \(payload.utterance)\n\(mapTSV)")
+                    "content": .string(userText)
                 ])
             ])
         ]
@@ -429,8 +521,7 @@ public final class System2Client: @unchecked Sendable {
             let content: [Block]
         }
         let decoded = try JSONDecoder().decode(AnthropicResp.self, from: data)
-        let text = decoded.content.compactMap(\.text).joined(separator: "\n")
-        return parseModelJSONOrText(text, title: mode?.name ?? "Claude")
+        return decoded.content.compactMap(\.text).joined(separator: "\n")
     }
 
     private func postAgentWebhook(
