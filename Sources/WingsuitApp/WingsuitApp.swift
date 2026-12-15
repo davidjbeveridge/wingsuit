@@ -809,6 +809,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hexAudioBridge.setOnSpeechActivity { [voiceFeedback] in
             voiceFeedback.stopSpeaking()
         }
+        voiceFeedback.setOnSpeakingStateChanged { [hexAudioBridge] speaking in
+            hexAudioBridge.setTTSPlaybackActive(speaking)
+        }
         voiceFeedback.setFeedbackMode(launchSettings.defaultFeedbackMode, persist: false)
 
         let pill = FloatingPillPanel(

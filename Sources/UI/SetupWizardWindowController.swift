@@ -81,7 +81,9 @@ public final class SetupWizardViewModel: ObservableObject {
         pollTask?.cancel()
         pollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                self?.refreshStatus()
+                if self?.currentStep == .permissions {
+                    self?.refreshStatus()
+                }
                 try? await Task.sleep(for: .seconds(1))
             }
         }

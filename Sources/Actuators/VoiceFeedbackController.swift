@@ -20,6 +20,7 @@ public final class VoiceFeedbackController: NSObject, AVSpeechSynthesizerDelegat
         var audioPlayer: AVAudioPlayer?
         var idleRevertWorkItem: DispatchWorkItem?
         var isSpeaking = false
+        var onSpeakingStateChanged: (@Sendable (Bool) -> Void)?
     }
 
     private let eventBus: EventBus
@@ -50,6 +51,10 @@ public final class VoiceFeedbackController: NSObject, AVSpeechSynthesizerDelegat
 
     public func currentMode() -> FeedbackMode {
         lock.withLock { $0.mode }
+    }
+
+    public func setOnSpeakingStateChanged(_ handler: (@Sendable (Bool) -> Void)?) {
+        lock.withLock { $0.onSpeakingStateChanged = handler }
     }
 
     public func setFeedbackMode(_ mode: FeedbackMode, persist: Bool = true) {
@@ -106,16 +111,18 @@ public final class VoiceFeedbackController: NSObject, AVSpeechSynthesizerDelegat
 
     /// Immediate barge-in stop (called when user speaks mid-TTS or triggers abort).
     public func stopSpeaking() {
-        let player = lock.withLock { state -> PlayerBox in
+        let (player, cb) = lock.withLock { state -> (PlayerBox, (@Sendable (Bool) -> Void)?) in
             let p = state.audioPlayer
+            let callback = state.isSpeaking ? state.onSpeakingStateChanged : nil
             state.audioPlayer = nil
             state.isSpeaking = false
-            return PlayerBox(player: p)
+            return (PlayerBox(player: p), callback)
         }
         player.player?.stop()
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
+        cb?(false)
     }
 
     private struct PlayerBox: @unchecked Sendable {
@@ -167,10 +174,12 @@ public final class VoiceFeedbackController: NSObject, AVSpeechSynthesizerDelegat
             let player = try AVAudioPlayer(data: data)
             player.prepareToPlay()
             let playerBox = PlayerBox(player: player)
-            lock.withLock { state in
+            let cb = lock.withLock { state -> (@Sendable (Bool) -> Void)? in
                 state.audioPlayer = playerBox.player
                 state.isSpeaking = true
+                return state.onSpeakingStateChanged
             }
+            cb?(true)
             playerBox.player?.play()
             return true
         } catch {
@@ -189,16 +198,28 @@ public final class VoiceFeedbackController: NSObject, AVSpeechSynthesizerDelegat
             utterance.voice = best
         }
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 1.06
-        lock.withLock { $0.isSpeaking = true }
+        let cb = lock.withLock { state -> (@Sendable (Bool) -> Void)? in
+            state.isSpeaking = true
+            return state.onSpeakingStateChanged
+        }
+        cb?(true)
         synthesizer.speak(utterance)
     }
 
     public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        lock.withLock { $0.isSpeaking = false }
+        let cb = lock.withLock { state -> (@Sendable (Bool) -> Void)? in
+            state.isSpeaking = false
+            return state.onSpeakingStateChanged
+        }
+        cb?(false)
     }
 
     public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        lock.withLock { $0.isSpeaking = false }
+        let cb = lock.withLock { state -> (@Sendable (Bool) -> Void)? in
+            state.isSpeaking = false
+            return state.onSpeakingStateChanged
+        }
+        cb?(false)
     }
 
     private func scheduleConversationalIdleRevert() {

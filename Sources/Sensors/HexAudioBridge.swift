@@ -194,6 +194,10 @@ public final class HexAudioBridge: @unchecked Sendable {
         var speechRecognizer: SFSpeechRecognizer?
         var speechRequest: SFSpeechAudioBufferRecognitionRequest?
         var speechTask: SFSpeechRecognitionTask?
+        var micFormat: AVAudioFormat?
+        var speechConverter: AVAudioConverter?
+        var speechTargetFormat: AVAudioFormat?
+        var isTTSPlaybackActive = false
         var latestSpeechPartial: String = ""
         var speechCommitWorkItem: DispatchWorkItem?
         var didRequestSpeechAuth = false
@@ -252,6 +256,10 @@ public final class HexAudioBridge: @unchecked Sendable {
         lock.withLock { $0.onSpeechActivity = handler }
     }
 
+    public func setTTSPlaybackActive(_ active: Bool) {
+        lock.withLock { $0.isTTSPlaybackActive = active }
+    }
+
     public func isListeningEnabled() -> Bool {
         lock.withLock { $0.isListeningEnabled }
     }
@@ -261,11 +269,14 @@ public final class HexAudioBridge: @unchecked Sendable {
         stateStore.updateListening(enabled)
         eventBus.publish(.listeningToggled(enabled))
         if enabled {
-            startMicLevelMeterIfAuthorized()
+            ioQueue.async { [weak self] in
+                self?.startMicLevelMeterIfAuthorized()
+            }
         } else {
             let engine = lock.withLock { state -> EngineBox in
                 let e = state.audioEngine
                 state.audioEngine = nil
+                state.micFormat = nil
                 state.isMicRunning = false
                 return EngineBox(engine: e)
             }
@@ -284,7 +295,9 @@ public final class HexAudioBridge: @unchecked Sendable {
     public func start() {
         startTranscriptFileTail()
         startHexStreamIfAvailable()
-        startMicLevelMeterIfAuthorized()
+        ioQueue.async { [weak self] in
+            self?.startMicLevelMeterIfAuthorized()
+        }
     }
 
     private struct StopResources: @unchecked Sendable {
@@ -405,10 +418,15 @@ public final class HexAudioBridge: @unchecked Sendable {
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
-        // Enable Apple hardware Acoustic Echo Cancellation (AEC) so TTS playback doesn't trigger barge-in.
-        try? inputNode.setVoiceProcessingEnabled(true)
         let format = inputNode.outputFormat(forBus: 0)
-        guard format.channelCount > 0, format.sampleRate > 0 else { return }
+        guard format.channelCount > 0, format.sampleRate > 0 else {
+            WingsuitLog.sensors.error("Invalid mic input format: ch=\(format.channelCount) sr=\(format.sampleRate)")
+            return
+        }
+
+        let formatBox = FormatBox(format: format)
+        lock.withLock { $0.micFormat = formatBox.format }
+        WingsuitLog.sensors.notice("Mic format: sampleRate=\(Int(format.sampleRate)), channels=\(format.channelCount)")
 
         let bus = eventBus
         let bridgeLock = lock
@@ -417,11 +435,7 @@ public final class HexAudioBridge: @unchecked Sendable {
         )
         startBuiltInSpeechRecognitionIfAuthorized()
 
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            if let activeRequest = bridgeLock.withLock({ $0.speechRequest }) {
-                activeRequest.append(buffer)
-            }
-
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
             guard let samples = buffer.floatChannelData?[0] else { return }
             let frameCount = Int(buffer.frameLength)
             guard frameCount > 0 else { return }
@@ -432,10 +446,31 @@ public final class HexAudioBridge: @unchecked Sendable {
             }
             let rms = sqrt(sum / Float(frameCount))
             let normalized = min(1.0, max(0.0, rms * 14.0))
-            if normalized >= 0.22 {
+
+            let ttsActive = bridgeLock.withLock { $0.isTTSPlaybackActive }
+            if normalized >= (ttsActive ? 0.35 : 0.22) {
                 let cb = bridgeLock.withLock { $0.onSpeechActivity }
                 cb?()
             }
+
+            if !ttsActive {
+                let reqBox = bridgeLock.withLock { state -> SpeechTapState in
+                    SpeechTapState(
+                        request: state.speechRequest,
+                        converter: state.speechConverter,
+                        targetFormat: state.speechTargetFormat
+                    )
+                }
+                if let activeRequest = reqBox.request {
+                    Self.appendConvertedBuffer(
+                        buffer,
+                        to: activeRequest,
+                        converter: reqBox.converter,
+                        targetFormat: reqBox.targetFormat
+                    )
+                }
+            }
+
             let now = Date()
             let shouldSend = throttleState.withLock { state -> Bool in
                 guard now.timeIntervalSince(state.lastSent) >= 0.05 else { return false }
@@ -462,6 +497,45 @@ public final class HexAudioBridge: @unchecked Sendable {
             stopBuiltInSpeechRecognition()
             inputNode.removeTap(onBus: 0)
             WingsuitLog.sensors.error("Failed to start AVAudioEngine mic meter: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private static func appendConvertedBuffer(
+        _ inputBuffer: AVAudioPCMBuffer,
+        to request: SFSpeechAudioBufferRecognitionRequest,
+        converter: AVAudioConverter?,
+        targetFormat: AVAudioFormat?
+    ) {
+        guard let converter, let targetFormat, inputBuffer.format != targetFormat else {
+            request.append(inputBuffer)
+            return
+        }
+
+        let ratio = targetFormat.sampleRate / max(1.0, inputBuffer.format.sampleRate)
+        let capacity = AVAudioFrameCount(max(256, ceil(Double(inputBuffer.frameLength) * ratio) + 64))
+        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
+            request.append(inputBuffer)
+            return
+        }
+
+        let inputState = OSAllocatedUnfairLock<Bool>(initialState: false)
+        var convertError: NSError?
+        let box = PCMBufferBox(buffer: inputBuffer)
+        let status = converter.convert(to: outputBuffer, error: &convertError) { _, outStatus in
+            let alreadyProvided = inputState.withLock { provided -> Bool in
+                if provided { return true }
+                provided = true
+                return false
+            }
+            if alreadyProvided {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            outStatus.pointee = .haveData
+            return box.buffer
+        }
+        if status != .error, outputBuffer.frameLength > 0 {
+            request.append(outputBuffer)
         }
     }
 
@@ -495,19 +569,32 @@ public final class HexAudioBridge: @unchecked Sendable {
 
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")) ?? SFSpeechRecognizer(),
               recognizer.isAvailable else {
+            WingsuitLog.sensors.error("SFSpeechRecognizer unavailable")
             return
         }
 
         let request = SFSpeechAudioBufferRecognitionRequest()
+        request.taskHint = .dictation
         request.shouldReportPartialResults = true
         if recognizer.supportsOnDeviceRecognition {
             request.requiresOnDeviceRecognition = true
         }
 
-        let reqBox = SpeechRequestBox(request: request, recognizer: recognizer)
+        let micFmt = lock.withLock { FormatBox(format: $0.micFormat) }.format
+        let desiredFormat = request.nativeAudioFormat
+        let converter = micFmt.flatMap { AVAudioConverter(from: $0, to: desiredFormat) }
+
+        let reqBox = SpeechRequestBox(
+            request: request,
+            recognizer: recognizer,
+            converter: converter,
+            targetFormat: desiredFormat
+        )
         lock.withLock { state in
             state.speechRecognizer = reqBox.recognizer
             state.speechRequest = reqBox.request
+            state.speechConverter = reqBox.converter
+            state.speechTargetFormat = reqBox.targetFormat
             state.latestSpeechPartial = ""
         }
 
@@ -523,11 +610,21 @@ public final class HexAudioBridge: @unchecked Sendable {
                         return changed
                     }
                     if result.isFinal {
+                        WingsuitLog.sensors.notice("Speech final: \(transcript, privacy: .public)")
                         self.commitPendingSpeechTranscript()
                     } else if isChanged {
+                        WingsuitLog.sensors.notice("Speech partial: \(transcript, privacy: .public)")
                         self.handleBuiltInSpeechPartial(transcript)
                         self.scheduleSpeechSilenceCommit()
                     }
+                }
+            }
+
+            if let error {
+                let nsErr = error as NSError
+                // Ignore routine cancellation / end-of-speech recycle codes
+                if !(nsErr.domain == "kAFAssistantErrorDomain" && (nsErr.code == 216 || nsErr.code == 203 || nsErr.code == 1110)) {
+                    WingsuitLog.sensors.error("Speech recognition error (\(nsErr.domain, privacy: .public) \(nsErr.code)): \(error.localizedDescription, privacy: .public)")
                 }
             }
 
@@ -546,7 +643,7 @@ public final class HexAudioBridge: @unchecked Sendable {
         lock.withLock { state in
             state.speechTask = taskBox.task
         }
-        WingsuitLog.sensors.notice("Started on-device Apple Speech recognition fallback (onDevice=\(recognizer.supportsOnDeviceRecognition))")
+        WingsuitLog.sensors.notice("Started on-device Apple Speech recognition fallback (onDevice=\(recognizer.supportsOnDeviceRecognition), targetSR=\(Int(desiredFormat.sampleRate)), ch=\(desiredFormat.channelCount))")
     }
 
     private func handleBuiltInSpeechPartial(_ partial: String) {
@@ -599,15 +696,33 @@ public final class HexAudioBridge: @unchecked Sendable {
             state.speechRequest = nil
             state.speechTask = nil
             state.speechRecognizer = nil
+            state.speechConverter = nil
+            state.speechTargetFormat = nil
             return b
         }
         box.request?.endAudio()
         box.task?.cancel()
     }
 
+    private struct FormatBox: @unchecked Sendable {
+        let format: AVAudioFormat?
+    }
+
+    private struct PCMBufferBox: @unchecked Sendable {
+        let buffer: AVAudioPCMBuffer
+    }
+
+    private struct SpeechTapState: @unchecked Sendable {
+        let request: SFSpeechAudioBufferRecognitionRequest?
+        let converter: AVAudioConverter?
+        let targetFormat: AVAudioFormat?
+    }
+
     private struct SpeechRequestBox: @unchecked Sendable {
         let request: SFSpeechAudioBufferRecognitionRequest
         let recognizer: SFSpeechRecognizer
+        let converter: AVAudioConverter?
+        let targetFormat: AVAudioFormat
     }
 
     private struct SpeechTaskBox: @unchecked Sendable {
