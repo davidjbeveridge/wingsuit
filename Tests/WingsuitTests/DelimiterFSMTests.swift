@@ -73,4 +73,31 @@ struct DelimiterFSMTests {
             .passthrough("bye")
         ])
     }
+
+    @Test("Optional explicit start command delimiters buffer long speech, execute cleanly, or abort on cancel")
+    func optionalExplicitCommandDelimitersAndCancel() {
+        var fsm = DelimiterFSM(requireExplicitCommandStart: true)
+
+        // Casual 'command' word must NOT trap hybrid mode in recording
+        let casual = fsm.process(chunk: "open the command palette", isFinal: true)
+        #expect(casual == [.passthrough("open the command palette")])
+        #expect(fsm.phase == .idle)
+
+        // Explicit 'start command ... execute' buffers across chunks
+        let s1 = fsm.process(chunk: "start command open the terminal", isFinal: false)
+        #expect(s1 == [.started(.command), .partial(.command, "open the terminal")])
+        #expect(fsm.phase == .recordingCommand)
+
+        let s2 = fsm.process(chunk: "and type ls -la execute", isFinal: true)
+        #expect(s2 == [.committed(.command, "open the terminal and type ls -la")])
+        #expect(fsm.phase == .idle)
+
+        // Cancel mid-command discards everything cleanly
+        let aborted = fsm.process(
+            chunk: "start command open the terminal and type rm -rf slash just kidding cancel",
+            isFinal: true
+        )
+        #expect(aborted == [.started(.command), .aborted])
+        #expect(fsm.phase == .idle)
+    }
 }

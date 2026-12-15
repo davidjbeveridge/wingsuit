@@ -434,6 +434,25 @@ public struct SemanticRect: Codable, Sendable, Equatable {
     }
 }
 
+public struct SemanticPoint: Codable, Sendable, Equatable {
+    public let x: Double
+    public let y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = x
+        self.y = y
+    }
+
+    public init(_ point: CGPoint) {
+        self.x = point.x
+        self.y = point.y
+    }
+
+    public var cgPoint: CGPoint {
+        CGPoint(x: x, y: y)
+    }
+}
+
 public struct SemanticNode: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let role: String
@@ -566,6 +585,7 @@ public struct OverlayItem: Codable, Sendable, Equatable, Identifiable {
     public let kind: OverlayKind
     public let nodeId: String?
     public let bounds: SemanticRect
+    public let fromPoint: SemanticPoint?
     public let label: String?
     public let colorHex: String
     public let createdAt: Date
@@ -576,6 +596,7 @@ public struct OverlayItem: Codable, Sendable, Equatable, Identifiable {
         kind: OverlayKind = .box,
         nodeId: String? = nil,
         bounds: SemanticRect,
+        fromPoint: SemanticPoint? = nil,
         label: String? = nil,
         colorHex: String = "#06B6D4",
         createdAt: Date = Date(),
@@ -585,6 +606,7 @@ public struct OverlayItem: Codable, Sendable, Equatable, Identifiable {
         self.kind = kind
         self.nodeId = nodeId
         self.bounds = bounds
+        self.fromPoint = fromPoint
         self.label = label
         self.colorHex = colorHex
         self.createdAt = createdAt

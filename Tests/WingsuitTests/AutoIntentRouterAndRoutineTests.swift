@@ -378,11 +378,57 @@ struct AutoIntentRouterAndRoutineTests {
         #expect(HexAudioBridge.shouldSuppressForSpeakerBleed(micLevel: 0.14, systemPeak: 0.12, enabled: false) == false)
 
         #expect(HexAudioBridge.detectEmergencyStop("stop listening") == .abortAndMute)
-        #expect(HexAudioBridge.detectEmergencyStop("Stop stop stop") == .abortAndMute)
         #expect(HexAudioBridge.detectEmergencyStop("mute microphone") == .abortAndMute)
-        #expect(HexAudioBridge.detectEmergencyStop("stop now") == .abortOnly)
-        #expect(HexAudioBridge.detectEmergencyStop("abort") == .abortOnly)
+        #expect(HexAudioBridge.detectEmergencyStop("mute mic") == .abortAndMute)
+        #expect(HexAudioBridge.detectEmergencyStop("Stop stop stop") == .abortAndOverride)
+        #expect(HexAudioBridge.detectEmergencyStop("stand down") == .abortAndOverride)
+        #expect(HexAudioBridge.detectEmergencyStop("my controls") == .abortAndOverride)
+        #expect(HexAudioBridge.detectEmergencyStop("scratch that") == .abortAndOverride)
+        #expect(HexAudioBridge.detectEmergencyStop("never mind") == .abortAndOverride)
+        #expect(HexAudioBridge.detectEmergencyStop("start command rm -rf just kidding cancel", isRecordingDelimited: true) == .abortAndOverride)
+        #expect(HexAudioBridge.detectEmergencyStop("stop now") == .abortAndOverride)
+        #expect(HexAudioBridge.detectEmergencyStop("abort") == .abortAndOverride)
         #expect(HexAudioBridge.detectEmergencyStop("open vivaldi") == nil)
+
+        #expect(HexAudioBridge.detectOverrideResume("your controls") == true)
+        #expect(HexAudioBridge.detectOverrideResume("wingsuit resume") == true)
+        #expect(HexAudioBridge.detectOverrideResume("autopilot on") == true)
+        #expect(HexAudioBridge.detectOverrideResume("open browser") == false)
+    }
+
+    @Test("HexAudioBridge User Override Mode drops incoming commands until explicit voice resume")
+    func userOverrideModeGating() async throws {
+        let bus = EventBus()
+        let store = RuntimeStateStore()
+        let tempTranscript = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wingsuit-override-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: tempTranscript) }
+
+        let bridge = HexAudioBridge(
+            eventBus: bus,
+            stateStore: store,
+            transcriptFileURL: tempTranscript
+        )
+
+        #expect(bridge.isUserOverrideActive() == false)
+        bridge.ingestTranscript("stand down", channel: .mic, isFinal: true)
+        #expect(bridge.isUserOverrideActive() == true)
+
+        // While override is active, spoken commands are ignored and never recorded to utterance history
+        bridge.ingestTranscript("open Safari", channel: .mic, isFinal: true)
+        let beforeResume = store.snapshot(activeModeId: "auto", availableModes: [], semanticMap: nil, registeredTools: [])
+        #expect(beforeResume.recentUtterances.isEmpty)
+
+        // Saying resume phrase exits override WITHOUT dispatching the resume phrase itself as a command
+        bridge.ingestTranscript("your controls", channel: .mic, isFinal: true)
+        #expect(bridge.isUserOverrideActive() == false)
+        let afterResume = store.snapshot(activeModeId: "auto", availableModes: [], semanticMap: nil, registeredTools: [])
+        #expect(afterResume.recentUtterances.isEmpty)
+
+        // Subsequent command processes normally again
+        bridge.ingestTranscript("open Safari", channel: .mic, isFinal: true)
+        let afterCommand = store.snapshot(activeModeId: "auto", availableModes: [], semanticMap: nil, registeredTools: [])
+        #expect(afterCommand.recentUtterances.map(\.text) == ["open Safari"])
     }
 
     @Test("DesktopContext default browser priority, phonetic normalization, and fuzzy app matching")
@@ -539,5 +585,92 @@ struct AutoIntentRouterAndRoutineTests {
         default:
             break
         }
+    }
+
+    @Test("HexAudioBridge shouldCommitUtterance gates on active audio VAD and dangling tokens")
+    func vadEndOfSpeechGate() {
+        // Still actively speaking in mic stream -> do NOT commit even if transcript text paused 600ms
+        #expect(HexAudioBridge.shouldCommitUtterance(partial: "Switch to browser", msSinceLastVoice: 180, msSinceLastTextChange: 600) == false)
+
+        // Dangling incomplete ending -> wait longer (950ms voice silence / 850ms text quiet)
+        #expect(HexAudioBridge.shouldCommitUtterance(partial: "Make sure that as you", msSinceLastVoice: 600, msSinceLastTextChange: 600) == false)
+        #expect(HexAudioBridge.shouldCommitUtterance(partial: "Switch to", msSinceLastVoice: 600, msSinceLastTextChange: 600) == false)
+        #expect(HexAudioBridge.shouldCommitUtterance(partial: "Look at the", msSinceLastVoice: 600, msSinceLastTextChange: 600) == false)
+        #expect(HexAudioBridge.shouldCommitUtterance(partial: "Make sure that as you", msSinceLastVoice: 980, msSinceLastTextChange: 900) == true)
+
+        // Concise complete command commits promptly once voice halts >= 520ms
+        #expect(HexAudioBridge.shouldCommitUtterance(partial: "Switch to browser", msSinceLastVoice: 540, msSinceLastTextChange: 500) == true)
+    }
+
+    @Test("SemanticMap ranks ocr_chrome first and System1Router / AutoIntentRouter resolve browser OCR tabs")
+    func ocrChromeTabsAndFastPath() async throws {
+        let winBounds = SemanticRect(x: 0, y: 39, width: 1800, height: 1089)
+        let bodyRect = SemanticRect(x: 400, y: 400, width: 200, height: 30)
+        let tabRect = SemanticRect(x: 240, y: 52, width: 140, height: 24)
+        let map = SemanticMap(
+            bundleId: "com.vivaldi.Vivaldi",
+            appName: "Vivaldi",
+            windowTitle: "YouTube",
+            windowBounds: winBounds,
+            nodes: [
+                SemanticNode(id: "ax_1", role: "AXWindow", title: "YouTube", bounds: winBounds, normalizedBounds: winBounds),
+                SemanticNode(id: "ocr_1", role: "AXButton", subrole: "ocr_text", title: "Harness warning", bounds: bodyRect, normalizedBounds: bodyRect),
+                SemanticNode(id: "ocr_2", role: "AXButton", subrole: "ocr_chrome", title: "Walmart.com | Save Money", bounds: tabRect, normalizedBounds: tabRect)
+            ]
+        )
+
+        let pruned = map.prunedForSystem1(maxNodes: 10)
+        #expect(pruned.first?.id == "ocr_2")
+        #expect(map.compactTSV().contains("ocr_2|ui_tab|\"Walmart.com | Save Money\""))
+
+        let bus = EventBus()
+        let store = RuntimeStateStore()
+        let router = System1Router(eventBus: bus, stateStore: store, toolRegistry: ExternalToolRegistry())
+        let mode = ModeManifest(
+            id: "auto",
+            name: "Auto",
+            description: "Test",
+            icon: "paperplane",
+            accentColor: "#06B6D4",
+            trigger: TriggerConfig(type: .hybridVadOrDelimiter),
+            sensors: SensorsConfig(),
+            arbitration: ArbitrationConfig(),
+            hud: HUDConfig(visibleInScreenshare: false, pillStyle: "expanded_hybrid", renderTargets: ["floating_pill"]),
+            routing: RoutingConfig(),
+            tools: ["ui.click", "app.focus", "hud.highlight_node"]
+        )
+        let ctx = DesktopContext(
+            frontmostAppName: "Vivaldi",
+            runningApps: [RunningAppInfo(name: "Vivaldi", bundleId: "com.vivaldi.Vivaldi", pid: 200)],
+            defaultBrowserName: "Vivaldi"
+        )
+
+        for phrase in ["Let's look at the Walmart tab", "Look at the Walmart", "walmart.com tab switch"] {
+            if case .toolCall(let step, _) = router.deterministicAction(for: phrase, semanticMap: map, mode: mode, desktopContext: ctx) {
+                #expect(step.tool == "ui.click")
+                #expect(step.nodeId == "ocr_2")
+                #expect(step.expectedBounds == tabRect)
+            } else {
+                Issue.record("Expected deterministic ui.click on ocr_2 for '\(phrase)'")
+            }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wingsuit-tabfast-\(UUID().uuidString)", isDirectory: true)
+        let modesDir = tempDir.appendingPathComponent("modes", isDirectory: true)
+        let routinesDir = tempDir.appendingPathComponent("routines", isDirectory: true)
+        try FileManager.default.createDirectory(at: modesDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: routinesDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let intentRouter = AutoIntentRouter(
+            routineManager: RoutineManager(routinesDirectory: routinesDir),
+            modeManager: ModeManager(modesDirectory: modesDir, eventBus: bus),
+            providerManager: ProviderManager(fileURL: tempDir.appendingPathComponent("providers.json"), secretStore: InMemorySecretStore()),
+            appleIntelligence: AppleIntelligenceClient()
+        )
+        #expect(await intentRouter.classify(utterance: "Let's look at the Walmart tab", activeAppName: "Vivaldi", contextVariables: [:], desktopContext: ctx) == .uiPilot(utterance: "Let's look at the Walmart tab"))
+        #expect(await intentRouter.classify(utterance: "Look at the Walmart", activeAppName: "Vivaldi", contextVariables: [:], desktopContext: ctx) == .uiPilot(utterance: "Look at the Walmart"))
+        #expect(await intentRouter.classify(utterance: "walmart.com tab switch", activeAppName: "Vivaldi", contextVariables: [:], desktopContext: ctx) == .uiPilot(utterance: "walmart.com tab switch"))
     }
 }

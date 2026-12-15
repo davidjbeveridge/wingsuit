@@ -92,12 +92,15 @@ public final class AutoIntentRouter: @unchecked Sendable {
             "quit ", "type ", "write ", "enter text ", "scroll ", "select ",
             "double click", "double-click", "right click", "right-click",
             "new tab", "close tab", "next tab", "previous tab", "go back", "go forward",
-            "copy ", "paste ", "undo", "let's go look at", "let's switch to", "let's open",
-            "take me to", "pull up", "go look at", "switch back", "last app",
-            "previous app", "last application", "previous window", "last window"
+            "copy ", "paste ", "undo", "let's go look at", "let's look at", "lets look at",
+            "look at ", "let's switch to", "let's open", "take me to", "pull up",
+            "go look at", "switch back", "last app", "previous app",
+            "last application", "previous window", "last window"
         ]
         let cleanedForPilot = System1Router.stripConversationalLeadIn(trimmed).lowercased()
-        if uiVerbs.contains(where: { lower.hasPrefix($0) || cleanedForPilot.hasPrefix($0) || lower.contains($0) && $0.contains("tab") }) ||
+        if uiVerbs.contains(where: { lower.hasPrefix($0) || cleanedForPilot.hasPrefix($0) || (lower.contains($0) && $0.contains("tab")) }) ||
+            lower.contains("tab switch") ||
+            lower.contains("switch tab") ||
             lower.contains("into focus") ||
             lower.contains("to focus") ||
             lower.contains("to front") ||

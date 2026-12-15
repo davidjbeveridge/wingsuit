@@ -170,7 +170,8 @@ public final class System1Router: @unchecked Sendable {
                             expectedBounds: node.bounds,
                             arguments: [
                                 "label": .string(preview),
-                                "ttl_seconds": .number(1.8)
+                                "ttl_seconds": .number(1.8),
+                                "show_trajectory": .bool(true)
                             ],
                             isSpeculative: true
                         )
@@ -207,7 +208,8 @@ public final class System1Router: @unchecked Sendable {
                             expectedBounds: fuzzy.node.bounds,
                             arguments: [
                                 "label": .string(preview),
-                                "ttl_seconds": .number(1.8)
+                                "ttl_seconds": .number(1.8),
+                                "show_trajectory": .bool(true)
                             ],
                             isSpeculative: true
                         )
@@ -429,7 +431,7 @@ public final class System1Router: @unchecked Sendable {
             "all right ", "alright ", "okay ", "ok ", "hey wingsuit ", "wingsuit ", "hey ",
             "please ", "can you ", "could you ", "would you ", "will you ",
             "let's go look at ", "lets go look at ", "let's look at ", "lets look at ",
-            "go look at ", "let's switch to ", "lets switch to ", "let's open ", "lets open ",
+            "go look at ", "look at ", "let's switch to ", "lets switch to ", "let's open ", "lets open ",
             "take me to ", "pull up "
         ]
         var changed = true
@@ -525,17 +527,27 @@ public final class System1Router: @unchecked Sendable {
                 return .toolCall(step, confidence: 0.94)
             }
         }
-        if lower.contains(" tab"), allowed.contains("ui.click"),
-           let tabs = semanticMap?.nodes.filter({ $0.tabIndex != nil }), !tabs.isEmpty {
-            let queryTokens = Set(lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
-                .subtracting(["switch", "to", "focus", "on", "tab", "open", "the", "go"])
-            if !queryTokens.isEmpty,
-               let namedTab = tabs.first(where: { tab in
-                   let nameLower = tab.displayName.lowercased()
-                   return queryTokens.contains(where: { $0.count >= 3 && nameLower.contains($0) })
-               }) {
-                let step = ActionStep(tool: "ui.click", nodeId: namedTab.id, expectedBounds: namedTab.bounds)
-                return .toolCall(step, confidence: 0.93)
+        if lower.contains("tab"), allowed.contains("ui.click"), let semanticMap {
+            let tabPool = semanticMap.nodes.filter { $0.tabIndex != nil || $0.subrole == "ocr_chrome" }
+            let searchPool = tabPool.isEmpty ? semanticMap.prunedForSystem1(maxNodes: 60) : tabPool
+            if !searchPool.isEmpty {
+                let rawWords = lower
+                    .replacingOccurrences(of: ".com", with: "")
+                    .replacingOccurrences(of: ".org", with: "")
+                    .replacingOccurrences(of: ".io", with: "")
+                    .replacingOccurrences(of: ".net", with: "")
+                    .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                    .map(String.init)
+                let stop: Set<String> = ["switch", "to", "focus", "on", "tab", "open", "the", "go", "look", "at", "my", "please"]
+                let queryTokens = Set(rawWords).subtracting(stop)
+                if !queryTokens.isEmpty,
+                   let namedTab = searchPool.first(where: { node in
+                       let nameLower = node.displayName.lowercased()
+                       return queryTokens.contains(where: { $0.count >= 3 && nameLower.contains($0) })
+                   }) {
+                    let step = ActionStep(tool: "ui.click", nodeId: namedTab.id, expectedBounds: namedTab.bounds)
+                    return .toolCall(step, confidence: 0.94)
+                }
             }
         }
 
@@ -733,15 +745,31 @@ public final class System1Router: @unchecked Sendable {
             }
         }
 
+        // 6. Direct high-confidence visible/OCR target match (e.g. "Look at the Walmart")
+        if allowed.contains("ui.click"),
+           let match = fuzzyMatchNode(utterance: trimmed, semanticMap: semanticMap),
+           match.score >= 0.78 {
+            let step = ActionStep(tool: "ui.click", nodeId: match.node.id, expectedBounds: match.node.bounds)
+            return .toolCall(step, confidence: match.score)
+        }
+
         return nil
     }
 
     public func fuzzyMatchNode(utterance: String, semanticMap: SemanticMap?) -> (node: SemanticNode, score: Double)? {
         guard let map = semanticMap else { return nil }
-        let candidates = map.prunedForSystem1(maxNodes: 45)
+        let candidates = map.prunedForSystem1(maxNodes: 60)
         let uttLower = utterance.lowercased()
+            .replacingOccurrences(of: ".com", with: "")
+            .replacingOccurrences(of: ".org", with: "")
+            .replacingOccurrences(of: ".io", with: "")
+            .replacingOccurrences(of: ".net", with: "")
         let uttTokens = Set(uttLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
-        let stopWords: Set<String> = ["the", "a", "an", "click", "tap", "press", "hover", "highlight", "on", "button"]
+        let stopWords: Set<String> = [
+            "the", "a", "an", "click", "tap", "press", "hover", "highlight",
+            "on", "button", "tab", "switch", "look", "at", "open", "focus",
+            "please", "let's", "lets", "go", "to", "com", "org", "io", "net"
+        ]
         let queryTokens = uttTokens.subtracting(stopWords)
         guard !queryTokens.isEmpty else { return nil }
 
@@ -750,18 +778,31 @@ public final class System1Router: @unchecked Sendable {
 
         for node in candidates {
             let nameLower = node.displayName.lowercased()
+            let tabBoost = (node.tabIndex != nil || node.subrole == "ocr_chrome") ? 0.08 : 0.0
+
             if nameLower.count >= 2 && uttLower.contains(nameLower) {
-                let score = 0.92
+                let score = min(0.98, 0.90 + tabBoost)
                 if score > bestScore {
                     bestScore = score
                     bestNode = node
                 }
                 continue
             }
+
+            if queryTokens.contains(where: { $0.count >= 4 && nameLower.contains($0) }) {
+                let score = min(0.96, 0.86 + tabBoost)
+                if score > bestScore {
+                    bestScore = score
+                    bestNode = node
+                }
+                continue
+            }
+
             let nodeTokens = Set(nameLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
             guard !nodeTokens.isEmpty else { continue }
             let overlap = queryTokens.intersection(nodeTokens).count
-            let score = Double(overlap) / Double(max(queryTokens.count, nodeTokens.count))
+            let rawScore = Double(overlap) / Double(max(queryTokens.count, nodeTokens.count))
+            let score = overlap > 0 ? min(0.95, rawScore + tabBoost) : 0.0
             if score > bestScore {
                 bestScore = score
                 bestNode = node

@@ -30,6 +30,8 @@ public enum WingsuitEvent: Sendable {
     case liveTestHighlightRequested
     case systemAudioSuppressionChanged(Bool)
     case predictivePreviewChanged(String?)
+    case userOverrideChanged(Bool)
+    case resumeFromOverrideRequested
 }
 
 /// Thread-safe multi-subscriber typed event bus connecting sensors, arbitrators, routers, and HUD surfaces.

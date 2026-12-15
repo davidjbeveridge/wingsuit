@@ -124,21 +124,33 @@ public final class ActionExecutor: @unchecked Sendable {
             eventBus.publish(.hudStatusChanged(.executing))
         }
 
-        // Pre-flight AX bounds verification when targeting a semantic UI/HUD node.
+        // Pre-flight AX bounds verification when targeting a semantic UI/HUD node (trust Vision OCR nodes via cached/expected bounds).
         var resolvedNode: SemanticNode?
         if let nodeId = step.nodeId, (step.tool.hasPrefix("ui.") || step.tool.hasPrefix("hud.")) {
-            guard let verified = await semanticMapEngine.verifyNode(
-                id: nodeId,
-                expectedBounds: step.expectedBounds,
-                tolerancePt: WingsuitConfig.preflightBoundsTolerancePt
-            ) else {
-                return .staleTarget(nodeId: nodeId)
+            if nodeId.hasPrefix("ocr_") {
+                if let cached = semanticMapEngine.latestEffectiveMap()?.node(id: nodeId) {
+                    resolvedNode = cached
+                } else if step.expectedBounds == nil {
+                    return .staleTarget(nodeId: nodeId)
+                }
+            } else {
+                guard let verified = await semanticMapEngine.verifyNode(
+                    id: nodeId,
+                    expectedBounds: step.expectedBounds,
+                    tolerancePt: WingsuitConfig.preflightBoundsTolerancePt
+                ) else {
+                    return .staleTarget(nodeId: nodeId)
+                }
+                resolvedNode = verified
             }
-            resolvedNode = verified
         }
 
         let targetPoint = resolveTargetPoint(step: step, node: resolvedNode)
         let cursorSpeed = mode.arbitration.sharedCursor?.cursorSpeedPxPerSec ?? 1800.0
+        let targetLabel = resolvedNode?.displayName
+            ?? step.arguments["label"]?.stringValue
+            ?? step.nodeId
+            ?? "target"
 
         switch step.tool {
         case "ui.hover":
@@ -147,15 +159,42 @@ public final class ActionExecutor: @unchecked Sendable {
 
         case "ui.click":
             guard let point = targetPoint else { return .failed(reason: "Missing coordinates or node_id for ui.click") }
-            return await performClick(at: point, button: .left, clickCount: 1, speedPxPerSec: cursorSpeed)
+            let rect = resolvedNode?.bounds ?? step.expectedBounds ?? SemanticRect(x: point.x - 24, y: point.y - 14, width: 48, height: 28)
+            return await performClick(
+                at: point,
+                button: .left,
+                clickCount: 1,
+                speedPxPerSec: cursorSpeed,
+                targetRect: rect,
+                targetLabel: targetLabel,
+                isSpeculative: step.isSpeculative
+            )
 
         case "ui.double_click":
             guard let point = targetPoint else { return .failed(reason: "Missing coordinates or node_id for ui.double_click") }
-            return await performClick(at: point, button: .left, clickCount: 2, speedPxPerSec: cursorSpeed)
+            let rect = resolvedNode?.bounds ?? step.expectedBounds ?? SemanticRect(x: point.x - 24, y: point.y - 14, width: 48, height: 28)
+            return await performClick(
+                at: point,
+                button: .left,
+                clickCount: 2,
+                speedPxPerSec: cursorSpeed,
+                targetRect: rect,
+                targetLabel: targetLabel,
+                isSpeculative: step.isSpeculative
+            )
 
         case "ui.right_click":
             guard let point = targetPoint else { return .failed(reason: "Missing coordinates or node_id for ui.right_click") }
-            return await performClick(at: point, button: .right, clickCount: 1, speedPxPerSec: cursorSpeed)
+            let rect = resolvedNode?.bounds ?? step.expectedBounds ?? SemanticRect(x: point.x - 24, y: point.y - 14, width: 48, height: 28)
+            return await performClick(
+                at: point,
+                button: .right,
+                clickCount: 1,
+                speedPxPerSec: cursorSpeed,
+                targetRect: rect,
+                targetLabel: targetLabel,
+                isSpeculative: step.isSpeculative
+            )
 
         case "ui.scroll":
             let dx = Int32(step.arguments["dx"]?.intValue ?? 0)
@@ -186,7 +225,7 @@ public final class ActionExecutor: @unchecked Sendable {
             return await activateOrLaunchApp(arguments: step.arguments, fallbackNodeId: step.nodeId)
 
         case "hud.highlight_node":
-            let bounds = resolvedNode?.bounds ?? extractRect(from: step.arguments) ?? SemanticRect(x: 100, y: 100, width: 120, height: 44)
+            let bounds = resolvedNode?.bounds ?? step.expectedBounds ?? extractRect(from: step.arguments) ?? SemanticRect(x: 100, y: 100, width: 120, height: 44)
             let label = step.arguments["label"]?.stringValue ?? resolvedNode.map { "\($0.id) · \($0.displayName)" }
             let color = step.arguments["color"]?.stringValue ?? mode.accentColor
             let ttl = step.arguments["ttl_seconds"]?.doubleValue ?? 4.0
@@ -200,6 +239,18 @@ public final class ActionExecutor: @unchecked Sendable {
                 colorHex: color,
                 ttlSeconds: ttl
             )))
+            if step.arguments["show_trajectory"]?.boolValue == true {
+                let cursorStart = CGEvent(source: nil)?.location
+                eventBus.publish(.overlayPush(OverlayItem(
+                    kind: .arrow,
+                    nodeId: step.nodeId ?? resolvedNode?.id,
+                    bounds: bounds,
+                    fromPoint: cursorStart.map { SemanticPoint($0) },
+                    label: nil,
+                    colorHex: color,
+                    ttlSeconds: min(ttl, 1.8)
+                )))
+            }
             return .executed
 
         case "hud.draw_callout":
@@ -315,7 +366,37 @@ public final class ActionExecutor: @unchecked Sendable {
         return .executed
     }
 
-    private func performClick(at point: CGPoint, button: CGMouseButton, clickCount: Int, speedPxPerSec: Double) async -> ActionExecutionResult {
+    private func performClick(
+        at point: CGPoint,
+        button: CGMouseButton,
+        clickCount: Int,
+        speedPxPerSec: Double,
+        targetRect: SemanticRect,
+        targetLabel: String,
+        isSpeculative: Bool,
+        telegraphMs: Int = 280
+    ) async -> ActionExecutionResult {
+        if !isSpeculative {
+            let cursorStart = CGEvent(source: nil)?.location ?? point
+            eventBus.publish(.overlayPush(OverlayItem(
+                kind: .arrow,
+                bounds: targetRect,
+                fromPoint: SemanticPoint(cursorStart),
+                label: "→ Clicking \(targetLabel) (stop / Esc)",
+                colorHex: "#06B6D4",
+                ttlSeconds: 1.1
+            )))
+
+            let ticks = max(1, telegraphMs / 30)
+            for _ in 0..<ticks {
+                if arbitrator.isHumanTakeoverActive() || arbitrator.isAborted() {
+                    eventBus.publish(.hudClear)
+                    return arbitrator.isAborted() ? .aborted : .yieldedToHuman
+                }
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+        }
+
         let moveRes = await performPointerMove(to: point, speedPxPerSec: speedPxPerSec)
         if moveRes != .executed { return moveRes }
 

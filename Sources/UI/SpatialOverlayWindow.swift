@@ -82,14 +82,57 @@ public struct SpatialOverlayView: View {
                                 lineWidth: strokeWidth
                             )
 
-                        case .callout, .arrow:
+                        case .callout:
                             let path = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                                 .path(in: localRect)
                             graphicsContext.stroke(
                                 path,
                                 with: .color(color.opacity(0.9 * fade)),
-                                style: StrokeStyle(lineWidth: strokeWidth, dash: item.kind == .arrow ? [6, 4] : [])
+                                style: StrokeStyle(lineWidth: strokeWidth)
                             )
+
+                        case .arrow:
+                            let boxPath = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                                .path(in: localRect)
+                            graphicsContext.fill(boxPath, with: .color(color.opacity(0.08 * fade)))
+                            graphicsContext.stroke(
+                                boxPath,
+                                with: .color(color.opacity((0.75 + 0.25 * pulse) * fade)),
+                                style: StrokeStyle(lineWidth: strokeWidth, dash: [6, 4])
+                            )
+                            if let origin = item.fromPoint {
+                                let start = CGPoint(
+                                    x: origin.x - model.screenQuartzOrigin.x,
+                                    y: origin.y - model.screenQuartzOrigin.y
+                                )
+                                let end = CGPoint(x: localRect.midX, y: localRect.midY)
+                                let dx = end.x - start.x
+                                let dy = end.y - start.y
+                                let dist = hypot(dx, dy)
+                                if dist > 12 {
+                                    var line = Path()
+                                    line.move(to: start)
+                                    line.addLine(to: end)
+                                    let dashPhase = CGFloat(-age * 42.0)
+                                    graphicsContext.stroke(
+                                        line,
+                                        with: .color(color.opacity(0.88 * fade)),
+                                        style: StrokeStyle(lineWidth: 2.0, lineCap: .round, dash: [7, 5], dashPhase: dashPhase)
+                                    )
+                                    let originDot = Circle().path(in: CGRect(x: start.x - 3.5, y: start.y - 3.5, width: 7, height: 7))
+                                    graphicsContext.fill(originDot, with: .color(color.opacity(0.85 * fade)))
+
+                                    let angle = atan2(dy, dx)
+                                    let headLen: CGFloat = 10
+                                    let spread: CGFloat = .pi / 6.5
+                                    var head = Path()
+                                    head.move(to: end)
+                                    head.addLine(to: CGPoint(x: end.x - headLen * cos(angle - spread), y: end.y - headLen * sin(angle - spread)))
+                                    head.addLine(to: CGPoint(x: end.x - headLen * cos(angle + spread), y: end.y - headLen * sin(angle + spread)))
+                                    head.closeSubpath()
+                                    graphicsContext.fill(head, with: .color(color.opacity(0.95 * fade)))
+                                }
+                            }
                         }
 
                         if let label = item.label, !label.isEmpty {

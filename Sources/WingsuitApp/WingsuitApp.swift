@@ -176,7 +176,10 @@ final class WingsuitOrchestrator: @unchecked Sendable {
 
         case .transcriptPartial(let text, _):
             guard let mode = modeManager.activeMode() else { return }
-            let map = semanticMapEngine.latestMap()
+            let map = semanticMapEngine.latestEffectiveMap()
+            if let map, semanticMapEngine.shouldRefreshBackgroundOCR(for: map) {
+                preloadBackgroundOCR(for: map)
+            }
             let ctx = await DesktopContext.capture(previousApp: semanticMapEngine.previousExternalAppInfo())
             system1Router.handlePartialTranscript(
                 text: text,
@@ -192,9 +195,13 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             }
 
         case .semanticMapUpdated(let map):
+            let effective = semanticMapEngine.latestEffectiveMap() ?? map
             let appNames = await DesktopContext.capture(previousApp: semanticMapEngine.previousExternalAppInfo()).runningApps.map(\.name)
-            let nodeNames = map.nodes.prefix(40).map(\.displayName)
+            let nodeNames = effective.nodes.prefix(60).map(\.displayName)
             hexAudioBridge.updateContextualVocabulary(appNames + nodeNames)
+            if semanticMapEngine.shouldRefreshBackgroundOCR(for: map) {
+                preloadBackgroundOCR(for: map)
+            }
 
         case .transcriptCommitted(let text, let kind, let channel, let initialContext):
             guard let mode = modeManager.activeMode() else { return }
@@ -234,6 +241,30 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             arbitrator.clearAbortFlag()
             voiceFeedback.stopSpeaking()
 
+        case .resumeFromOverrideRequested:
+            hexAudioBridge.setUserOverride(false, reason: "pill_click")
+
+        case .userOverrideChanged(let active):
+            if active {
+                system1Router.cancelSpeculativeWork()
+                voiceFeedback.stopSpeaking()
+                eventBus.publish(.hudClear)
+                eventBus.publish(.coachCardPush(CoachCard(
+                    title: "User Override Active",
+                    bullets: ["Paused all actions. Say \"your controls\" or \"wingsuit resume\" to resume."],
+                    accentHex: "#F59E0B",
+                    ttlSeconds: 3.5
+                )))
+            } else {
+                eventBus.publish(.coachCardPush(CoachCard(
+                    title: "Wingsuit Resumed",
+                    bullets: ["Back online. Say \"stand down\" or \"my controls\" anytime to pause."],
+                    accentHex: "#06B6D4",
+                    ttlSeconds: 2.5
+                )))
+                await voiceFeedback.speakIfEnabled("Your controls. Wingsuit is back online.")
+            }
+
         case .dirtyRectsDetected:
             scheduleDirtyRectAXRefresh()
 
@@ -258,6 +289,23 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             self.lock.withLock { $0.dirtyRectRefreshTask = nil }
         }
         lock.withLock { $0.dirtyRectRefreshTask = task }
+    }
+
+    private func preloadBackgroundOCR(for map: SemanticMap) {
+        guard ScreenStream.hasScreenCapturePermission() else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            let cropRect = (map.windowBounds.width > 50 && map.windowBounds.height > 50) ? map.windowBounds.cgRect : nil
+            guard let png = try? await self.screenStream.capturePNGSnapshot(cropRect: cropRect) else { return }
+            let augmented = await self.semanticMapEngine.augmentWithOCRIfSparse(
+                map: map,
+                pngData: png,
+                imageBounds: cropRect.map { SemanticRect($0) }
+            )
+            let appNames = await DesktopContext.capture(previousApp: self.semanticMapEngine.previousExternalAppInfo()).runningApps.map(\.name)
+            let nodeNames = augmented.prunedForSystem1(maxNodes: 60).map(\.displayName)
+            self.hexAudioBridge.updateContextualVocabulary(appNames + nodeNames)
+        }
     }
 
     private func captureOnDelimiterStartIfConfigured() async {
@@ -325,9 +373,16 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         if let cachedDelimiterMap {
             currentMap = cachedDelimiterMap
         } else if axConfig.enabled {
-            currentMap = await semanticMapEngine.captureFrontmostMap(config: axConfig, throttleBackground: false)
+            let freshAX = await semanticMapEngine.captureFrontmostMap(config: axConfig, throttleBackground: false)
+            if let freshAX, freshAX.prunedForSystem1().count < 3,
+               let augmented = semanticMapEngine.latestEffectiveMap(),
+               augmented.bundleId == freshAX.bundleId {
+                currentMap = augmented
+            } else {
+                currentMap = freshAX
+            }
         } else {
-            currentMap = semanticMapEngine.latestMap()
+            currentMap = semanticMapEngine.latestEffectiveMap()
         }
 
         let desktopContext = await DesktopContext.capture(previousApp: semanticMapEngine.previousExternalAppInfo())
@@ -427,13 +482,18 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         axConfig: AXTreeConfig,
         enrichedContext: [String: JSONValue]
     ) async {
-        var effectiveMap = currentMap
+        var effectiveMap = semanticMapEngine.latestEffectiveMap() ?? currentMap
         var screenshotData: Data?
         if (effectiveMap?.prunedForSystem1().count ?? 0) < 3, ScreenStream.hasScreenCapturePermission() {
-            if let png = try? await screenStream.capturePNGSnapshot() {
+            let cropRect = (effectiveMap?.windowBounds).flatMap { ($0.width > 50 && $0.height > 50) ? $0.cgRect : nil }
+            if let png = try? await screenStream.capturePNGSnapshot(cropRect: cropRect) {
                 screenshotData = png
                 if let map = effectiveMap {
-                    effectiveMap = await semanticMapEngine.augmentWithOCRIfSparse(map: map, pngData: png)
+                    effectiveMap = await semanticMapEngine.augmentWithOCRIfSparse(
+                        map: map,
+                        pngData: png,
+                        imageBounds: cropRect.map { SemanticRect($0) }
+                    )
                 }
             }
         }

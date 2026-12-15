@@ -235,6 +235,19 @@ public struct GeneralVoiceSettingsView: View {
                     }
                 }
 
+                // Voice Control Keywords
+                sectionCard(
+                    title: "Voice Control Delimiters & Override Mode",
+                    subtitle: "Quick commands run automatically; optional delimiters buffer long multi-pause commands."
+                ) {
+                    VStack(spacing: 8) {
+                        shortcutRow("start command … execute", "Buffer a long multi-pause command until 'execute' or 'end command'")
+                        shortcutRow("cancel / scratch that / stand down / my controls", "Abort command immediately & enter User Override Mode")
+                        shortcutRow("your controls / wingsuit resume / autopilot on", "Exit User Override & resume Wingsuit actions")
+                        shortcutRow("stop listening / mute mic", "Mute microphone listening immediately")
+                    }
+                }
+
                 // Setup & Config Lifecycle
                 sectionCard(
                     title: "Onboarding & Configuration Management",

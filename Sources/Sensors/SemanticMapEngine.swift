@@ -26,6 +26,8 @@ private struct FrontmostAppInfo: Sendable {
 public final class SemanticMapEngine: @unchecked Sendable {
     private struct State: Sendable {
         var latestMap: SemanticMap?
+        var latestVisualAugmentedMap: SemanticMap?
+        var lastOCRAt: Date = .distantPast
         var lastExternalApp: FrontmostAppInfo?
         var previousExternalApp: RunningAppInfo?
         var enhancedAXPids: Set<pid_t> = []
@@ -57,6 +59,28 @@ public final class SemanticMapEngine: @unchecked Sendable {
 
     public func latestMap() -> SemanticMap? {
         lock.withLock { $0.latestMap }
+    }
+
+    public func latestEffectiveMap() -> SemanticMap? {
+        let now = Date()
+        return lock.withLock { state in
+            if let visual = state.latestVisualAugmentedMap,
+               let base = state.latestMap,
+               visual.bundleId == base.bundleId,
+               now.timeIntervalSince(state.lastOCRAt) < 4.0,
+               base.prunedForSystem1().count < 3 {
+                return visual
+            }
+            return state.latestMap
+        }
+    }
+
+    public func shouldRefreshBackgroundOCR(for map: SemanticMap) -> Bool {
+        guard map.prunedForSystem1().count < 3 else { return false }
+        let now = Date()
+        return lock.withLock { state in
+            now.timeIntervalSince(state.lastOCRAt) >= 1.5
+        }
     }
 
     public func previousExternalAppInfo() -> RunningAppInfo? {
@@ -194,12 +218,19 @@ public final class SemanticMapEngine: @unchecked Sendable {
         }
     }
 
-    /// Vision OCR fallback when an app (e.g. Electron, Chromium canvas, or custom view) exposes < 3 interactive AX nodes.
-    public func augmentWithOCRIfSparse(map: SemanticMap, pngData: Data) async -> SemanticMap {
+    /// Region-prioritized Vision OCR fallback when an app (e.g. Chromium canvas, Vivaldi tabs, Electron) exposes < 3 interactive AX nodes.
+    public func augmentWithOCRIfSparse(
+        map: SemanticMap,
+        pngData: Data,
+        imageBounds: SemanticRect? = nil
+    ) async -> SemanticMap {
         guard map.prunedForSystem1().count < 3 else { return map }
 
         let existing = map
-        return await withCheckedContinuation { continuation in
+        let refBounds = imageBounds ?? map.windowBounds
+        let win = map.windowBounds
+
+        let combined: SemanticMap = await withCheckedContinuation { continuation in
             axQueue.async {
                 guard let source = CGImageSourceCreateWithData(pngData as CFData, nil),
                       let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
@@ -225,22 +256,25 @@ public final class SemanticMapEngine: @unchecked Sendable {
                     return
                 }
 
-                var ocrNodes: [SemanticNode] = []
-                let win = existing.windowBounds
-                var idx = 0
+                struct RegionCandidate {
+                    let priority: Int
+                    let text: String
+                    let rect: SemanticRect
+                    let normRect: SemanticRect
+                }
+
+                var candidates: [RegionCandidate] = []
                 for obs in observations {
-                    guard ocrNodes.count < 40,
-                          let candidate = obs.topCandidates(1).first else { continue }
-                    let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard text.count >= 2 && text.count <= 60 else { continue }
-                    idx += 1
+                    guard let top = obs.topCandidates(1).first else { continue }
+                    let text = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard text.count >= 2 && text.count <= 80 else { continue }
                     let box = obs.boundingBox
                     // Vision origin is bottom-left normalized; Quartz origin is top-left.
                     let rect = SemanticRect(
-                        x: win.x + box.origin.x * win.width,
-                        y: win.y + (1.0 - box.origin.y - box.size.height) * win.height,
-                        width: max(12, box.size.width * win.width),
-                        height: max(12, box.size.height * win.height)
+                        x: refBounds.x + box.origin.x * refBounds.width,
+                        y: refBounds.y + (1.0 - box.origin.y - box.size.height) * refBounds.height,
+                        width: max(12, box.size.width * refBounds.width),
+                        height: max(12, box.size.height * refBounds.height)
                     )
                     let normRect = SemanticRect(
                         x: box.origin.x,
@@ -248,19 +282,43 @@ public final class SemanticMapEngine: @unchecked Sendable {
                         width: box.size.width,
                         height: box.size.height
                     )
+
+                    let priority: Int
+                    if (rect.y - win.y) < 140 {
+                        priority = 0 // topChrome: horizontal tab strip + address bar + bookmarks
+                    } else if (rect.x - win.x) < 280 {
+                        priority = 1 // leftBar: vertical tab sidebar
+                    } else if ((win.x + win.width) - (rect.x + rect.width)) < 280 {
+                        priority = 2 // rightBar: right-side tab sidebar
+                    } else {
+                        priority = 3 // body
+                    }
+
+                    candidates.append(RegionCandidate(priority: priority, text: text, rect: rect, normRect: normRect))
+                }
+
+                candidates.sort { lhs, rhs in
+                    if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+                    if abs(lhs.rect.y - rhs.rect.y) > 8 { return lhs.rect.y < rhs.rect.y }
+                    return lhs.rect.x < rhs.rect.x
+                }
+
+                var ocrNodes: [SemanticNode] = []
+                for (index, item) in candidates.prefix(80).enumerated() {
+                    let isChrome = item.priority < 3
                     ocrNodes.append(SemanticNode(
-                        id: "ocr_\(idx)",
+                        id: "ocr_\(index + 1)",
                         role: "AXButton",
-                        subrole: "ocr_text",
-                        title: text,
+                        subrole: isChrome ? "ocr_chrome" : "ocr_text",
+                        title: item.text,
                         enabled: true,
                         focused: false,
-                        bounds: rect,
-                        normalizedBounds: normRect
+                        bounds: item.rect,
+                        normalizedBounds: item.normRect
                     ))
                 }
 
-                let combined = SemanticMap(
+                let result = SemanticMap(
                     timestamp: existing.timestamp,
                     bundleId: existing.bundleId,
                     appName: existing.appName,
@@ -268,9 +326,18 @@ public final class SemanticMapEngine: @unchecked Sendable {
                     windowBounds: existing.windowBounds,
                     nodes: existing.nodes + ocrNodes
                 )
-                continuation.resume(returning: combined)
+                continuation.resume(returning: result)
             }
         }
+
+        if combined.nodes.count > existing.nodes.count {
+            let now = Date()
+            lock.withLock { state in
+                state.latestVisualAugmentedMap = combined
+                state.lastOCRAt = now
+            }
+        }
+        return combined
     }
 
     private func extractWindowMap(appInfo: FrontmostAppInfo, config: AXTreeConfig) -> SemanticMap? {
@@ -521,14 +588,14 @@ public extension SemanticMap {
 
         let sorted = candidates.sorted { lhs, rhs in
             if lhs.focused != rhs.focused { return lhs.focused }
-            let lhsHasTab = lhs.tabIndex != nil
-            let rhsHasTab = rhs.tabIndex != nil
+            let lhsHasTab = lhs.tabIndex != nil || lhs.subrole == "ocr_chrome"
+            let rhsHasTab = rhs.tabIndex != nil || rhs.subrole == "ocr_chrome"
             if lhsHasTab != rhsHasTab { return lhsHasTab }
             if let lt = lhs.tabIndex, let rt = rhs.tabIndex, lt != rt {
                 return lt < rt
             }
-            let lhsInteractive = interactiveRoles.contains(lhs.role)
-            let rhsInteractive = interactiveRoles.contains(rhs.role)
+            let lhsInteractive = interactiveRoles.contains(lhs.role) && lhs.subrole != "ocr_text"
+            let rhsInteractive = interactiveRoles.contains(rhs.role) && rhs.subrole != "ocr_text"
             if lhsInteractive != rhsInteractive { return lhsInteractive }
             let dL = hypot(lhs.bounds.center.x - winCenter.x, lhs.bounds.center.y - winCenter.y)
             let dR = hypot(rhs.bounds.center.x - winCenter.x, rhs.bounds.center.y - winCenter.y)
@@ -548,6 +615,10 @@ public extension SemanticMap {
             let shortRole: String
             if let tabIdx = node.tabIndex {
                 shortRole = "tab#\(tabIdx)"
+            } else if node.subrole == "ocr_chrome" {
+                shortRole = "ui_tab"
+            } else if node.subrole == "ocr_text" {
+                shortRole = "ocr"
             } else {
                 switch node.role {
                 case "AXButton": shortRole = "btn"

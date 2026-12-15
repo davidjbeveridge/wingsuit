@@ -23,13 +23,38 @@ public struct DelimiterFSM: Sendable {
     public let commandStart: [String]
     public let commandEnd: [String]
     public let abortPhrase: [String]
+    public let requireExplicitCommandStart: Bool
 
-    public init(config: DelimiterConfig? = nil) {
+    private let commandStartPhrases: [[String]]
+    private let commandEndPhrases: [[String]]
+    private let abortPhrases: [[String]]
+
+    public init(config: DelimiterConfig? = nil, requireExplicitCommandStart: Bool = false) {
         self.annotationStart = Self.tokenizeNormalized(config?.effectiveAnnotationStart ?? "annotation")
         self.annotationEnd = Self.tokenizeNormalized(config?.effectiveAnnotationEnd ?? "end annotation")
         self.commandStart = Self.tokenizeNormalized(config?.effectiveCommandStart ?? "command")
         self.commandEnd = Self.tokenizeNormalized(config?.effectiveCommandEnd ?? "end command")
         self.abortPhrase = Self.tokenizeNormalized(config?.effectiveAbort ?? "stop now")
+        self.requireExplicitCommandStart = requireExplicitCommandStart
+
+        let startCandidates: [String] = requireExplicitCommandStart
+            ? ["start command", "begin command", "wingsuit command"]
+            : [config?.effectiveCommandStart ?? "command", "start command", "begin command", "wingsuit command"]
+        self.commandStartPhrases = Self.uniqueSortedPhrases(startCandidates)
+
+        let endCandidates = [
+            config?.effectiveCommandEnd ?? "end command",
+            "end command", "execute command", "run command", "send command", "execute"
+        ]
+        self.commandEndPhrases = Self.uniqueSortedPhrases(endCandidates)
+
+        let abortCandidates = [
+            config?.effectiveAbort ?? "stop now",
+            "stop now", "cancel command", "scratch that", "never mind",
+            "stand down", "my controls", "i have control", "manual override",
+            "pause wingsuit", "wingsuit stop", "belay that", "abort"
+        ]
+        self.abortPhrases = Self.uniqueSortedPhrases(abortCandidates)
     }
 
     public mutating func reset() {
@@ -60,12 +85,20 @@ public struct DelimiterFSM: Sendable {
         }
 
         while index < rawWords.count {
-            if matchesPhrase(abortPhrase, at: index, in: normalized) {
+            if let abortMatch = firstMatchingPhrase(in: abortPhrases, at: index, in: normalized) {
                 passthroughWords.removeAll()
                 buffer.removeAll()
                 phase = .idle
                 events.append(.aborted)
-                index += max(1, abortPhrase.count)
+                index += max(1, abortMatch.count)
+                continue
+            }
+            if phase != .idle && normalized[index] == "cancel" {
+                passthroughWords.removeAll()
+                buffer.removeAll()
+                phase = .idle
+                events.append(.aborted)
+                index += 1
                 continue
             }
 
@@ -77,12 +110,12 @@ public struct DelimiterFSM: Sendable {
                     buffer.removeAll()
                     events.append(.started(.annotation))
                     index += max(1, annotationStart.count)
-                } else if matchesPhrase(commandStart, at: index, in: normalized) {
+                } else if let cmdStart = firstMatchingPhrase(in: commandStartPhrases, at: index, in: normalized) {
                     flushPassthrough()
                     phase = .recordingCommand
                     buffer.removeAll()
                     events.append(.started(.command))
-                    index += max(1, commandStart.count)
+                    index += max(1, cmdStart.count)
                 } else {
                     passthroughWords.append(rawWords[index])
                     index += 1
@@ -101,12 +134,12 @@ public struct DelimiterFSM: Sendable {
                 }
 
             case .recordingCommand:
-                if matchesPhrase(commandEnd, at: index, in: normalized) {
+                if let cmdEnd = firstMatchingPhrase(in: commandEndPhrases, at: index, in: normalized) {
                     let committedText = buffer.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
                     buffer.removeAll()
                     phase = .idle
                     events.append(.committed(.command, committedText))
-                    index += max(1, commandEnd.count)
+                    index += max(1, cmdEnd.count)
                 } else {
                     buffer.append(rawWords[index])
                     index += 1
@@ -125,6 +158,27 @@ public struct DelimiterFSM: Sendable {
         }
 
         return events
+    }
+
+    private func firstMatchingPhrase(in candidates: [[String]], at index: Int, in words: [String]) -> [String]? {
+        for candidate in candidates {
+            if matchesPhrase(candidate, at: index, in: words) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private static func uniqueSortedPhrases(_ rawList: [String]) -> [[String]] {
+        var seen = Set<[String]>()
+        var result: [[String]] = []
+        for raw in rawList {
+            let toks = tokenizeNormalized(raw)
+            guard !toks.isEmpty, !seen.contains(toks) else { continue }
+            seen.insert(toks)
+            result.append(toks)
+        }
+        return result.sorted { $0.count > $1.count }
     }
 
     private func matchesPhrase(_ phrase: [String], at index: Int, in words: [String]) -> Bool {
@@ -179,7 +233,7 @@ private struct HexTranscriptLine: Decodable {
 }
 
 public enum EmergencyStopAction: Sendable, Equatable {
-    case abortOnly
+    case abortAndOverride
     case abortAndMute
 }
 
@@ -189,8 +243,8 @@ private struct HexCorrectionPairEntry: Decodable {
 }
 
 /// Connects to Hex local API / JSONL transcript feeds / Hex CLI, meters live microphone audio
-/// with ScreenCaptureKit system-audio speaker-bleed cancellation, runs instant stop detection,
-/// populates contextual speech vocabulary, and runs DelimiterFSM.
+/// with ScreenCaptureKit system-audio speaker-bleed cancellation, runs instant stop + override gating,
+/// populates contextual speech vocabulary, and runs optional DelimiterFSM.
 public final class HexAudioBridge: @unchecked Sendable {
     private struct State: @unchecked Sendable {
         var fsm = DelimiterFSM()
@@ -202,6 +256,7 @@ public final class HexAudioBridge: @unchecked Sendable {
         var audioEngine: AVAudioEngine?
         var isMicRunning = false
         var isListeningEnabled = true
+        var isUserOverrideActive = false
         var hexStreamConnected = false
         var speechRecognizer: SFSpeechRecognizer?
         var speechRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -219,6 +274,9 @@ public final class HexAudioBridge: @unchecked Sendable {
         var dynamicVocabulary: [String] = []
         var correctionPairs: [(misheard: String, term: String)] = []
         var latestSpeechPartial: String = ""
+        var noiseFloorRMS: Float = 0.02
+        var lastVoiceActivityAt: Date = .distantPast
+        var lastPartialUpdatedAt: Date = .distantPast
         var speechCommitWorkItem: DispatchWorkItem?
         var didRequestSpeechAuth = false
         var onSpeechActivity: (@Sendable () -> Void)?
@@ -228,23 +286,103 @@ public final class HexAudioBridge: @unchecked Sendable {
         enabled && systemPeak >= 0.035 && micLevel <= max(0.32, systemPeak * 1.85)
     }
 
-    public static func detectEmergencyStop(_ partial: String) -> EmergencyStopAction? {
+    public static func shouldCommitUtterance(
+        partial: String,
+        msSinceLastVoice: Double,
+        msSinceLastTextChange: Double
+    ) -> Bool {
+        let cleaned = partial
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet.punctuationCharacters)
+        guard !cleaned.isEmpty else { return false }
+
+        let lower = cleaned.lowercased()
+        let tokens = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" }).map(String.init)
+        guard let lastToken = tokens.last else { return false }
+
+        let danglingTokens: Set<String> = [
+            "to", "the", "a", "an", "at", "on", "in", "for", "with",
+            "and", "or", "but", "of", "from", "into", "my", "that",
+            "as", "you", "your", "focus", "switch", "open", "click",
+            "look", "go", "let's", "lets", "can", "will"
+        ]
+        if danglingTokens.contains(lastToken) {
+            return msSinceLastVoice >= 950 && msSinceLastTextChange >= 850
+        }
+
+        let conciseVerbs = [
+            "focus ", "open ", "switch ", "click ", "tap ", "scroll ",
+            "highlight ", "tab ", "next tab", "previous tab", "look at "
+        ]
+        let isConciseCommand = tokens.count <= 6 && conciseVerbs.contains(where: { lower.hasPrefix($0) || lower.contains("tab ") })
+        if isConciseCommand {
+            return msSinceLastVoice >= 520 && msSinceLastTextChange >= 480
+        }
+
+        return msSinceLastVoice >= 750 && msSinceLastTextChange >= 650
+    }
+
+    public static func detectEmergencyStop(_ partial: String, isRecordingDelimited: Bool = false) -> EmergencyStopAction? {
         let lower = partial
             .lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet.punctuationCharacters)
         guard !lower.isEmpty else { return nil }
 
-        let mutePhrases = ["stop listening", "mute mic", "mute microphone", "stop stop"]
+        let mutePhrases = ["stop listening", "mute mic", "mute microphone"]
         if mutePhrases.contains(where: { lower.contains($0) }) {
             return .abortAndMute
         }
 
-        let abortPhrases = ["stop now", "wingsuit stop"]
-        if abortPhrases.contains(where: { lower.contains($0) }) || lower == "abort" || lower == "cancel" {
-            return .abortOnly
+        let overridePhrases = [
+            "stand down", "my controls", "i have control", "manual override",
+            "pause wingsuit", "stop now", "stop stop", "wingsuit stop",
+            "cancel command", "scratch that", "never mind", "belay that", "abort"
+        ]
+        if overridePhrases.contains(where: { lower.contains($0) }) || lower == "cancel" || lower.hasSuffix(" cancel") {
+            return .abortAndOverride
+        }
+        if isRecordingDelimited {
+            let tokens = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+            if tokens.contains("cancel") {
+                return .abortAndOverride
+            }
         }
         return nil
+    }
+
+    public static func detectOverrideResume(_ partial: String) -> Bool {
+        let lower = partial
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet.punctuationCharacters)
+        guard !lower.isEmpty else { return false }
+        let resumePhrases = [
+            "your controls", "wingsuit resume", "resume wingsuit",
+            "wingsuit online", "wingsuit wake up", "autopilot on"
+        ]
+        return resumePhrases.contains(where: { lower.contains($0) })
+    }
+
+    public static func startsWithCommandStartDelimiter(_ partial: String) -> Bool {
+        let lower = partial.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        return [
+            "start command", "begin command", "wingsuit command",
+            "start annotation", "annotation "
+        ].contains(where: { lower.hasPrefix($0) || lower == "annotation" })
+    }
+
+    public static func containsCommandEndDelimiter(_ partial: String) -> Bool {
+        let lower = partial
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet.punctuationCharacters)
+        return lower.hasSuffix(" execute")
+            || lower == "execute"
+            || lower.contains("end command")
+            || lower.contains("execute command")
+            || lower.contains("run command")
+            || lower.contains("send command")
     }
 
     public static func speechAuthorizationStatus() -> SFSpeechRecognizerAuthorizationStatus {
@@ -291,9 +429,38 @@ public final class HexAudioBridge: @unchecked Sendable {
     public func configure(for mode: ModeManifest) {
         lock.withLock { state in
             state.activeMode = mode
-            state.fsm = DelimiterFSM(config: mode.trigger.delimiters)
+            state.fsm = DelimiterFSM(
+                config: mode.trigger.delimiters,
+                requireExplicitCommandStart: mode.trigger.type == .hybridVadOrDelimiter
+            )
         }
         eventBus.publish(.delimiterStateChanged(.idle))
+    }
+
+    public func isUserOverrideActive() -> Bool {
+        lock.withLock { $0.isUserOverrideActive }
+    }
+
+    public func setUserOverride(_ active: Bool, reason: String? = nil) {
+        let changed = lock.withLock { state -> Bool in
+            let diff = state.isUserOverrideActive != active
+            state.isUserOverrideActive = active
+            if active {
+                state.fsm.reset()
+                state.speechCommitWorkItem?.cancel()
+                state.speechCommitWorkItem = nil
+                state.latestSpeechPartial = ""
+            }
+            return diff
+        }
+        guard changed else { return }
+        let hudStatus: HUDStatus = active ? .humanYield : .idle
+        stateStore.updateHUDStatus(hudStatus)
+        eventBus.publish(.userOverrideChanged(active))
+        eventBus.publish(.delimiterStateChanged(.idle))
+        eventBus.publish(.hudStatusChanged(hudStatus))
+        eventBus.publish(.predictivePreviewChanged(active ? "OVERRIDE · say 'your controls'" : nil))
+        WingsuitLog.sensors.notice("User Override \(active ? "ENABLED" : "RESUMED", privacy: .public) (reason=\(reason ?? "none", privacy: .public))")
     }
 
     public func setOnSpeechActivity(_ handler: (@Sendable () -> Void)?) {
@@ -513,6 +680,13 @@ public final class HexAudioBridge: @unchecked Sendable {
             return
         }
 
+        if !bypassListeningGate && isUserOverrideActive() {
+            if Self.detectOverrideResume(trimmed) {
+                setUserOverride(false, reason: "voice_resume")
+            }
+            return
+        }
+
         let (mode, events, phase) = lock.withLock { state -> (ModeManifest?, [DelimiterEvent], DelimiterPhase) in
             let events = state.fsm.process(chunk: trimmed, isFinal: isFinal)
             return (state.activeMode, events, state.fsm.phase)
@@ -536,9 +710,8 @@ public final class HexAudioBridge: @unchecked Sendable {
                 stateStore.appendUtterance(record)
                 eventBus.publish(.transcriptCommitted(text: committedText, kind: kind, channel: channel, context: [:]))
             case .aborted:
-                stateStore.updateHUDStatus(.idle)
                 eventBus.publish(.hardAbortTriggered(reason: "spoken_stop_now"))
-                eventBus.publish(.hudStatusChanged(.idle))
+                setUserOverride(true, reason: "fsm_aborted")
             case .passthrough(let passthroughText):
                 handlePassthrough(passthroughText, mode: mode, channel: channel, isFinal: isFinal)
             }
@@ -659,6 +832,15 @@ public final class HexAudioBridge: @unchecked Sendable {
             }
 
             if !ttsActive && !suppressForBleed {
+                bridgeLock.withLock { state in
+                    if normalized < max(0.055, state.noiseFloorRMS * 1.8) {
+                        state.noiseFloorRMS = state.noiseFloorRMS * 0.96 + normalized * 0.04
+                    }
+                    let speechActiveThreshold = max(0.065, state.noiseFloorRMS * 2.4)
+                    if normalized >= speechActiveThreshold {
+                        state.lastVoiceActivityAt = nowForBleed
+                    }
+                }
                 let reqBox = bridgeLock.withLock { state -> SpeechTapState in
                     SpeechTapState(
                         request: state.speechRequest,
@@ -794,7 +976,10 @@ public final class HexAudioBridge: @unchecked Sendable {
             "Codex", "Hermes", "OpenCode", "Claude",
             "focus", "switch to", "switch back", "tab", "tab one", "tab two", "tab three",
             "next tab", "previous tab", "scroll up", "scroll down", "highlight", "stop listening",
-            "default browser", "the browser", "last application", "previous window"
+            "default browser", "the browser", "last application", "previous window",
+            "start command", "begin command", "end command", "execute command", "execute",
+            "cancel", "cancel command", "scratch that", "never mind",
+            "stand down", "my controls", "your controls", "wingsuit resume", "autopilot on"
         ]
         let combinedVocab = Array(Set(coreStrings + dynamicVocab)).sorted()
         request.contextualStrings = Array(combinedVocab.prefix(250))
@@ -824,28 +1009,76 @@ public final class HexAudioBridge: @unchecked Sendable {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let transcript = self.applyTranscriptCorrections(rawTranscript)
                 if !transcript.isEmpty {
-                    let suppressed = self.lock.withLock { $0.isSystemAudioSuppressed }
+                    let (suppressed, overrideActive, fsmPhase) = self.lock.withLock {
+                        ($0.isSystemAudioSuppressed, $0.isUserOverrideActive, $0.fsm.phase)
+                    }
                     if suppressed { return }
+
+                    if overrideActive {
+                        if Self.detectOverrideResume(transcript) {
+                            WingsuitLog.sensors.notice("Voice resume from User Override: '\(transcript, privacy: .public)'")
+                            self.lock.withLock { state in
+                                state.speechCommitWorkItem?.cancel()
+                                state.speechCommitWorkItem = nil
+                                state.latestSpeechPartial = ""
+                            }
+                            self.setUserOverride(false, reason: "voice_resume")
+                            self.stopBuiltInSpeechRecognition()
+                            if self.isListeningEnabled() {
+                                self.ioQueue.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
+                                    self?.startBuiltInSpeechRecognitionIfAuthorized()
+                                }
+                            }
+                        }
+                        return
+                    }
 
                     let isChanged = self.lock.withLock { state -> Bool in
                         let changed = state.latestSpeechPartial != transcript
-                        state.latestSpeechPartial = transcript
+                        if changed {
+                            state.latestSpeechPartial = transcript
+                            state.lastPartialUpdatedAt = Date()
+                        }
                         return changed
                     }
-                    if let emergency = Self.detectEmergencyStop(transcript) {
+                    let isDelimited = fsmPhase != .idle || Self.startsWithCommandStartDelimiter(transcript)
+                    if let emergency = Self.detectEmergencyStop(transcript, isRecordingDelimited: isDelimited) {
                         WingsuitLog.sensors.notice("Instant emergency stop detected in partial: '\(transcript, privacy: .public)'")
                         self.lock.withLock { state in
                             state.speechCommitWorkItem?.cancel()
                             state.speechCommitWorkItem = nil
                             state.latestSpeechPartial = ""
+                            state.fsm.reset()
                         }
+                        self.eventBus.publish(.delimiterStateChanged(.idle))
                         self.eventBus.publish(.predictivePreviewChanged(nil))
-                        self.eventBus.publish(.hardAbortTriggered(reason: emergency == .abortAndMute ? "spoken_emergency_stop" : "spoken_stop_now"))
+                        self.eventBus.publish(.hardAbortTriggered(reason: emergency == .abortAndMute ? "spoken_emergency_stop" : "spoken_override"))
                         if emergency == .abortAndMute {
                             self.setListeningEnabled(false)
+                        } else {
+                            self.setUserOverride(true, reason: "spoken_override")
+                            self.stopBuiltInSpeechRecognition()
+                            if self.isListeningEnabled() {
+                                self.ioQueue.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
+                                    self?.startBuiltInSpeechRecognitionIfAuthorized()
+                                }
+                            }
                         }
                         return
                     }
+
+                    if isDelimited && Self.containsCommandEndDelimiter(transcript) {
+                        WingsuitLog.sensors.notice("End-command delimiter detected; committing immediately: '\(transcript, privacy: .public)'")
+                        self.commitPendingSpeechTranscript()
+                        self.stopBuiltInSpeechRecognition()
+                        if self.isListeningEnabled() {
+                            self.ioQueue.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
+                                self?.startBuiltInSpeechRecognitionIfAuthorized()
+                            }
+                        }
+                        return
+                    }
+
                     if result.isFinal {
                         WingsuitLog.sensors.notice("Speech final: \(transcript, privacy: .public)")
                         self.commitPendingSpeechTranscript()
@@ -885,28 +1118,51 @@ public final class HexAudioBridge: @unchecked Sendable {
 
     private func handleBuiltInSpeechPartial(_ partial: String) {
         let phase = lock.withLock { $0.fsm.phase }
-        let lower = partial.lowercased()
-        // Avoid mutating stateful DelimiterFSM on intermediate cumulative hypotheses.
-        if phase == .idle && !lower.hasPrefix("annotation") && !lower.hasPrefix("command") {
-            eventBus.publish(.transcriptPartial(text: partial, channel: .mic))
+        let isRecording = phase != .idle || Self.startsWithCommandStartDelimiter(partial)
+        if isRecording {
+            eventBus.publish(.predictivePreviewChanged("⏺ Recording… say 'execute' or 'cancel'"))
+            return
         }
+        eventBus.publish(.transcriptPartial(text: partial, channel: .mic))
     }
 
     private func scheduleSpeechSilenceCommit(for partial: String = "") {
-        let lower = partial.lowercased()
-        let wordCount = lower.split(whereSeparator: \.isWhitespace).count
-        let conciseVerbs = ["focus ", "open ", "switch ", "click ", "tap ", "scroll ", "highlight ", "tab ", "next tab", "previous tab"]
-        let isConciseCommand = wordCount <= 6 && conciseVerbs.contains(where: { lower.hasPrefix($0) || lower.contains("tab ") })
-        let delayMs = isConciseCommand ? 380 : 520
+        lock.withLock { state in
+            if state.lastPartialUpdatedAt == .distantPast {
+                state.lastPartialUpdatedAt = Date()
+            }
+            if state.lastVoiceActivityAt == .distantPast {
+                state.lastVoiceActivityAt = Date()
+            }
+        }
+        scheduleSpeechCommitCheck()
+    }
 
+    private func scheduleSpeechCommitCheck() {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.commitPendingSpeechTranscript()
-            self.stopBuiltInSpeechRecognition()
-            if self.isListeningEnabled() {
-                self.ioQueue.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
-                    self?.startBuiltInSpeechRecognitionIfAuthorized()
+            let now = Date()
+            let (partial, msVoice, msText) = self.lock.withLock { state -> (String, Double, Double) in
+                let msV = now.timeIntervalSince(state.lastVoiceActivityAt) * 1000.0
+                let msT = now.timeIntervalSince(state.lastPartialUpdatedAt) * 1000.0
+                return (state.latestSpeechPartial, msV, msT)
+            }
+            guard !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+
+            if Self.shouldCommitUtterance(
+                partial: partial,
+                msSinceLastVoice: msVoice,
+                msSinceLastTextChange: msText
+            ) {
+                self.commitPendingSpeechTranscript()
+                self.stopBuiltInSpeechRecognition()
+                if self.isListeningEnabled() {
+                    self.ioQueue.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
+                        self?.startBuiltInSpeechRecognitionIfAuthorized()
+                    }
                 }
+            } else {
+                self.scheduleSpeechCommitCheck()
             }
         }
         let workBox = SpeechWorkBox(work: work)
@@ -914,7 +1170,7 @@ public final class HexAudioBridge: @unchecked Sendable {
             state.speechCommitWorkItem?.cancel()
             state.speechCommitWorkItem = workBox.work
         }
-        ioQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: work)
+        ioQueue.asyncAfter(deadline: .now() + .milliseconds(100), execute: work)
     }
 
     @discardableResult
@@ -941,10 +1197,18 @@ public final class HexAudioBridge: @unchecked Sendable {
             for rawLine in text.split(whereSeparator: \.isNewline) {
                 let line = self.applyTranscriptCorrections(String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines))
                 guard !line.isEmpty else { continue }
+                if self.isUserOverrideActive() {
+                    if Self.detectOverrideResume(line) {
+                        self.setUserOverride(false, reason: "hex_cli_resume")
+                    }
+                    continue
+                }
                 if let emergency = Self.detectEmergencyStop(line) {
                     self.eventBus.publish(.hardAbortTriggered(reason: "hex_cli_stop"))
                     if emergency == .abortAndMute {
                         self.setListeningEnabled(false)
+                    } else {
+                        self.setUserOverride(true, reason: "hex_cli_override")
                     }
                     continue
                 }

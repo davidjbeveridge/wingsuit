@@ -14,6 +14,8 @@ public final class FloatingPillModel: ObservableObject {
     @Published public var isInputFocused: Bool = false
     @Published public var isCompact: Bool = false
     @Published public var isListening: Bool = true
+    @Published public var isUserOverrideActive: Bool = false
+    @Published public var delimiterPhase: DelimiterPhase = .idle
     @Published public var isSystemAudioSuppressed: Bool = false
     @Published public var predictivePreview: String? = nil
     @Published public var feedbackMode: FeedbackMode = .silentHUD
@@ -141,6 +143,7 @@ public struct FloatingPillView: View {
     public let onToggleListening: () -> Void
     public let onCycleFeedbackMode: () -> Void
     public let onToggleOrientation: () -> Void
+    public let onResumeOverride: () -> Void
     public let onOpenSettings: () -> Void
 
     public var body: some View {
@@ -158,13 +161,30 @@ public struct FloatingPillView: View {
         let modeColorHex = model.activeMode?.accentColor ?? tokens.colors.accent.pilotCyan
         let modeAccent = Color(wingsuitRGBA: modeColorHex, fallback: .cyan)
         let indicator = tokens.indicator(for: model.status)
-        let statusColor = Color(wingsuitRGBA: indicator.dotColor, fallback: .gray)
+        let statusColor: Color = {
+            if model.isUserOverrideActive {
+                return Color(wingsuitRGBA: tokens.colors.accent.yieldAmber, fallback: .orange)
+            } else if model.delimiterPhase == .recordingCommand {
+                return Color(wingsuitRGBA: tokens.colors.accent.pilotCyan, fallback: .cyan)
+            } else {
+                return Color(wingsuitRGBA: indicator.dotColor, fallback: .gray)
+            }
+        }()
+        let statusLabel: String = {
+            if model.isUserOverrideActive {
+                return "OVERRIDE"
+            } else if model.delimiterPhase == .recordingCommand {
+                return "RECORDING"
+            } else {
+                return indicator.label
+            }
+        }()
 
         Group {
             if model.isVerticalRail {
-                verticalRailContent(tokens: tokens, modeAccent: modeAccent, statusColor: statusColor, statusLabel: indicator.label)
+                verticalRailContent(tokens: tokens, modeAccent: modeAccent, statusColor: statusColor, statusLabel: statusLabel)
             } else {
-                horizontalPillContent(tokens: tokens, modeAccent: modeAccent, statusColor: statusColor, statusLabel: indicator.label)
+                horizontalPillContent(tokens: tokens, modeAccent: modeAccent, statusColor: statusColor, statusLabel: statusLabel)
             }
         }
         .frame(width: targetSize.width, height: targetSize.height)
@@ -310,21 +330,29 @@ public struct FloatingPillView: View {
             .buttonStyle(.plain)
             .help("Feedback Mode: \(model.feedbackMode.displayName) — Click to cycle (⌘⇧V)")
 
-            // Status Pill
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 6, height: 6)
-                Text(statusLabel)
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    .tracking(0.3)
-                    .foregroundStyle(statusColor)
+            // Status Pill (clickable to resume when User Override is active)
+            Button {
+                if model.isUserOverrideActive {
+                    onResumeOverride()
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 6, height: 6)
+                    Text(statusLabel)
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .tracking(0.3)
+                        .foregroundStyle(statusColor)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(statusColor.opacity(0.15), in: Capsule())
+                .overlay(Capsule().strokeBorder(statusColor.opacity(0.35), lineWidth: 0.75))
+                .fixedSize()
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(statusColor.opacity(0.15), in: Capsule())
-            .overlay(Capsule().strokeBorder(statusColor.opacity(0.35), lineWidth: 0.75))
-            .fixedSize()
+            .buttonStyle(.plain)
+            .help(model.isUserOverrideActive ? "User Override Active — say 'your controls' or click to resume" : "HUD Status: \(statusLabel)")
 
             // Orientation Toggle (Horizontal <-> Vertical)
             Button(action: onToggleOrientation) {
@@ -586,6 +614,9 @@ public final class FloatingPillPanel: NSPanel {
             onToggleOrientation: { [weak self] in
                 self?.toggleOrientation()
             },
+            onResumeOverride: { [weak self] in
+                self?.eventBus.publish(.resumeFromOverrideRequested)
+            },
             onOpenSettings: onOpenSettings
         )
         self.contentView = NSHostingView(rootView: rootView)
@@ -834,6 +865,10 @@ public final class FloatingPillPanel: NSPanel {
                     self.model.predictivePreview = nil
                 case .listeningToggled(let listening):
                     self.model.isListening = listening
+                case .userOverrideChanged(let active):
+                    self.model.isUserOverrideActive = active
+                case .delimiterStateChanged(let phase):
+                    self.model.delimiterPhase = phase
                 case .feedbackModeChanged(let fbMode):
                     self.model.feedbackMode = fbMode
                 case .screenshareVisibilityChanged(let visible):
