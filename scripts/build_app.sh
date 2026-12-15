@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO_ROOT"
+
+CONFIGURATION="${1:-release}"
+APP_NAME="Wingsuit"
+EXECUTABLE_NAME="WingsuitApp"
+BUNDLE_DIR="$REPO_ROOT/dist/${APP_NAME}.app"
+CONTENTS_DIR="$BUNDLE_DIR/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+
+echo "Building Wingsuit ($CONFIGURATION)..."
+swift build -c "$CONFIGURATION"
+
+BIN_DIR="$(swift build -c "$CONFIGURATION" --show-bin-path)"
+BIN_PATH="$BIN_DIR/$EXECUTABLE_NAME"
+
+if [[ ! -x "$BIN_PATH" ]]; then
+    echo "Error: expected executable at $BIN_PATH" >&2
+    exit 1
+fi
+
+rm -rf "$BUNDLE_DIR"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+
+cp "$BIN_PATH" "$MACOS_DIR/$EXECUTABLE_NAME"
+chmod +x "$MACOS_DIR/$EXECUTABLE_NAME"
+cp "$REPO_ROOT/Info.plist" "$CONTENTS_DIR/Info.plist"
+cp "$REPO_ROOT/Resources/design-tokens.json" "$RESOURCES_DIR/design-tokens.json"
+cp -R "$REPO_ROOT/Resources/MenuBarIcons" "$RESOURCES_DIR/MenuBarIcons"
+
+# Convert AppIcon.appiconset PNGs to AppIcon.icns using a temporary .iconset directory (without Contents.json)
+TMP_ICONSET_PARENT="$(mktemp -d)"
+TMP_ICONSET="$TMP_ICONSET_PARENT/AppIcon.iconset"
+mkdir -p "$TMP_ICONSET"
+cp "$REPO_ROOT"/Resources/AppIcon.appiconset/icon_*.png "$TMP_ICONSET/"
+iconutil -c icns -o "$RESOURCES_DIR/AppIcon.icns" "$TMP_ICONSET"
+rm -rf "$TMP_ICONSET_PARENT"
+
+# Ad-hoc codesign with stable bundle identifier and entitlements so macOS TCC permissions persist
+codesign --force --deep --sign - \
+    --identifier "com.wingsuit.app" \
+    --entitlements "$REPO_ROOT/Wingsuit.entitlements" \
+    "$BUNDLE_DIR"
+
+codesign --verify --verbose=2 "$BUNDLE_DIR"
+echo "Successfully built and signed: $BUNDLE_DIR"

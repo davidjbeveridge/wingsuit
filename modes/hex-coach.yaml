@@ -1,0 +1,48 @@
+id: hex-coach
+name: "Live Call & Interview Coach"
+description: "Screen-share-hidden real-time call copilot tapping dual-channel mic + system audio via Hex and rendering concise bullet cards."
+icon: "sparkles.rectangle.stack"
+accent_color: "#8B5CF6"
+
+trigger:
+  type: continuous_with_wake_or_hotkey
+  hotkey: "ctrl+shift+c"
+  wake_phrases: ["coach", "assist", "help me answer"]
+
+sensors:
+  audio:
+    sources: ["mic", "system_audio"]
+    diarize_channels: true
+    provider: "hex_dual_channel"
+  vision:
+    mode: "on_demand"
+    ax_tree:
+      enabled: false
+
+arbitration:
+  shared_cursor:
+    enabled: false
+
+hud:
+  visible_in_screenshare: false
+  pill_style: "minimal_stealth"
+  render_targets: ["floating_pill", "floating_card"]
+
+routing:
+  system1:
+    provider: "openai_compatible"
+    base_url: "http://127.0.0.1:8000/v1"
+    model: "inkling-2-mini-mlx"
+    timeout_ms: 500
+  system2:
+    provider: "hermes_or_opencode"
+    endpoint: "http://127.0.0.1:4096/session/coach/message"
+
+tools:
+  - "hud.render_card"
+  - "hud.clear"
+  - "clipboard.write"
+  - "modes.upsert"
+
+hooks:
+  on_utterance_commit: "~/.config/wingsuit/hooks/enrich_active_context.sh"

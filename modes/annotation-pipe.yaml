@@ -1,0 +1,49 @@
+id: annotation-pipe
+name: "Annotation & Action Pipe"
+description: "Drop-in successor to hex-voice-pipe: spoken delimiter state machine capturing ScreenCaptureKit frames + AX context and routing to OpenCode."
+icon: "waveform.badge.mic"
+accent_color: "#10B981"
+
+trigger:
+  type: explicit_delimiters
+  hotkey: "ctrl+shift+a"
+  delimiters:
+    annotation_start: "annotation"
+    annotation_end: "end annotation"
+    command_start: "command"
+    command_end: "end command"
+
+sensors:
+  audio:
+    sources: ["mic"]
+    provider: "hex_stream"
+  vision:
+    mode: "on_delimiter_start"
+    capture_format: "png"
+    ax_tree:
+      enabled: true
+      max_depth: 8
+
+arbitration:
+  shared_cursor:
+    enabled: false
+
+hud:
+  visible_in_screenshare: true
+  pill_style: "compact_status"
+  render_targets: ["floating_pill", "spatial_overlay"]
+
+routing:
+  system1:
+    provider: "deterministic_delimiter_fsm"
+  system2:
+    provider: "opencode_webhook"
+    endpoint: "http://127.0.0.1:4096/webhook/voice-pipe"
+
+tools:
+  - "hud.draw_callout"
+  - "clipboard.write"
+  - "modes.upsert"
+
+hooks:
+  on_utterance_commit: "~/.config/wingsuit/hooks/enrich_active_context.sh"

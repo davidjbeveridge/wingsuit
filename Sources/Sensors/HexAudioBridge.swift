@@ -1,0 +1,487 @@
+@preconcurrency import AVFoundation
+@preconcurrency import Dispatch
+import Foundation
+import os
+import WingsuitCore
+
+public enum DelimiterEvent: Equatable, Sendable {
+    case started(UtteranceKind)
+    case partial(UtteranceKind, String)
+    case committed(UtteranceKind, String)
+    case aborted
+    case passthrough(String)
+}
+
+/// Deterministic spoken delimiter finite-state machine surviving halting speech across chunks.
+public struct DelimiterFSM: Sendable {
+    public private(set) var phase: DelimiterPhase = .idle
+    private var buffer: [String] = []
+
+    public let annotationStart: [String]
+    public let annotationEnd: [String]
+    public let commandStart: [String]
+    public let commandEnd: [String]
+    public let abortPhrase: [String]
+
+    public init(config: DelimiterConfig? = nil) {
+        self.annotationStart = Self.tokenizeNormalized(config?.effectiveAnnotationStart ?? "annotation")
+        self.annotationEnd = Self.tokenizeNormalized(config?.effectiveAnnotationEnd ?? "end annotation")
+        self.commandStart = Self.tokenizeNormalized(config?.effectiveCommandStart ?? "command")
+        self.commandEnd = Self.tokenizeNormalized(config?.effectiveCommandEnd ?? "end command")
+        self.abortPhrase = Self.tokenizeNormalized(config?.effectiveAbort ?? "stop now")
+    }
+
+    public mutating func reset() {
+        phase = .idle
+        buffer.removeAll()
+    }
+
+    /// Processes an incoming transcript chunk and emits zero or more state transitions.
+    public mutating func process(chunk: String, isFinal: Bool = true) -> [DelimiterEvent] {
+        let rawWords = chunk
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+        guard !rawWords.isEmpty else { return [] }
+
+        let normalized = rawWords.map(Self.normalizeToken)
+        var events: [DelimiterEvent] = []
+        var passthroughWords: [String] = []
+        var index = 0
+
+        func flushPassthrough() {
+            if !passthroughWords.isEmpty {
+                let text = passthroughWords.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    events.append(.passthrough(text))
+                }
+                passthroughWords.removeAll()
+            }
+        }
+
+        while index < rawWords.count {
+            if matchesPhrase(abortPhrase, at: index, in: normalized) {
+                passthroughWords.removeAll()
+                buffer.removeAll()
+                phase = .idle
+                events.append(.aborted)
+                index += max(1, abortPhrase.count)
+                continue
+            }
+
+            switch phase {
+            case .idle:
+                if matchesPhrase(annotationStart, at: index, in: normalized) {
+                    flushPassthrough()
+                    phase = .recordingAnnotation
+                    buffer.removeAll()
+                    events.append(.started(.annotation))
+                    index += max(1, annotationStart.count)
+                } else if matchesPhrase(commandStart, at: index, in: normalized) {
+                    flushPassthrough()
+                    phase = .recordingCommand
+                    buffer.removeAll()
+                    events.append(.started(.command))
+                    index += max(1, commandStart.count)
+                } else {
+                    passthroughWords.append(rawWords[index])
+                    index += 1
+                }
+
+            case .recordingAnnotation:
+                if matchesPhrase(annotationEnd, at: index, in: normalized) {
+                    let committedText = buffer.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    buffer.removeAll()
+                    phase = .idle
+                    events.append(.committed(.annotation, committedText))
+                    index += max(1, annotationEnd.count)
+                } else {
+                    buffer.append(rawWords[index])
+                    index += 1
+                }
+
+            case .recordingCommand:
+                if matchesPhrase(commandEnd, at: index, in: normalized) {
+                    let committedText = buffer.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    buffer.removeAll()
+                    phase = .idle
+                    events.append(.committed(.command, committedText))
+                    index += max(1, commandEnd.count)
+                } else {
+                    buffer.append(rawWords[index])
+                    index += 1
+                }
+            }
+        }
+
+        if phase == .idle {
+            flushPassthrough()
+        } else if !isFinal || !buffer.isEmpty {
+            let current = buffer.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !current.isEmpty {
+                let kind: UtteranceKind = (phase == .recordingAnnotation) ? .annotation : .command
+                events.append(.partial(kind, current))
+            }
+        }
+
+        return events
+    }
+
+    private func matchesPhrase(_ phrase: [String], at index: Int, in words: [String]) -> Bool {
+        guard !phrase.isEmpty, index + phrase.count <= words.count else { return false }
+        for offset in 0..<phrase.count {
+            if words[index + offset] != phrase[offset] {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func tokenizeNormalized(_ raw: String) -> [String] {
+        raw.split(whereSeparator: { $0.isWhitespace })
+            .map { normalizeToken(String($0)) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func normalizeToken(_ token: String) -> String {
+        let trimmed = token.trimmingCharacters(in: .punctuationCharacters.union(.symbols))
+        return trimmed.lowercased()
+    }
+}
+
+public struct HexLocalAPIDiscovery: Codable, Sendable, Equatable {
+    public let port: Int
+    public let token: String
+    public let apiVersion: String?
+    public let pid: Int?
+
+    public static var defaultURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: WingsuitConfig.expandTilde("~/Library/Application Support"))
+        return appSupport.appendingPathComponent("hex/local-api.json")
+    }
+
+    public static func load(from url: URL = defaultURL) -> HexLocalAPIDiscovery? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(HexLocalAPIDiscovery.self, from: data)
+    }
+}
+
+private struct HexStreamCreateResponse: Decodable {
+    let id: String
+    let ownerToken: String
+}
+
+private struct HexTranscriptLine: Decodable {
+    let channel: String?
+    let text: String
+    let final: Bool?
+}
+
+/// Connects to Hex local API / JSONL transcript feeds, meters live microphone audio, and runs DelimiterFSM.
+public final class HexAudioBridge: @unchecked Sendable {
+    private struct State: @unchecked Sendable {
+        var fsm = DelimiterFSM()
+        var activeMode: ModeManifest?
+        var tailFileOffset: UInt64 = 0
+        var tailSource: DispatchSourceFileSystemObject?
+        var tailFD: Int32 = -1
+        var hexStreamTask: Task<Void, Never>?
+        var audioEngine: AVAudioEngine?
+        var isMicRunning = false
+    }
+
+    private let eventBus: EventBus
+    private let stateStore: RuntimeStateStore
+    private let transcriptFileURL: URL
+    private let hexDiscoveryURL: URL
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let ioQueue = DispatchQueue(label: "com.wingsuit.hex-bridge", qos: .userInitiated)
+    private let urlSession: URLSession
+
+    public init(
+        eventBus: EventBus,
+        stateStore: RuntimeStateStore,
+        transcriptFileURL: URL = WingsuitConfig.transcriptFileURL,
+        hexDiscoveryURL: URL = HexLocalAPIDiscovery.defaultURL
+    ) {
+        self.eventBus = eventBus
+        self.stateStore = stateStore
+        self.transcriptFileURL = transcriptFileURL
+        self.hexDiscoveryURL = hexDiscoveryURL
+
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 3600
+        cfg.timeoutIntervalForResource = 86400
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        self.urlSession = URLSession(configuration: cfg)
+    }
+
+    deinit {
+        stop()
+    }
+
+    public func configure(for mode: ModeManifest) {
+        lock.withLock { state in
+            state.activeMode = mode
+            state.fsm = DelimiterFSM(config: mode.trigger.delimiters)
+        }
+        eventBus.publish(.delimiterStateChanged(.idle))
+    }
+
+    public func start() {
+        startTranscriptFileTail()
+        startHexStreamIfAvailable()
+        startMicLevelMeterIfAuthorized()
+    }
+
+    private struct StopResources: @unchecked Sendable {
+        let tailSource: DispatchSourceFileSystemObject?
+        let streamTask: Task<Void, Never>?
+        let engine: AVAudioEngine?
+    }
+
+    public func stop() {
+        let resources = lock.withLock { state -> StopResources in
+            let r = StopResources(tailSource: state.tailSource, streamTask: state.hexStreamTask, engine: state.audioEngine)
+            state.tailSource = nil
+            state.tailFD = -1
+            state.hexStreamTask = nil
+            state.audioEngine = nil
+            state.isMicRunning = false
+            return r
+        }
+        resources.tailSource?.cancel()
+        resources.streamTask?.cancel()
+        resources.engine?.stop()
+        resources.engine?.inputNode.removeTap(onBus: 0)
+    }
+
+    public func resetFSM() {
+        lock.withLock { $0.fsm.reset() }
+        eventBus.publish(.delimiterStateChanged(.idle))
+    }
+
+    /// Unified transcript ingestion entry point for Hex streams, JSONL tail, pill input, and tests.
+    public func ingestTranscript(_ text: String, channel: AudioChannel = .mic, isFinal: Bool = true) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let (mode, events, phase) = lock.withLock { state -> (ModeManifest?, [DelimiterEvent], DelimiterPhase) in
+            let events = state.fsm.process(chunk: trimmed, isFinal: isFinal)
+            return (state.activeMode, events, state.fsm.phase)
+        }
+
+        eventBus.publish(.delimiterStateChanged(phase))
+
+        for event in events {
+            switch event {
+            case .started(let kind):
+                let status: HUDStatus = (kind == .annotation) ? .listening : .speculating
+                stateStore.updateHUDStatus(status)
+                eventBus.publish(.hudStatusChanged(status))
+            case .partial(let kind, let partialText):
+                if kind == .command {
+                    eventBus.publish(.transcriptPartial(text: partialText, channel: channel))
+                }
+            case .committed(let kind, let committedText):
+                guard !committedText.isEmpty else { continue }
+                let record = UtteranceRecord(channel: channel, text: committedText, kind: kind, isFinal: true)
+                stateStore.appendUtterance(record)
+                eventBus.publish(.transcriptCommitted(text: committedText, kind: kind, channel: channel, context: [:]))
+            case .aborted:
+                stateStore.updateHUDStatus(.idle)
+                eventBus.publish(.hardAbortTriggered(reason: "spoken_stop_now"))
+                eventBus.publish(.hudStatusChanged(.idle))
+            case .passthrough(let passthroughText):
+                handlePassthrough(passthroughText, mode: mode, channel: channel, isFinal: isFinal)
+            }
+        }
+    }
+
+    private func handlePassthrough(_ text: String, mode: ModeManifest?, channel: AudioChannel, isFinal: Bool) {
+        guard let mode else {
+            if isFinal {
+                let record = UtteranceRecord(channel: channel, text: text, kind: .command, isFinal: true)
+                stateStore.appendUtterance(record)
+                eventBus.publish(.transcriptCommitted(text: text, kind: .command, channel: channel, context: [:]))
+            } else {
+                eventBus.publish(.transcriptPartial(text: text, channel: channel))
+            }
+            return
+        }
+
+        switch mode.trigger.type {
+        case .explicitDelimiters:
+            // Explicit delimiter modes ignore speech outside delimiter blocks unless wake/chat isn't required.
+            break
+        case .hybridVadOrDelimiter:
+            if isFinal {
+                let record = UtteranceRecord(channel: channel, text: text, kind: .command, isFinal: true)
+                stateStore.appendUtterance(record)
+                eventBus.publish(.transcriptCommitted(text: text, kind: .command, channel: channel, context: [:]))
+            } else {
+                eventBus.publish(.transcriptPartial(text: text, channel: channel))
+            }
+        case .continuousWithWakeOrHotkey:
+            let lower = text.lowercased()
+            let wakePhrases = (mode.trigger.wakePhrases ?? []).map { $0.lowercased() }
+            let isWake = wakePhrases.contains(where: { lower.contains($0) }) || channel == .systemAudio
+            if isFinal {
+                let kind: UtteranceKind = isWake ? .wakeup : .chat
+                let record = UtteranceRecord(channel: channel, text: text, kind: kind, isFinal: true)
+                stateStore.appendUtterance(record)
+                eventBus.publish(.transcriptCommitted(text: text, kind: kind, channel: channel, context: [:]))
+            } else {
+                eventBus.publish(.transcriptPartial(text: text, channel: channel))
+            }
+        }
+    }
+
+    private func startMicLevelMeterIfAuthorized() {
+        let auth = AVCaptureDevice.authorizationStatus(for: .audio)
+        guard auth == .authorized else { return }
+
+        let alreadyRunning = lock.withLock { $0.isMicRunning }
+        guard !alreadyRunning else { return }
+
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+        let format = inputNode.outputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0 else { return }
+
+        let bus = eventBus
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            guard let samples = buffer.floatChannelData?[0] else { return }
+            let frameCount = Int(buffer.frameLength)
+            guard frameCount > 0 else { return }
+            var sum: Float = 0
+            for i in 0..<frameCount {
+                let s = samples[i]
+                sum += s * s
+            }
+            let rms = sqrt(sum / Float(frameCount))
+            let normalized = min(1.0, max(0.0, rms * 14.0))
+            bus.publish(.audioLevelUpdated(normalized))
+        }
+
+        do {
+            try engine.start()
+            lock.withLock { state in
+                state.audioEngine = engine
+                state.isMicRunning = true
+            }
+        } catch {
+            inputNode.removeTap(onBus: 0)
+        }
+    }
+
+    private func startTranscriptFileTail() {
+        let dir = transcriptFileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: transcriptFileURL.path) {
+            FileManager.default.createFile(atPath: transcriptFileURL.path, contents: nil)
+        }
+
+        let fd = open(transcriptFileURL.path, O_RDONLY | O_EVTONLY)
+        guard fd >= 0 else { return }
+
+        var st = stat()
+        let initialOffset: UInt64 = (fstat(fd, &st) == 0 && st.st_size > 0) ? UInt64(st.st_size) : 0
+
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .rename, .delete],
+            queue: ioQueue
+        )
+
+        source.setEventHandler { [weak self] in
+            self?.readAppendedTranscriptLines()
+        }
+        source.setCancelHandler {
+            close(fd)
+        }
+
+        lock.withLock { state in
+            state.tailSource?.cancel()
+            state.tailFD = fd
+            state.tailFileOffset = initialOffset
+            state.tailSource = source
+        }
+        source.resume()
+    }
+
+    private func readAppendedTranscriptLines() {
+        let offset = lock.withLock { $0.tailFileOffset }
+        guard let handle = try? FileHandle(forReadingFrom: transcriptFileURL) else { return }
+        defer { try? handle.close() }
+
+        let endOffset = (try? handle.seekToEnd()) ?? 0
+        let readStart = offset <= endOffset ? offset : 0
+        try? handle.seek(toOffset: readStart)
+        guard let data = try? handle.readToEnd(), !data.isEmpty else { return }
+
+        lock.withLock { $0.tailFileOffset = readStart + UInt64(data.count) }
+        guard let text = String(data: data, encoding: .utf8) else { return }
+
+        for line in text.split(whereSeparator: \.isNewline) {
+            let lineStr = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !lineStr.isEmpty else { continue }
+            if let lineData = lineStr.data(using: .utf8),
+               let parsed = try? JSONDecoder().decode(HexTranscriptLine.self, from: lineData) {
+                let channel: AudioChannel = (parsed.channel == "system_audio") ? .systemAudio : .mic
+                ingestTranscript(parsed.text, channel: channel, isFinal: parsed.final ?? true)
+            } else {
+                ingestTranscript(lineStr, channel: .mic, isFinal: true)
+            }
+        }
+    }
+
+    private func startHexStreamIfAvailable() {
+        guard let discovery = HexLocalAPIDiscovery.load(from: hexDiscoveryURL) else { return }
+        let task = Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            await self.connectHexCapabilitiesAndEvents(discovery: discovery)
+        }
+        lock.withLock { state in
+            state.hexStreamTask?.cancel()
+            state.hexStreamTask = task
+        }
+    }
+
+    private func connectHexCapabilitiesAndEvents(discovery: HexLocalAPIDiscovery) async {
+        guard let capURL = URL(string: "http://127.0.0.1:\(discovery.port)/capabilities") else { return }
+        var capReq = URLRequest(url: capURL)
+        capReq.timeoutInterval = 2.0
+        capReq.setValue("Bearer \(discovery.token)", forHTTPHeaderField: "Authorization")
+
+        guard let (_, resp) = try? await urlSession.data(for: capReq),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200 else {
+            return
+        }
+
+        // Subscribe to passive Hex global transcript events if exposed, without seizing exclusive mic streams when idle.
+        guard let eventsURL = URL(string: "http://127.0.0.1:\(discovery.port)/events") else { return }
+        var sseReq = URLRequest(url: eventsURL)
+        sseReq.setValue("Bearer \(discovery.token)", forHTTPHeaderField: "Authorization")
+        sseReq.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+
+        do {
+            let (bytes, response) = try await urlSession.bytes(for: sseReq)
+            guard let sseHTTP = response as? HTTPURLResponse, (200...299).contains(sseHTTP.statusCode) else { return }
+            for try await line in bytes.lines {
+                if Task.isCancelled { break }
+                if line.hasPrefix("data:") {
+                    let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                    if let data = payload.data(using: .utf8),
+                       let parsed = try? JSONDecoder().decode(HexTranscriptLine.self, from: data) {
+                        let channel: AudioChannel = (parsed.channel == "system_audio") ? .systemAudio : .mic
+                        ingestTranscript(parsed.text, channel: channel, isFinal: parsed.final ?? true)
+                    }
+                }
+            }
+        } catch {
+            // Hex global /events SSE is optional; local transcript JSONL tail & direct input remain active.
+        }
+    }
+}

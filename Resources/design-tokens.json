@@ -1,0 +1,105 @@
+{
+  "name": "Wingsuit Visual System (macOS Tahoe Glass)",
+  "version": "1.0.0",
+  "colors": {
+    "surface": {
+      "pillBackground": "rgba(15, 23, 42, 0.78)",
+      "cardBackground": "rgba(11, 15, 23, 0.86)",
+      "borderHairline": "rgba(255, 255, 255, 0.14)",
+      "inputFill": "rgba(255, 255, 255, 0.07)"
+    },
+    "accent": {
+      "pilotCyan": "#06B6D4",
+      "pilotCyanGlow": "rgba(6, 182, 212, 0.35)",
+      "yieldAmber": "#F59E0B",
+      "yieldAmberGlow": "rgba(245, 158, 11, 0.35)",
+      "coachViolet": "#8B5CF6",
+      "annotationEmerald": "#10B981",
+      "abortCrimson": "#EF4444"
+    },
+    "text": {
+      "primary": "#F8FAFC",
+      "secondary": "#94A3B8",
+      "muted": "#64748B"
+    }
+  },
+  "typography": {
+    "pillInput": {
+      "family": "SF Pro Text",
+      "sizePt": 13,
+      "weight": "Regular"
+    },
+    "modeBadge": {
+      "family": "SF Pro Rounded",
+      "sizePt": 11,
+      "weight": "Semibold",
+      "tracking": 0.4
+    },
+    "overlayNodeTag": {
+      "family": "SF Mono",
+      "sizePt": 10,
+      "weight": "Medium"
+    },
+    "coachCardTitle": {
+      "family": "SF Pro Display",
+      "sizePt": 13,
+      "weight": "Semibold"
+    },
+    "coachCardBody": {
+      "family": "SF Pro Text",
+      "sizePt": 12,
+      "weight": "Regular",
+      "lineHeight": 16
+    }
+  },
+  "geometry": {
+    "floatingPill": {
+      "widthDefaultPt": 540,
+      "widthCompactPt": 340,
+      "heightPt": 42,
+      "cornerRadiusPt": 21,
+      "topScreenOffsetPt": 12,
+      "shadowRadiusPt": 24,
+      "shadowOpacity": 0.45
+    },
+    "spatialOverlay": {
+      "ringStrokeWidthPt": 2.0,
+      "ringCornerRadiusPt": 8,
+      "pulseDurationMs": 1200,
+      "defaultTtlSeconds": 4.0
+    },
+    "coachCard": {
+      "widthPt": 340,
+      "maxHeightPt": 420,
+      "cornerRadiusPt": 16,
+      "paddingPt": 14,
+      "screenEdgeMarginPt": 16
+    }
+  },
+  "stateIndicators": {
+    "idle": {
+      "dotColor": "#64748B",
+      "label": "STANDBY"
+    },
+    "listening": {
+      "dotColor": "#06B6D4",
+      "label": "LISTENING"
+    },
+    "speculating": {
+      "dotColor": "#38BDF8",
+      "label": "TRACKING"
+    },
+    "executing": {
+      "dotColor": "#10B981",
+      "label": "ACTING"
+    },
+    "humanYield": {
+      "dotColor": "#F59E0B",
+      "label": "YIELDED (YOU)"
+    },
+    "escalatedSys2": {
+      "dotColor": "#8B5CF6",
+      "label": "PLANNING"
+    }
+  }
+}

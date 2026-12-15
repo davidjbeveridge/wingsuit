@@ -1,0 +1,517 @@
+import AppKit
+import Carbon.HIToolbox
+import CoreGraphics
+import Foundation
+import WingsuitArbitration
+import WingsuitCore
+import WingsuitSensors
+
+public enum ActionExecutionResult: Sendable, Equatable {
+    case executed
+    case yieldedToHuman
+    case aborted
+    case staleTarget(nodeId: String)
+    case blocked(reason: String)
+    case failed(reason: String)
+}
+
+/// Executes tool steps with pre-flight AX bounds verification, `0x57494E47`-tagged `CGEvent` synthesis,
+/// smooth cursor interpolation, hook gating, and HUD/mode/external-webhook dispatch.
+public final class ActionExecutor: @unchecked Sendable {
+    private let eventBus: EventBus
+    private let stateStore: RuntimeStateStore
+    private let modeManager: ModeManager
+    private let semanticMapEngine: SemanticMapEngine
+    private let arbitrator: CursorArbitrator
+    private let hookRunner: HookRunner
+    private let toolRegistry: ExternalToolRegistry
+    private let urlSession: URLSession
+
+    public init(
+        eventBus: EventBus,
+        stateStore: RuntimeStateStore,
+        modeManager: ModeManager,
+        semanticMapEngine: SemanticMapEngine,
+        arbitrator: CursorArbitrator,
+        hookRunner: HookRunner,
+        toolRegistry: ExternalToolRegistry,
+        urlSession: URLSession = .shared
+    ) {
+        self.eventBus = eventBus
+        self.stateStore = stateStore
+        self.modeManager = modeManager
+        self.semanticMapEngine = semanticMapEngine
+        self.arbitrator = arbitrator
+        self.hookRunner = hookRunner
+        self.toolRegistry = toolRegistry
+        self.urlSession = urlSession
+    }
+
+    public func execute(steps: [ActionStep], mode: ModeManifest) async -> ActionExecutionResult {
+        guard !steps.isEmpty else { return .executed }
+
+        for step in steps {
+            if arbitrator.isAborted() {
+                return .aborted
+            }
+
+            if !isToolAllowed(step, in: mode) {
+                return .blocked(reason: "Tool '\(step.tool)' is not permitted in mode '\(mode.id)' (speculative=\(step.isSpeculative)).")
+            }
+
+            // Wait briefly if human temporarily seized the cursor; abort if human stays active or aborts.
+            if arbitrator.currentOwner() == .human {
+                let resumed = await waitForHumanYieldRelease(timeoutMs: (mode.arbitration.sharedCursor?.resumeIdleDebounceMs ?? 1500) + 2500)
+                if !resumed {
+                    return arbitrator.isAborted() ? .aborted : .yieldedToHuman
+                }
+            }
+
+            // Pre-action lifecycle policy hook.
+            let hookPayload: [String: JSONValue] = [
+                "mode_id": .string(mode.id),
+                "tool": .string(step.tool),
+                "node_id": step.nodeId.map(JSONValue.string) ?? .null,
+                "is_speculative": .bool(step.isSpeculative),
+                "arguments": .object(step.arguments)
+            ]
+            let policy = await hookRunner.evaluatePolicy(scriptPath: mode.hooks?.preActionExec, payload: hookPayload)
+            if !policy.allow {
+                return .blocked(reason: policy.reason ?? "Blocked by pre_action_exec hook.")
+            }
+
+            let stepResult = await executeSingleStep(step, mode: mode)
+            if stepResult != .executed {
+                return stepResult
+            }
+
+            if let postHook = mode.hooks?.postActionExec {
+                await hookRunner.notifyLifecycle(scriptPath: postHook, payload: hookPayload)
+            }
+        }
+
+        arbitrator.endAgentControl()
+        stateStore.updateHUDStatus(.idle)
+        eventBus.publish(.hudStatusChanged(.idle))
+        return .executed
+    }
+
+    private func isToolAllowed(_ step: ActionStep, in mode: ModeManifest) -> Bool {
+        let isRegisteredExternal = toolRegistry.tool(named: step.tool) != nil
+        let allowedInMode = mode.tools.contains(step.tool) || isRegisteredExternal
+        guard allowedInMode else { return false }
+
+        if step.isSpeculative {
+            let speculativeAllowlist = mode.trigger.speculativeExecution?.allowedSpeculativeTools ?? []
+            return speculativeAllowlist.contains(step.tool)
+        }
+        return true
+    }
+
+    private func waitForHumanYieldRelease(timeoutMs: Int) async -> Bool {
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+        while Date() < deadline {
+            if arbitrator.isAborted() { return false }
+            if arbitrator.currentOwner() != .human { return true }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return arbitrator.currentOwner() != .human && !arbitrator.isAborted()
+    }
+
+    private func executeSingleStep(_ step: ActionStep, mode: ModeManifest) async -> ActionExecutionResult {
+        if !step.isSpeculative {
+            stateStore.updateHUDStatus(.executing)
+            eventBus.publish(.hudStatusChanged(.executing))
+        }
+
+        // Pre-flight AX bounds verification when targeting a semantic node.
+        var resolvedNode: SemanticNode?
+        if let nodeId = step.nodeId {
+            guard let verified = await semanticMapEngine.verifyNode(
+                id: nodeId,
+                expectedBounds: step.expectedBounds,
+                tolerancePt: WingsuitConfig.preflightBoundsTolerancePt
+            ) else {
+                return .staleTarget(nodeId: nodeId)
+            }
+            resolvedNode = verified
+        }
+
+        let targetPoint = resolveTargetPoint(step: step, node: resolvedNode)
+        let cursorSpeed = mode.arbitration.sharedCursor?.cursorSpeedPxPerSec ?? 1800.0
+
+        switch step.tool {
+        case "ui.hover":
+            guard let point = targetPoint else { return .failed(reason: "Missing coordinates or node_id for ui.hover") }
+            return await performPointerMove(to: point, speedPxPerSec: cursorSpeed)
+
+        case "ui.click":
+            guard let point = targetPoint else { return .failed(reason: "Missing coordinates or node_id for ui.click") }
+            return await performClick(at: point, button: .left, clickCount: 1, speedPxPerSec: cursorSpeed)
+
+        case "ui.double_click":
+            guard let point = targetPoint else { return .failed(reason: "Missing coordinates or node_id for ui.double_click") }
+            return await performClick(at: point, button: .left, clickCount: 2, speedPxPerSec: cursorSpeed)
+
+        case "ui.right_click":
+            guard let point = targetPoint else { return .failed(reason: "Missing coordinates or node_id for ui.right_click") }
+            return await performClick(at: point, button: .right, clickCount: 1, speedPxPerSec: cursorSpeed)
+
+        case "ui.scroll":
+            let dx = Int32(step.arguments["dx"]?.intValue ?? 0)
+            let dy = Int32(step.arguments["dy"]?.intValue ?? -120)
+            if let point = targetPoint {
+                let moveRes = await performPointerMove(to: point, speedPxPerSec: cursorSpeed)
+                if moveRes != .executed { return moveRes }
+            }
+            return postScroll(dx: dx, dy: dy)
+
+        case "ui.type_text":
+            guard let text = step.arguments["text"]?.stringValue, !text.isEmpty else {
+                return .failed(reason: "Missing 'text' argument for ui.type_text")
+            }
+            return await performTypeText(text)
+
+        case "ui.key_chord":
+            guard let key = step.arguments["key"]?.stringValue, !key.isEmpty else {
+                return .failed(reason: "Missing 'key' argument for ui.key_chord")
+            }
+            let modifiers = step.arguments["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            return performKeyChord(key: key, modifiers: modifiers)
+
+        case "app.focus":
+            return await performAppFocus(arguments: step.arguments)
+
+        case "app.launch":
+            return await performAppLaunch(arguments: step.arguments)
+
+        case "hud.highlight_node":
+            let bounds = resolvedNode?.bounds ?? extractRect(from: step.arguments) ?? SemanticRect(x: 100, y: 100, width: 120, height: 44)
+            let label = step.arguments["label"]?.stringValue ?? resolvedNode.map { "\($0.id) · \($0.displayName)" }
+            let color = step.arguments["color"]?.stringValue ?? mode.accentColor
+            let ttl = step.arguments["ttl_seconds"]?.doubleValue ?? 4.0
+            let kindRaw = step.arguments["kind"]?.stringValue ?? "box"
+            let kind = OverlayKind(rawValue: kindRaw) ?? .box
+            eventBus.publish(.overlayPush(OverlayItem(
+                kind: kind,
+                nodeId: step.nodeId ?? resolvedNode?.id,
+                bounds: bounds,
+                label: label,
+                colorHex: color,
+                ttlSeconds: ttl
+            )))
+            return .executed
+
+        case "hud.draw_callout":
+            let bounds = resolvedNode?.bounds ?? extractRect(from: step.arguments) ?? SemanticRect(x: 160, y: 160, width: 80, height: 80)
+            let label = step.arguments["label"]?.stringValue ?? step.arguments["text"]?.stringValue ?? "Callout"
+            let color = step.arguments["color"]?.stringValue ?? mode.accentColor
+            let ttl = step.arguments["ttl_seconds"]?.doubleValue ?? 5.0
+            eventBus.publish(.overlayPush(OverlayItem(
+                kind: .callout,
+                nodeId: step.nodeId,
+                bounds: bounds,
+                label: label,
+                colorHex: color,
+                ttlSeconds: ttl
+            )))
+            return .executed
+
+        case "hud.render_card":
+            let title = step.arguments["title"]?.stringValue ?? "Coach"
+            let subtitle = step.arguments["subtitle"]?.stringValue
+            let bullets = step.arguments["bullets"]?.arrayValue?.compactMap(\.stringValue)
+                ?? step.arguments["body"]?.stringValue.map { [$0] }
+                ?? []
+            let ttl = step.arguments["ttl_seconds"]?.doubleValue ?? 18.0
+            eventBus.publish(.coachCardPush(CoachCard(
+                title: title,
+                subtitle: subtitle,
+                bullets: bullets,
+                accentHex: mode.accentColor,
+                ttlSeconds: ttl
+            )))
+            return .executed
+
+        case "hud.clear":
+            eventBus.publish(.hudClear)
+            return .executed
+
+        case "clipboard.write":
+            guard let text = step.arguments["text"]?.stringValue else {
+                return .failed(reason: "Missing 'text' for clipboard.write")
+            }
+            await MainActor.run {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+            }
+            return .executed
+
+        case "modes.upsert":
+            guard let yaml = step.arguments["yaml"]?.stringValue else {
+                return .failed(reason: "Missing 'yaml' for modes.upsert")
+            }
+            let id = step.arguments["id"]?.stringValue
+            do {
+                _ = try modeManager.upsertModeYAML(id: id, yaml: yaml)
+                return .executed
+            } catch {
+                return .failed(reason: error.localizedDescription)
+            }
+
+        default:
+            if let registered = toolRegistry.tool(named: step.tool) {
+                return await invokeExternalTool(registered, arguments: step.arguments)
+            }
+            return .failed(reason: "Unknown tool '\(step.tool)'")
+        }
+    }
+
+    private func resolveTargetPoint(step: ActionStep, node: SemanticNode?) -> CGPoint? {
+        if let node {
+            return node.bounds.center
+        }
+        if let x = step.arguments["x"]?.doubleValue, let y = step.arguments["y"]?.doubleValue {
+            return CGPoint(x: x, y: y)
+        }
+        if let bounds = step.expectedBounds {
+            return bounds.center
+        }
+        return nil
+    }
+
+    private func extractRect(from args: [String: JSONValue]) -> SemanticRect? {
+        guard let x = args["x"]?.doubleValue,
+              let y = args["y"]?.doubleValue else {
+            return nil
+        }
+        let w = args["width"]?.doubleValue ?? 80
+        let h = args["height"]?.doubleValue ?? 40
+        return SemanticRect(x: x, y: y, width: w, height: h)
+    }
+
+    private func performPointerMove(to destination: CGPoint, speedPxPerSec: Double) async -> ActionExecutionResult {
+        let motionToken = arbitrator.beginAgentControl()
+        let start = CGEvent(source: nil)?.location ?? destination
+        let dx = destination.x - start.x
+        let dy = destination.y - start.y
+        let distance = hypot(dx, dy)
+        let speed = max(200.0, speedPxPerSec)
+        let totalDuration = min(0.85, max(0.03, distance / speed))
+        let steps = max(4, min(90, Int(totalDuration * 120.0)))
+
+        for idx in 1...steps {
+            if arbitrator.isHumanTakeoverActive() || arbitrator.currentMotionToken() != motionToken {
+                return arbitrator.isAborted() ? .aborted : .yieldedToHuman
+            }
+            let t = Double(idx) / Double(steps)
+            let eased = t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2
+            let point = CGPoint(x: start.x + dx * eased, y: start.y + dy * eased)
+            postMouseEvent(type: .mouseMoved, point: point, button: .left)
+            let sleepMs = max(4, Int((totalDuration / Double(steps)) * 1000.0))
+            try? await Task.sleep(for: .milliseconds(sleepMs))
+        }
+        return .executed
+    }
+
+    private func performClick(at point: CGPoint, button: CGMouseButton, clickCount: Int, speedPxPerSec: Double) async -> ActionExecutionResult {
+        let moveRes = await performPointerMove(to: point, speedPxPerSec: speedPxPerSec)
+        if moveRes != .executed { return moveRes }
+
+        if arbitrator.isHumanTakeoverActive() {
+            return arbitrator.isAborted() ? .aborted : .yieldedToHuman
+        }
+
+        let downType: CGEventType = (button == .right) ? .rightMouseDown : .leftMouseDown
+        let upType: CGEventType = (button == .right) ? .rightMouseUp : .leftMouseUp
+
+        for clickNum in 1...max(1, clickCount) {
+            postMouseEvent(type: downType, point: point, button: button, clickState: Int64(clickNum))
+            postMouseEvent(type: upType, point: point, button: button, clickState: Int64(clickNum))
+            if clickNum < clickCount {
+                try? await Task.sleep(for: .milliseconds(35))
+            }
+        }
+        return .executed
+    }
+
+    private func postMouseEvent(type: CGEventType, point: CGPoint, button: CGMouseButton, clickState: Int64 = 1) {
+        guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
+            return
+        }
+        event.setIntegerValueField(.eventSourceUserData, value: CursorArbitrator.syntheticEventTag)
+        event.setIntegerValueField(.mouseEventClickState, value: clickState)
+        event.post(tap: .cghidEventTap)
+    }
+
+    private func postScroll(dx: Int32, dy: Int32) -> ActionExecutionResult {
+        guard !arbitrator.isHumanTakeoverActive() else {
+            return arbitrator.isAborted() ? .aborted : .yieldedToHuman
+        }
+        guard let event = CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: dy,
+            wheel2: dx,
+            wheel3: 0
+        ) else {
+            return .failed(reason: "Unable to create scroll CGEvent")
+        }
+        event.setIntegerValueField(.eventSourceUserData, value: CursorArbitrator.syntheticEventTag)
+        event.post(tap: .cghidEventTap)
+        return .executed
+    }
+
+    private func performTypeText(_ text: String) async -> ActionExecutionResult {
+        _ = arbitrator.beginAgentControl()
+        for scalar in text.utf16 {
+            if arbitrator.isHumanTakeoverActive() {
+                return arbitrator.isAborted() ? .aborted : .yieldedToHuman
+            }
+            var chars = [scalar]
+            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
+                continue
+            }
+            down.keyboardSetUnicodeString(stringLength: 1, unicodeString: &chars)
+            up.keyboardSetUnicodeString(stringLength: 1, unicodeString: &chars)
+            down.setIntegerValueField(.eventSourceUserData, value: CursorArbitrator.syntheticEventTag)
+            up.setIntegerValueField(.eventSourceUserData, value: CursorArbitrator.syntheticEventTag)
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            try? await Task.sleep(for: .milliseconds(6))
+        }
+        return .executed
+    }
+
+    private func performKeyChord(key: String, modifiers: [String]) -> ActionExecutionResult {
+        guard !arbitrator.isHumanTakeoverActive() else {
+            return arbitrator.isAborted() ? .aborted : .yieldedToHuman
+        }
+        guard let keyCode = Self.keyCode(for: key) else {
+            return .failed(reason: "Unsupported key '\(key)'")
+        }
+
+        var flags: CGEventFlags = []
+        for mod in modifiers.map({ $0.lowercased() }) {
+            switch mod {
+            case "cmd", "command": flags.insert(.maskCommand)
+            case "ctrl", "control": flags.insert(.maskControl)
+            case "opt", "option", "alt": flags.insert(.maskAlternate)
+            case "shift": flags.insert(.maskShift)
+            default: break
+            }
+        }
+
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) else {
+            return .failed(reason: "Failed to create key chord CGEvent")
+        }
+        down.flags = flags
+        up.flags = flags
+        down.setIntegerValueField(.eventSourceUserData, value: CursorArbitrator.syntheticEventTag)
+        up.setIntegerValueField(.eventSourceUserData, value: CursorArbitrator.syntheticEventTag)
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return .executed
+    }
+
+    private func performAppFocus(arguments: [String: JSONValue]) async -> ActionExecutionResult {
+        let bundleId = arguments["bundle_id"]?.stringValue
+        let name = arguments["app_name"]?.stringValue ?? arguments["name"]?.stringValue
+
+        let ok = await MainActor.run { () -> Bool in
+            if let bundleId,
+               let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first {
+                return app.activate()
+            }
+            if let name {
+                let lower = name.lowercased()
+                if let app = NSWorkspace.shared.runningApplications.first(where: {
+                    ($0.localizedName?.lowercased() == lower) || ($0.bundleIdentifier?.lowercased() == lower)
+                }) {
+                    return app.activate()
+                }
+            }
+            return false
+        }
+        return ok ? .executed : .failed(reason: "Target application is not running.")
+    }
+
+    private func performAppLaunch(arguments: [String: JSONValue]) async -> ActionExecutionResult {
+        let bundleId = arguments["bundle_id"]?.stringValue
+        let name = arguments["app_name"]?.stringValue ?? arguments["name"]?.stringValue
+
+        let appURL: URL? = await MainActor.run {
+            if let bundleId {
+                return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId)
+            }
+            if let name {
+                let candidates = [
+                    "/Applications/\(name).app",
+                    "/System/Applications/\(name).app"
+                ]
+                for path in candidates where FileManager.default.fileExists(atPath: path) {
+                    return URL(fileURLWithPath: path)
+                }
+            }
+            return nil
+        }
+
+        guard let appURL else {
+            return .failed(reason: "Could not locate application to launch.")
+        }
+
+        do {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            _ = try await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+            return .executed
+        } catch {
+            return .failed(reason: error.localizedDescription)
+        }
+    }
+
+    private func invokeExternalTool(_ tool: RegisteredTool, arguments: [String: JSONValue]) async -> ActionExecutionResult {
+        guard let url = URL(string: tool.endpoint) else {
+            return .failed(reason: "Invalid tool endpoint: \(tool.endpoint)")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = tool.method.uppercased()
+        request.timeoutInterval = 15
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONEncoder().encode(["tool": JSONValue.string(tool.name), "arguments": JSONValue.object(arguments)])
+
+        do {
+            let (_, resp) = try await urlSession.data(for: request)
+            if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                return .executed
+            }
+            return .failed(reason: "External tool returned non-2xx status")
+        } catch {
+            return .failed(reason: error.localizedDescription)
+        }
+    }
+
+    private static func keyCode(for name: String) -> CGKeyCode? {
+        let map: [String: Int] = [
+            "a": kVK_ANSI_A, "b": kVK_ANSI_B, "c": kVK_ANSI_C, "d": kVK_ANSI_D,
+            "e": kVK_ANSI_E, "f": kVK_ANSI_F, "g": kVK_ANSI_G, "h": kVK_ANSI_H,
+            "i": kVK_ANSI_I, "j": kVK_ANSI_J, "k": kVK_ANSI_K, "l": kVK_ANSI_L,
+            "m": kVK_ANSI_M, "n": kVK_ANSI_N, "o": kVK_ANSI_O, "p": kVK_ANSI_P,
+            "q": kVK_ANSI_Q, "r": kVK_ANSI_R, "s": kVK_ANSI_S, "t": kVK_ANSI_T,
+            "u": kVK_ANSI_U, "v": kVK_ANSI_V, "w": kVK_ANSI_W, "x": kVK_ANSI_X,
+            "y": kVK_ANSI_Y, "z": kVK_ANSI_Z,
+            "0": kVK_ANSI_0, "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3,
+            "4": kVK_ANSI_4, "5": kVK_ANSI_5, "6": kVK_ANSI_6, "7": kVK_ANSI_7,
+            "8": kVK_ANSI_8, "9": kVK_ANSI_9,
+            "return": kVK_Return, "enter": kVK_Return, "tab": kVK_Tab,
+            "space": kVK_Space, "escape": kVK_Escape, "esc": kVK_Escape,
+            "backspace": kVK_Delete, "delete": kVK_ForwardDelete,
+            "left": kVK_LeftArrow, "right": kVK_RightArrow, "up": kVK_UpArrow, "down": kVK_DownArrow
+        ]
+        return map[name.lowercased()].map { CGKeyCode($0) }
+    }
+}

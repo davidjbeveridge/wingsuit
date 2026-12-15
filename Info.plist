@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Wingsuit</string>
+    <key>CFBundleExecutable</key>
+    <string>WingsuitApp</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.wingsuit.app</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Wingsuit</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Wingsuit captures microphone audio levels and streams speech to Hex for voice commands and coaching.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Wingsuit monitors ScreenCaptureKit dirty-rect deltas and captures snapshots on explicit delimiters or System 2 escalation.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Wingsuit inspects frontmost app context and automates UI interactions when authorized by the active Mode.</string>
+</dict>
+</plist>
