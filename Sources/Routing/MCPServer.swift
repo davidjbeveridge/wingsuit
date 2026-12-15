@@ -357,7 +357,7 @@ public final class MCPServer: @unchecked Sendable {
                 let subtitle = cardObj["subtitle"]?.stringValue
                 let bullets = cardObj["bullets"]?.arrayValue?.compactMap(\.stringValue) ?? []
                 let accent = cardObj["accent_hex"]?.stringValue ?? "#8B5CF6"
-                let ttl = cardObj["ttl_seconds"]?.doubleValue ?? 18.0
+                let ttl = cardObj["ttl_seconds"]?.doubleValue ?? 5.0
                 eventBus.publish(.coachCardPush(CoachCard(title: title, subtitle: subtitle, bullets: bullets, accentHex: accent, ttlSeconds: ttl)))
                 pushed = true
             }

@@ -51,6 +51,7 @@ public final class AppleIntelligenceClient: @unchecked Sendable {
     public func classifyIntent(
         utterance: String,
         activeApp: String,
+        openApps: [String] = [],
         availableAgents: [String],
         routineSummaries: [String],
         modeIds: [String]
@@ -63,14 +64,16 @@ public final class AppleIntelligenceClient: @unchecked Sendable {
                 model: model,
                 instructions: """
                 You classify desktop copilot utterances into one JSON object ONLY:
-                {"lane":"ui_pilot|agent_dispatch|routine|mode_handoff|hud_answer","target_agent_id":null,"mode_id":null,"routine_id":null,"answer":null}
-                - Use "ui_pilot" for clicking, typing, scrolling, focusing apps, or highlighting UI elements.
+                {"lane":"ui_pilot|agent_dispatch|routine|mode_handoff|hud_answer|ignore","target_agent_id":null,"mode_id":null,"routine_id":null,"answer":null}
+                - Use "ui_pilot" for clicking, typing, scrolling, focusing or launching/switching apps, or highlighting UI elements.
                 - Use "agent_dispatch" for coding tasks, code reviews, explanations, or prompts addressed to an agent (\(availableAgents.joined(separator: ", "))).
                 - Use "mode_handoff" when switching to modes (\(modeIds.joined(separator: ", "))).
-                - Use "hud_answer" for concise direct Q&A without desktop actions.
+                - Use "hud_answer" ONLY for direct questions clearly addressed to the assistant.
+                - Use "ignore" for ambient/background chatter or incomplete speech fragments not directed at the computer.
                 """
             )
-            let prompt = "App: \(activeApp)\nRoutines: \(routineSummaries.joined(separator: "; "))\nUtterance: \(utterance)"
+            let openAppsLine = openApps.isEmpty ? "unknown" : openApps.joined(separator: ", ")
+            let prompt = "Frontmost App: \(activeApp)\nOpen Apps: \(openAppsLine)\nRoutines: \(routineSummaries.joined(separator: "; "))\nUtterance: \(utterance)"
             do {
                 let response = try await session.respond(to: prompt)
                 let cleaned = stripFence(response.content)
@@ -93,7 +96,7 @@ public final class AppleIntelligenceClient: @unchecked Sendable {
             let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
             let session = LanguageModelSession(
                 model: model,
-                instructions: "Reply concisely in 2-4 crisp bullet points for a macOS floating HUD card."
+                instructions: "Reply in 1-2 short, direct sentences (under 24 words total) for a compact macOS notification banner. No markdown headers or long lists."
             )
             do {
                 let response = try await session.respond(to: prompt)
@@ -103,8 +106,9 @@ public final class AppleIntelligenceClient: @unchecked Sendable {
                     .filter { !$0.isEmpty }
                 return CoachCard(
                     title: title,
-                    bullets: bullets.isEmpty ? [response.content] : Array(bullets.prefix(5)),
-                    accentHex: "#06B6D4"
+                    bullets: bullets.isEmpty ? [response.content] : Array(bullets.prefix(2)),
+                    accentHex: "#06B6D4",
+                    ttlSeconds: 5.0
                 )
             } catch {
                 WingsuitLog.routing.error("Apple FoundationModels error: \(error.localizedDescription, privacy: .public)")

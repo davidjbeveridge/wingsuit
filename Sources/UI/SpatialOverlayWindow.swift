@@ -207,8 +207,8 @@ public final class SpatialOverlayWindow: NSWindow {
                     self.orderFrontRegardless()
                 case .coachCardPush(let card):
                     self.model.coachCards.append(card)
-                    if self.model.coachCards.count > 4 {
-                        self.model.coachCards.removeFirst(self.model.coachCards.count - 4)
+                    if self.model.coachCards.count > 2 {
+                        self.model.coachCards.removeFirst(self.model.coachCards.count - 2)
                     }
                     self.orderFrontRegardless()
                 case .hudClear, .hardAbortTriggered:

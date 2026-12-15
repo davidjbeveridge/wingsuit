@@ -186,13 +186,19 @@ public final class System1Router: @unchecked Sendable {
         kind: UtteranceKind,
         mode: ModeManifest,
         semanticMap: SemanticMap?,
-        isSpeculative: Bool = false
+        isSpeculative: Bool = false,
+        desktopContext: DesktopContext? = nil
     ) async -> System1Decision {
         if !isSpeculative {
             cancelSpeculativeWork()
         }
 
-        if !isSpeculative, let direct = deterministicAction(for: utterance, semanticMap: semanticMap, mode: mode) {
+        if !isSpeculative, let direct = deterministicAction(
+            for: utterance,
+            semanticMap: semanticMap,
+            mode: mode,
+            desktopContext: desktopContext
+        ) {
             return direct
         }
 
@@ -251,7 +257,7 @@ public final class System1Router: @unchecked Sendable {
         }
 
         let systemPrompt = buildSystemPrompt(mode: mode, allowedTools: allowedTools, isSpeculative: isSpeculative)
-        let userPrompt = buildUserPrompt(utterance: utterance, kind: kind, semanticMap: semanticMap)
+        let userPrompt = buildUserPrompt(utterance: utterance, kind: kind, semanticMap: semanticMap, desktopContext: desktopContext)
 
         let schemaFormat: JSONValue? = (resolvedProfile?.capabilities.supportsStructuredOutputs ?? true)
             ? Self.system1ResponseSchema
@@ -264,7 +270,7 @@ public final class System1Router: @unchecked Sendable {
                 .init(role: "user", content: userPrompt)
             ],
             temperature: 0.0,
-            maxTokens: 200,
+            maxTokens: 110,
             responseFormat: schemaFormat
         )
 
@@ -294,7 +300,7 @@ public final class System1Router: @unchecked Sendable {
                     model: modelName,
                     messages: bodyObj.messages,
                     temperature: 0.0,
-                    maxTokens: 200,
+                    maxTokens: 110,
                     responseFormat: nil
                 )
                 if let fallbackData = try? JSONEncoder().encode(fallbackBody) {
@@ -325,7 +331,8 @@ public final class System1Router: @unchecked Sendable {
     public func deterministicAction(
         for utterance: String,
         semanticMap: SemanticMap?,
-        mode: ModeManifest
+        mode: ModeManifest,
+        desktopContext: DesktopContext? = nil
     ) -> System1Decision? {
         let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -387,21 +394,84 @@ public final class System1Router: @unchecked Sendable {
             }
         }
 
-        // 4. App launch / switch ("open Safari", "switch to Finder", "launch Terminal")
-        for prefix in ["open ", "launch ", "switch to ", "focus app ", "go to app "] where lower.hasPrefix(prefix) {
-            let target = String(trimmed.dropFirst(prefix.count))
-                .trimmingCharacters(in: CharacterSet(charactersIn: ".!?\"' "))
-            guard !target.isEmpty else { break }
+        // 4. App focus / launch ("bring Vivaldi into focus", "switch focus to vivaldi.app", "open the browser", "launch Terminal")
+        let focusPrefixes = [
+            "switch focus to ", "switched focus to ",
+            "switch over to ", "switched over to ",
+            "switch to ", "switched to ",
+            "bring up ", "bring ",
+            "focus on ", "focus app ", "focus ",
+            "activate ", "go to app ", "go to ", "show app "
+        ]
+        let launchPrefixes = ["open ", "launch ", "start "]
 
-            // Check if it matches an AX node first (e.g. "open Settings" button)
-            if let match = fuzzyMatchNode(utterance: target, semanticMap: semanticMap), match.score >= 0.85, allowed.contains("ui.click") {
-                let step = ActionStep(tool: "ui.click", nodeId: match.node.id, expectedBounds: match.node.bounds)
-                return .toolCall(step, confidence: match.score)
+        var matchedAppPrefix: (prefix: String, isFocus: Bool)?
+        for prefix in focusPrefixes where lower.hasPrefix(prefix) {
+            matchedAppPrefix = (prefix, true)
+            break
+        }
+        if matchedAppPrefix == nil {
+            for prefix in launchPrefixes where lower.hasPrefix(prefix) {
+                matchedAppPrefix = (prefix, false)
+                break
             }
-            if allowed.contains("app.launch") || allowed.contains("app.focus") {
-                let step = ActionStep(tool: "app.launch", arguments: ["app": .string(target)])
-                return .toolCall(step, confidence: 0.90)
+        }
+
+        if let matchInfo = matchedAppPrefix {
+            let rawTarget = String(trimmed.dropFirst(matchInfo.prefix.count))
+            let normalized = DesktopContext.normalizeAppQuery(rawTarget)
+            if !normalized.isEmpty {
+                let isBringPrefix = matchInfo.prefix == "bring "
+                let hasFocusPhrase = lower.contains("into focus")
+                    || lower.contains("to focus")
+                    || lower.contains("in focus")
+                    || lower.contains("to front")
+                    || lower.contains("to the front")
+                let runningMatch = desktopContext?.resolveRunningApp(matching: normalized)
+
+                if !isBringPrefix || hasFocusPhrase || runningMatch != nil || DesktopContext.findInstalledAppURL(matching: normalized) != nil {
+                    if let running = runningMatch, (allowed.contains("app.focus") || allowed.contains("app.launch")) {
+                        var args: [String: JSONValue] = ["app": .string(running.name)]
+                        if let bid = running.bundleId {
+                            args["bundle_id"] = .string(bid)
+                        }
+                        let tool = allowed.contains("app.focus") ? "app.focus" : "app.launch"
+                        return .toolCall(ActionStep(tool: tool, arguments: args), confidence: 0.96)
+                    }
+
+                    // For "open ..." / "focus ...", check if it's an in-app button when not matching a running app
+                    if (matchInfo.prefix == "open " || matchInfo.prefix == "focus " || matchInfo.prefix == "focus on "),
+                       let nodeMatch = fuzzyMatchNode(utterance: normalized, semanticMap: semanticMap),
+                       nodeMatch.score >= 0.85,
+                       allowed.contains("ui.click") {
+                        let step = ActionStep(tool: "ui.click", nodeId: nodeMatch.node.id, expectedBounds: nodeMatch.node.bounds)
+                        return .toolCall(step, confidence: nodeMatch.score)
+                    }
+
+                    if allowed.contains("app.focus") || allowed.contains("app.launch") {
+                        let tool: String
+                        if matchInfo.isFocus {
+                            tool = allowed.contains("app.focus") ? "app.focus" : "app.launch"
+                        } else {
+                            tool = allowed.contains("app.launch") ? "app.launch" : "app.focus"
+                        }
+                        let step = ActionStep(tool: tool, arguments: ["app": .string(normalized)])
+                        return .toolCall(step, confidence: 0.92)
+                    }
+                }
             }
+        }
+
+        // Bare running app name (1-3 words, e.g. "Vivaldi")
+        if trimmed.split(whereSeparator: \.isWhitespace).count <= 3,
+           (allowed.contains("app.focus") || allowed.contains("app.launch")),
+           let running = desktopContext?.resolveRunningApp(matching: trimmed) {
+            var args: [String: JSONValue] = ["app": .string(running.name)]
+            if let bid = running.bundleId {
+                args["bundle_id"] = .string(bid)
+            }
+            let tool = allowed.contains("app.focus") ? "app.focus" : "app.launch"
+            return .toolCall(ActionStep(tool: tool, arguments: args), confidence: 0.91)
         }
 
         // 5. Targeted AX node actions: highlight, double click, right click, hover, click/tap/press
@@ -480,20 +550,33 @@ public final class System1Router: @unchecked Sendable {
 
     private func buildSystemPrompt(mode: ModeManifest, allowedTools: [String], isSpeculative: Bool) -> String {
         """
-        Wingsuit System 1 (\(mode.id)). Return ONLY compact JSON.
+        Wingsuit System 1 (\(mode.id)). Return ONLY one compact JSON object.
         Allowed tools: \(allowedTools.joined(separator: ", ")).
         Speculative: \(isSpeculative).
-        If multi-step or ambiguous, set {"escalate":true,"reason":"multi_step_goal","confidence":0.3}.
+        Examples:
+        - App focus/open: {"tool":"app.focus","arguments":{"app":"Vivaldi"},"confidence":0.95,"reason":"focus app"}
+        - Click element: {"tool":"ui.click","node_id":"ax_4","arguments":{},"confidence":0.95,"reason":"click button"}
+        - Multi-step/unclear: {"escalate":true,"reason":"multi_step_goal","confidence":0.3}
+        Rules: Put ax_N ONLY in top-level node_id (never inside arguments). Put app names ONLY in arguments.app (never in node_id). Keep reason <= 8 words.
         """
     }
 
-    private func buildUserPrompt(utterance: String, kind: UtteranceKind, semanticMap: SemanticMap?) -> String {
+    private func buildUserPrompt(
+        utterance: String,
+        kind: UtteranceKind,
+        semanticMap: SemanticMap?,
+        desktopContext: DesktopContext?
+    ) -> String {
+        let contextHeader = desktopContext?.promptSummary() ?? ""
         let mapTSV = semanticMap?.compactTSV(maxNodes: 45) ?? "SemanticMap: unavailable"
-        return "Utterance (\(kind.rawValue)): \(utterance)\n\n\(mapTSV)"
+        if contextHeader.isEmpty {
+            return "Utterance (\(kind.rawValue)): \(utterance)\n\n\(mapTSV)"
+        }
+        return "\(contextHeader)\nUtterance (\(kind.rawValue)): \(utterance)\n\n\(mapTSV)"
     }
 
-    private func parseModelDecision(_ raw: String, semanticMap: SemanticMap?, isSpeculative: Bool) -> System1Decision {
-        let cleaned = stripMarkdownCodeFence(raw)
+    func parseModelDecision(_ raw: String, semanticMap: SemanticMap?, isSpeculative: Bool) -> System1Decision {
+        let cleaned = extractFirstJSONObject(from: stripMarkdownCodeFence(raw))
         guard let data = cleaned.data(using: .utf8),
               let payload = try? JSONDecoder().decode(System1ModelPayload.self, from: data) else {
             return .escalate(reason: "invalid_json_from_system1")
@@ -520,15 +603,37 @@ public final class System1Router: @unchecked Sendable {
             return .escalate(reason: "missing_tool")
         }
 
-        let expectedBounds = payload.nodeId.flatMap { id in semanticMap?.node(id: id)?.bounds }
+        var args = payload.arguments ?? [:]
+        var resolvedNodeId = payload.nodeId ?? args["node_id"]?.stringValue
+        args.removeValue(forKey: "node_id")
+
+        if tool == "app.focus" || tool == "app.launch" {
+            if let nid = resolvedNodeId, !nid.hasPrefix("ax_") {
+                if args["app"] == nil && args["app_name"] == nil && args["name"] == nil && args["bundle_id"] == nil {
+                    args["app"] = .string(nid)
+                }
+                resolvedNodeId = nil
+            }
+        }
+
+        let expectedBounds = resolvedNodeId.flatMap { id in semanticMap?.node(id: id)?.bounds }
         let step = ActionStep(
             tool: tool,
-            nodeId: payload.nodeId,
+            nodeId: resolvedNodeId,
             expectedBounds: expectedBounds,
-            arguments: payload.arguments ?? [:],
+            arguments: args,
             isSpeculative: isSpeculative
         )
         return .toolCall(step, confidence: confidence)
+    }
+
+    private func extractFirstJSONObject(from text: String) -> String {
+        guard let start = text.firstIndex(of: "{"),
+              let end = text.lastIndex(of: "}"),
+              start <= end else {
+            return text
+        }
+        return String(text[start...end])
     }
 
     private func stripMarkdownCodeFence(_ raw: String) -> String {

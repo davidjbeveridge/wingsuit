@@ -315,18 +315,27 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             currentMap = semanticMapEngine.latestMap()
         }
 
+        let desktopContext = await DesktopContext.capture()
+
         // Always-On Intent Router when running Auto mode or explicit `/` slash command
         if mode.id == "auto" || mode.id == "continuous-voice" || text.trimmingCharacters(in: .whitespaces).hasPrefix("/") {
             let vars = buildContextVariables(utterance: text, map: currentMap, base: enrichedContext)
-            let appName = currentMap?.appName ?? ""
+            let appName = currentMap?.appName ?? desktopContext.frontmostAppName ?? ""
             let lane = await autoIntentRouter.classify(
                 utterance: text,
                 activeAppName: appName,
-                contextVariables: vars
+                contextVariables: vars,
+                desktopContext: desktopContext
             )
             WingsuitLog.routing.notice("AutoIntentRouter classified '\(text, privacy: .public)' -> \(String(describing: lane), privacy: .public)")
 
             switch lane {
+            case .ignore:
+                WingsuitLog.routing.debug("Ignored non-directed speech: '\(text, privacy: .public)'")
+                stateStore.updateHUDStatus(.idle)
+                eventBus.publish(.hudStatusChanged(.idle))
+                return
+
             case .routine(let routine, let renderedPrompt):
                 await runRoutine(routine, renderedPrompt: renderedPrompt, mode: mode)
                 return
@@ -375,6 +384,7 @@ final class WingsuitOrchestrator: @unchecked Sendable {
                     kind: kind,
                     mode: mode,
                     currentMap: currentMap,
+                    desktopContext: desktopContext,
                     axConfig: axConfig,
                     enrichedContext: enrichedContext
                 )
@@ -387,6 +397,7 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             kind: kind,
             mode: mode,
             currentMap: currentMap,
+            desktopContext: desktopContext,
             axConfig: axConfig,
             enrichedContext: enrichedContext
         )
@@ -397,6 +408,7 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         kind: UtteranceKind,
         mode: ModeManifest,
         currentMap: SemanticMap?,
+        desktopContext: DesktopContext? = nil,
         axConfig: AXTreeConfig,
         enrichedContext: [String: JSONValue]
     ) async {
@@ -405,7 +417,8 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             kind: kind,
             mode: mode,
             semanticMap: currentMap,
-            isSpeculative: false
+            isSpeculative: false,
+            desktopContext: desktopContext
         )
 
         switch decision {
@@ -677,14 +690,20 @@ final class WingsuitOrchestrator: @unchecked Sendable {
                 } else {
                     await voiceFeedback.speakIfEnabled("Done.")
                 }
-            } else if let message = response.message, !message.isEmpty {
-                eventBus.publish(.coachCardPush(CoachCard(
-                    title: mode.name,
-                    bullets: [message],
-                    accentHex: mode.accentColor
-                )))
-                let spoken = await appleIntelligence.summarizeForSpeech(message)
-                await voiceFeedback.speakIfEnabled(spoken)
+            } else {
+                let hasCards = !(response.cards?.isEmpty ?? true)
+                if !hasCards, let message = response.message, !message.isEmpty {
+                    eventBus.publish(.coachCardPush(CoachCard(
+                        title: mode.name,
+                        bullets: [message],
+                        accentHex: mode.accentColor,
+                        ttlSeconds: 4.5
+                    )))
+                }
+                if let speechText = response.message ?? response.cards?.first?.bullets.first, !speechText.isEmpty {
+                    let spoken = await appleIntelligence.summarizeForSpeech(speechText)
+                    await voiceFeedback.speakIfEnabled(spoken)
+                }
             }
         } catch {
             WingsuitLog.routing.error("System 2 escalation failed: \(error.localizedDescription, privacy: .public)")

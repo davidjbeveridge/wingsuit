@@ -7,6 +7,7 @@ public enum IntentLane: Sendable, Equatable {
     case routine(RoutineManifest, renderedPrompt: String)
     case modeHandoff(modeId: String)
     case hudAnswer(prompt: String)
+    case ignore
 }
 
 /// Always-On Auto Intent Router classifying utterances into `ui_pilot`, `agent_dispatch`,
@@ -32,7 +33,8 @@ public final class AutoIntentRouter: @unchecked Sendable {
     public func classify(
         utterance: String,
         activeAppName: String,
-        contextVariables: [String: String]
+        contextVariables: [String: String],
+        desktopContext: DesktopContext? = nil
     ) async -> IntentLane {
         let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
@@ -82,9 +84,25 @@ public final class AutoIntentRouter: @unchecked Sendable {
             return .agentDispatch(agentId: entry.agentId, prompt: prompt.isEmpty ? trimmed : prompt)
         }
 
-        // 4. Deterministic UI action verbs stay directly on the fast ui_pilot path
-        let uiVerbs = ["click ", "tap ", "press ", "hover ", "highlight ", "focus ", "open ", "type ", "scroll ", "select ", "double click", "right click"]
-        if uiVerbs.contains(where: { lower.hasPrefix($0) }) {
+        // 4. Deterministic UI & app-control action verbs stay directly on the fast ui_pilot path (0ms)
+        let uiVerbs = [
+            "click ", "tap ", "press ", "hit ", "hover ", "move to ", "point at ",
+            "highlight ", "focus ", "open ", "launch ", "start ", "switch ", "switched ",
+            "bring ", "activate ", "go to ", "show ", "hide ", "minimize ", "close ",
+            "quit ", "type ", "write ", "enter text ", "scroll ", "select ",
+            "double click", "double-click", "right click", "right-click",
+            "new tab", "close tab", "go back", "go forward", "copy ", "paste ", "undo"
+        ]
+        if uiVerbs.contains(where: { lower.hasPrefix($0) }) ||
+            lower.contains("into focus") ||
+            lower.contains("to focus") ||
+            lower.contains("to front") ||
+            lower.contains("to the front") {
+            return .uiPilot(utterance: trimmed)
+        }
+
+        let wordCount = trimmed.split(whereSeparator: \.isWhitespace).count
+        if wordCount <= 3, desktopContext?.resolveRunningApp(matching: trimmed) != nil {
             return .uiPilot(utterance: trimmed)
         }
 
@@ -92,10 +110,12 @@ public final class AutoIntentRouter: @unchecked Sendable {
         let agentIds = providerManager.profiles(in: .localCodingAgents).map(\.id)
         let routineSummaries = routineManager.allRoutines().map { "\($0.id): \($0.name)" }
         let modeIds = modeManager.allModes().map(\.id)
+        let openApps = desktopContext?.runningApps.map(\.name) ?? []
 
         if let classified = await appleIntelligence.classifyIntent(
             utterance: trimmed,
             activeApp: activeAppName,
+            openApps: openApps,
             availableAgents: agentIds,
             routineSummaries: routineSummaries,
             modeIds: modeIds
@@ -115,6 +135,8 @@ public final class AutoIntentRouter: @unchecked Sendable {
                 }
             case "hud_answer":
                 return .hudAnswer(prompt: trimmed)
+            case "ignore", "noop":
+                return .ignore
             default:
                 break
             }

@@ -42,14 +42,14 @@
     },
     "coachCardTitle": {
       "family": "SF Pro Display",
-      "sizePt": 13,
+      "sizePt": 12,
       "weight": "Semibold"
     },
     "coachCardBody": {
       "family": "SF Pro Text",
-      "sizePt": 12,
+      "sizePt": 11,
       "weight": "Regular",
-      "lineHeight": 16
+      "lineHeight": 14
     }
   },
   "geometry": {
@@ -69,11 +69,11 @@
       "defaultTtlSeconds": 4.0
     },
     "coachCard": {
-      "widthPt": 340,
-      "maxHeightPt": 420,
-      "cornerRadiusPt": 16,
-      "paddingPt": 14,
-      "screenEdgeMarginPt": 16
+      "widthPt": 300,
+      "maxHeightPt": 132,
+      "cornerRadiusPt": 13,
+      "paddingPt": 10,
+      "screenEdgeMarginPt": 14
     }
   },
   "stateIndicators": {

@@ -150,10 +150,21 @@ public final class System2Client: @unchecked Sendable {
         if let profile = resolvedProfile {
             switch profile.wireProtocol {
             case .appleFoundationModels:
-                if let card = await appleIntelligence.generateCardResponse(prompt: payload.utterance, title: "Apple Intelligence") {
-                    return System2Response(cards: [card], message: card.bullets.first)
+                if payload.reason == "hud_answer" {
+                    if let card = await appleIntelligence.generateCardResponse(prompt: payload.utterance, title: "Apple Intelligence") {
+                        return System2Response(cards: [card], message: card.bullets.first)
+                    }
+                    return System2Response(message: "Apple Intelligence unavailable on this Mac.")
+                } else {
+                    let snippet = String(payload.utterance.prefix(64))
+                    let card = CoachCard(
+                        title: "Action Not Matched",
+                        bullets: ["Couldn't run \"\(snippet)\" as a desktop action."],
+                        accentHex: "#F59E0B",
+                        ttlSeconds: 3.5
+                    )
+                    return System2Response(cards: [card], message: nil)
                 }
-                return System2Response(message: "Apple Intelligence unavailable on this Mac.")
 
             case .anthropicMessages:
                 return try await invokeAnthropicMessages(payload: payload, profile: profile, mode: mode)

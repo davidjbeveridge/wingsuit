@@ -124,9 +124,9 @@ public final class ActionExecutor: @unchecked Sendable {
             eventBus.publish(.hudStatusChanged(.executing))
         }
 
-        // Pre-flight AX bounds verification when targeting a semantic node.
+        // Pre-flight AX bounds verification when targeting a semantic UI/HUD node.
         var resolvedNode: SemanticNode?
-        if let nodeId = step.nodeId {
+        if let nodeId = step.nodeId, (step.tool.hasPrefix("ui.") || step.tool.hasPrefix("hud.")) {
             guard let verified = await semanticMapEngine.verifyNode(
                 id: nodeId,
                 expectedBounds: step.expectedBounds,
@@ -180,10 +180,10 @@ public final class ActionExecutor: @unchecked Sendable {
             return performKeyChord(key: key, modifiers: modifiers)
 
         case "app.focus":
-            return await performAppFocus(arguments: step.arguments)
+            return await activateOrLaunchApp(arguments: step.arguments, fallbackNodeId: step.nodeId)
 
         case "app.launch":
-            return await performAppLaunch(arguments: step.arguments)
+            return await activateOrLaunchApp(arguments: step.arguments, fallbackNodeId: step.nodeId)
 
         case "hud.highlight_node":
             let bounds = resolvedNode?.bounds ?? extractRect(from: step.arguments) ?? SemanticRect(x: 100, y: 100, width: 120, height: 44)
@@ -223,7 +223,7 @@ public final class ActionExecutor: @unchecked Sendable {
             let bullets = step.arguments["bullets"]?.arrayValue?.compactMap(\.stringValue)
                 ?? step.arguments["body"]?.stringValue.map { [$0] }
                 ?? []
-            let ttl = step.arguments["ttl_seconds"]?.doubleValue ?? 18.0
+            let ttl = step.arguments["ttl_seconds"]?.doubleValue ?? (mode.id == "hex-coach" ? 12.0 : 4.5)
             eventBus.publish(.coachCardPush(CoachCard(
                 title: title,
                 subtitle: subtitle,
@@ -418,59 +418,87 @@ public final class ActionExecutor: @unchecked Sendable {
         return .executed
     }
 
-    private func performAppFocus(arguments: [String: JSONValue]) async -> ActionExecutionResult {
-        let bundleId = arguments["bundle_id"]?.stringValue
-        let name = arguments["app_name"]?.stringValue ?? arguments["name"]?.stringValue
+    private func activateOrLaunchApp(arguments: [String: JSONValue], fallbackNodeId: String?) async -> ActionExecutionResult {
+        let fallbackQuery: String? = {
+            guard let fallbackNodeId, !fallbackNodeId.isEmpty, !fallbackNodeId.hasPrefix("ax_") else {
+                return nil
+            }
+            return fallbackNodeId
+        }()
+        let rawQuery = arguments["bundle_id"]?.stringValue
+            ?? arguments["app"]?.stringValue
+            ?? arguments["app_name"]?.stringValue
+            ?? arguments["name"]?.stringValue
+            ?? arguments["application"]?.stringValue
+            ?? arguments["target"]?.stringValue
+            ?? fallbackQuery
 
-        let ok = await MainActor.run { () -> Bool in
-            if let bundleId,
-               let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first {
-                return app.activate()
-            }
-            if let name {
-                let lower = name.lowercased()
-                if let app = NSWorkspace.shared.runningApplications.first(where: {
-                    ($0.localizedName?.lowercased() == lower) || ($0.bundleIdentifier?.lowercased() == lower)
-                }) {
-                    return app.activate()
-                }
-            }
-            return false
+        guard let rawQuery, !rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .failed(reason: "Missing application name.")
         }
-        return ok ? .executed : .failed(reason: "Target application is not running.")
+
+        let context = await DesktopContext.capture()
+        if let match = context.resolveRunningApp(matching: rawQuery) {
+            let bundleURL: URL? = await MainActor.run {
+                if let app = NSRunningApplication(processIdentifier: match.pid) {
+                    app.activate(options: [.activateAllWindows])
+                    return app.bundleURL ?? match.bundleURLPath.map(URL.init(fileURLWithPath:))
+                }
+                if let bid = match.bundleId,
+                   let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
+                    app.activate(options: [.activateAllWindows])
+                    return app.bundleURL ?? match.bundleURLPath.map(URL.init(fileURLWithPath:))
+                }
+                return match.bundleURLPath.map(URL.init(fileURLWithPath:))
+            }
+
+            if let bundleURL {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                _ = try? await NSWorkspace.shared.openApplication(at: bundleURL, configuration: config)
+            }
+            WingsuitLog.actuators.info("Activated running app '\(match.name, privacy: .public)'")
+            return .executed
+        }
+
+        if let appURL = DesktopContext.findInstalledAppURL(matching: rawQuery) {
+            do {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                _ = try await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+                WingsuitLog.actuators.info("Launched installed app at \(appURL.lastPathComponent, privacy: .public)")
+                return .executed
+            } catch {
+                WingsuitLog.actuators.error("Failed opening \(appURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            }
+        }
+
+        let normalized = DesktopContext.normalizeAppQuery(rawQuery)
+        let targetName = normalized.isEmpty ? rawQuery : normalized
+        let openedViaCLI = await openApplicationViaCLI(name: targetName)
+        if openedViaCLI {
+            WingsuitLog.actuators.info("Opened app via /usr/bin/open -a '\(targetName, privacy: .public)'")
+            return .executed
+        }
+
+        return .failed(reason: "Could not locate or open application '\(targetName)'.")
     }
 
-    private func performAppLaunch(arguments: [String: JSONValue]) async -> ActionExecutionResult {
-        let bundleId = arguments["bundle_id"]?.stringValue
-        let name = arguments["app_name"]?.stringValue ?? arguments["name"]?.stringValue
-
-        let appURL: URL? = await MainActor.run {
-            if let bundleId {
-                return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId)
+    private func openApplicationViaCLI(name: String) async -> Bool {
+        await withCheckedContinuation { continuation in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            proc.arguments = ["-a", name]
+            proc.standardOutput = Pipe()
+            proc.standardError = Pipe()
+            proc.terminationHandler = { p in
+                continuation.resume(returning: p.terminationStatus == 0)
             }
-            if let name {
-                let candidates = [
-                    "/Applications/\(name).app",
-                    "/System/Applications/\(name).app"
-                ]
-                for path in candidates where FileManager.default.fileExists(atPath: path) {
-                    return URL(fileURLWithPath: path)
-                }
+            do {
+                try proc.run()
+            } catch {
+                continuation.resume(returning: false)
             }
-            return nil
-        }
-
-        guard let appURL else {
-            return .failed(reason: "Could not locate application to launch.")
-        }
-
-        do {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            _ = try await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
-            return .executed
-        } catch {
-            return .failed(reason: error.localizedDescription)
         }
     }
 

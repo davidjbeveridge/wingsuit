@@ -224,4 +224,149 @@ struct AutoIntentRouterAndRoutineTests {
         #expect(arbitrator.currentOwner() == .idle)
         #expect(arbitrator.isAborted() == false)
     }
+
+    @Test("DesktopContext normalizes app queries and resolves running apps and aliases")
+    func desktopContextNormalizationAndResolution() {
+        #expect(DesktopContext.normalizeAppQuery("Vivaldi") == "Vivaldi")
+        #expect(DesktopContext.normalizeAppQuery("vivaldi.app") == "vivaldi")
+        #expect(DesktopContext.normalizeAppQuery("the Vivaldi into focus") == "Vivaldi")
+        #expect(DesktopContext.normalizeAppQuery("the browser") == "browser")
+
+        let ctx = DesktopContext(
+            frontmostAppName: "iTerm2",
+            frontmostBundleId: "com.googlecode.iterm2",
+            runningApps: [
+                RunningAppInfo(name: "iTerm2", bundleId: "com.googlecode.iterm2", pid: 100),
+                RunningAppInfo(name: "Vivaldi", bundleId: "com.vivaldi.Vivaldi", pid: 200),
+                RunningAppInfo(name: "Finder", bundleId: "com.apple.finder", pid: 300)
+            ]
+        )
+
+        #expect(ctx.resolveRunningApp(matching: "Vivaldi")?.name == "Vivaldi")
+        #expect(ctx.resolveRunningApp(matching: "vivaldi.app")?.name == "Vivaldi")
+        #expect(ctx.resolveRunningApp(matching: "Vivaldi into focus")?.name == "Vivaldi")
+        #expect(ctx.resolveRunningApp(matching: "the browser")?.name == "Vivaldi")
+        #expect(ctx.resolveRunningApp(matching: "terminal")?.name == "iTerm2")
+    }
+
+    @Test("AutoIntentRouter fast-paths app switch/bring/focus phrases to uiPilot")
+    func autoIntentFastPathAppControl() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wingsuit-fastpath-\(UUID().uuidString)", isDirectory: true)
+        let modesDir = tempDir.appendingPathComponent("modes", isDirectory: true)
+        let routinesDir = tempDir.appendingPathComponent("routines", isDirectory: true)
+        try FileManager.default.createDirectory(at: modesDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: routinesDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let bus = EventBus()
+        let modeManager = ModeManager(modesDirectory: modesDir, eventBus: bus)
+        let routineManager = RoutineManager(routinesDirectory: routinesDir)
+        let providerManager = ProviderManager(
+            fileURL: tempDir.appendingPathComponent("providers.json"),
+            secretStore: InMemorySecretStore()
+        )
+        let router = AutoIntentRouter(
+            routineManager: routineManager,
+            modeManager: modeManager,
+            providerManager: providerManager,
+            appleIntelligence: AppleIntelligenceClient()
+        )
+        let ctx = DesktopContext(
+            frontmostAppName: "iTerm2",
+            runningApps: [RunningAppInfo(name: "Vivaldi", bundleId: "com.vivaldi.Vivaldi", pid: 200)]
+        )
+
+        #expect(await router.classify(utterance: "Bring Vivaldi into focus", activeAppName: "iTerm2", contextVariables: [:], desktopContext: ctx) == .uiPilot(utterance: "Bring Vivaldi into focus"))
+        #expect(await router.classify(utterance: "Switch focus to vivaldi.app", activeAppName: "iTerm2", contextVariables: [:], desktopContext: ctx) == .uiPilot(utterance: "Switch focus to vivaldi.app"))
+        #expect(await router.classify(utterance: "Switched to Vivaldi", activeAppName: "iTerm2", contextVariables: [:], desktopContext: ctx) == .uiPilot(utterance: "Switched to Vivaldi"))
+        #expect(await router.classify(utterance: "Open the browser", activeAppName: "iTerm2", contextVariables: [:], desktopContext: ctx) == .uiPilot(utterance: "Open the browser"))
+    }
+
+    @Test("System1Router deterministic app focus/launch with DesktopContext and parseModelDecision normalization")
+    func system1AppFocusAndModelNormalization() throws {
+        let bus = EventBus()
+        let store = RuntimeStateStore()
+        let router = System1Router(
+            eventBus: bus,
+            stateStore: store,
+            toolRegistry: ExternalToolRegistry()
+        )
+        let mode = ModeManifest(
+            id: "auto",
+            name: "Auto",
+            description: "Test",
+            icon: "paperplane",
+            accentColor: "#06B6D4",
+            trigger: TriggerConfig(type: .hybridVadOrDelimiter),
+            sensors: SensorsConfig(),
+            arbitration: ArbitrationConfig(),
+            hud: HUDConfig(visibleInScreenshare: false, pillStyle: "expanded_hybrid", renderTargets: ["floating_pill"]),
+            routing: RoutingConfig(),
+            tools: ["ui.click", "ui.type_text", "ui.scroll", "app.focus", "app.launch", "hud.highlight_node", "ui.key_chord"]
+        )
+        let ctx = DesktopContext(
+            frontmostAppName: "iTerm2",
+            runningApps: [RunningAppInfo(name: "Vivaldi", bundleId: "com.vivaldi.Vivaldi", pid: 200)]
+        )
+        let bounds = SemanticRect(x: 300, y: 200, width: 120, height: 36)
+        let map = SemanticMap(
+            bundleId: "com.googlecode.iterm2",
+            appName: "iTerm2",
+            windowTitle: "Shell",
+            windowBounds: SemanticRect(x: 0, y: 0, width: 1400, height: 900),
+            nodes: [
+                SemanticNode(id: "ax_1", role: "AXButton", title: "Submit", bounds: bounds, normalizedBounds: bounds)
+            ]
+        )
+
+        for phrase in ["Bring Vivaldi into focus", "Switch focus to vivaldi.app", "Switched to Vivaldi", "Open the browser"] {
+            if case .toolCall(let step, _) = router.deterministicAction(for: phrase, semanticMap: map, mode: mode, desktopContext: ctx) {
+                #expect(step.tool == "app.focus")
+                #expect(step.arguments["app"]?.stringValue == "Vivaldi")
+                #expect(step.arguments["bundle_id"]?.stringValue == "com.vivaldi.Vivaldi")
+            } else {
+                Issue.record("Expected app.focus for '\(phrase)'")
+            }
+        }
+
+        if case .toolCall(let clickStep, _) = router.deterministicAction(for: "click Submit", semanticMap: map, mode: mode, desktopContext: ctx) {
+            #expect(clickStep.tool == "ui.click")
+            #expect(clickStep.nodeId == "ax_1")
+        } else {
+            Issue.record("Expected ui.click for 'click Submit'")
+        }
+
+        // Normalize app name wrongly placed in node_id
+        let appNodeDecision = router.parseModelDecision(
+            #"{"tool":"app.launch","node_id":"vivaldi.app","arguments":{},"confidence":0.95}"#,
+            semanticMap: map,
+            isSpeculative: false
+        )
+        if case .toolCall(let step, _) = appNodeDecision {
+            #expect(step.tool == "app.launch")
+            #expect(step.nodeId == nil)
+            #expect(step.arguments["app"]?.stringValue == "vivaldi.app")
+        } else {
+            Issue.record("Expected normalized app.launch toolCall")
+        }
+
+        // Normalize node_id wrongly nested inside arguments
+        let nestedNodeDecision = router.parseModelDecision(
+            #"{"tool":"ui.click","arguments":{"node_id":"ax_1"},"confidence":0.9}"#,
+            semanticMap: map,
+            isSpeculative: false
+        )
+        if case .toolCall(let step, _) = nestedNodeDecision {
+            #expect(step.tool == "ui.click")
+            #expect(step.nodeId == "ax_1")
+            #expect(step.arguments["node_id"] == nil)
+        } else {
+            Issue.record("Expected normalized ui.click toolCall")
+        }
+
+        // Verify CoachCard compact default TTL
+        let card = CoachCard(title: "Notice", bullets: ["Done"])
+        #expect(card.ttlSeconds == 4.5)
+    }
 }

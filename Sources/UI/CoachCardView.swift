@@ -29,43 +29,48 @@ public struct CoachCardView: View {
         let opacity = remaining < 0.8 ? max(0.0, remaining / 0.8) : 1.0
         let accent = Color(wingsuitRGBA: card.accentHex, fallback: Color(wingsuitRGBA: tokens.colors.accent.coachViolet))
 
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
+        let visibleBullets = Array(card.bullets.prefix(3))
+
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
                 Circle()
                     .fill(accent)
-                    .frame(width: 7, height: 7)
+                    .frame(width: 6, height: 6)
                 Text(card.title)
-                    .font(.system(size: tokens.geometry.coachCard.widthPt > 0 ? tokens.typography.coachCardTitle.sizePt : 13, weight: .semibold))
+                    .font(.system(size: tokens.typography.coachCardTitle.sizePt, weight: .semibold))
                     .foregroundStyle(Color(wingsuitRGBA: tokens.colors.text.primary, fallback: .white))
-                Spacer()
-                Text("HIDDEN")
-                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(accent)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(accent.opacity(0.16), in: Capsule())
+                    .lineLimit(1)
+                Spacer(minLength: 4)
             }
 
             if let subtitle = card.subtitle, !subtitle.isEmpty {
                 Text(subtitle)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(Color(wingsuitRGBA: tokens.colors.text.secondary, fallback: .gray))
+                    .lineLimit(1)
             }
 
-            Divider()
-                .overlay(Color(wingsuitRGBA: tokens.colors.surface.borderHairline, fallback: .white.opacity(0.14)))
-
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(card.bullets.enumerated()), id: \.offset) { _, bullet in
-                    HStack(alignment: .top, spacing: 8) {
-                        Text("•")
-                            .font(.system(size: tokens.typography.coachCardBody.sizePt, weight: .bold))
-                            .foregroundStyle(accent)
-                        Text(bullet)
-                            .font(.system(size: tokens.typography.coachCardBody.sizePt, weight: .regular))
-                            .lineSpacing(max(0, (tokens.typography.coachCardBody.lineHeight ?? 16) - tokens.typography.coachCardBody.sizePt))
-                            .foregroundStyle(Color(wingsuitRGBA: tokens.colors.text.primary, fallback: .white))
-                            .fixedSize(horizontal: false, vertical: true)
+            if visibleBullets.count == 1, let single = visibleBullets.first {
+                Text(single)
+                    .font(.system(size: tokens.typography.coachCardBody.sizePt, weight: .regular))
+                    .lineSpacing(max(0, (tokens.typography.coachCardBody.lineHeight ?? 14) - tokens.typography.coachCardBody.sizePt))
+                    .foregroundStyle(Color(wingsuitRGBA: tokens.colors.text.primary, fallback: .white))
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !visibleBullets.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(visibleBullets.enumerated()), id: \.offset) { _, bullet in
+                        HStack(alignment: .top, spacing: 5) {
+                            Text("•")
+                                .font(.system(size: tokens.typography.coachCardBody.sizePt, weight: .bold))
+                                .foregroundStyle(accent)
+                            Text(bullet)
+                                .font(.system(size: tokens.typography.coachCardBody.sizePt, weight: .regular))
+                                .lineSpacing(max(0, (tokens.typography.coachCardBody.lineHeight ?? 14) - tokens.typography.coachCardBody.sizePt))
+                                .foregroundStyle(Color(wingsuitRGBA: tokens.colors.text.primary, fallback: .white))
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
             }
@@ -79,7 +84,7 @@ public struct CoachCardView: View {
                         .frame(width: geo.size.width * progress)
                 }
             }
-            .frame(height: 2.5)
+            .frame(height: 2)
         }
         .padding(tokens.geometry.coachCard.paddingPt)
         .frame(width: tokens.geometry.coachCard.widthPt, alignment: .leading)
@@ -90,9 +95,9 @@ public struct CoachCardView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: tokens.geometry.coachCard.cornerRadiusPt, style: .continuous)
-                .strokeBorder(accent.opacity(0.55), lineWidth: 1)
+                .strokeBorder(accent.opacity(0.45), lineWidth: 0.75)
         )
-        .shadow(color: .black.opacity(0.45), radius: 20, x: 0, y: 10)
+        .shadow(color: .black.opacity(0.4), radius: 12, x: 0, y: 5)
         .opacity(opacity)
     }
 }
@@ -109,12 +114,12 @@ public struct CoachCardStackView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .trailing, spacing: 12) {
+        VStack(alignment: .trailing, spacing: 8) {
             ForEach(cards) { card in
                 CoachCardView(card: card, tokens: tokens, now: now)
             }
         }
-        .padding(.top, 64)
+        .padding(.top, 52)
         .padding(.trailing, tokens.geometry.coachCard.screenEdgeMarginPt)
     }
 }

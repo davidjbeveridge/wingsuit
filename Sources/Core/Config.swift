@@ -230,8 +230,8 @@ public struct DesignTokens: Codable, Sendable, Equatable {
             pillInput: .init(family: "SF Pro Text", sizePt: 13, weight: "Regular", tracking: nil, lineHeight: nil),
             modeBadge: .init(family: "SF Pro Rounded", sizePt: 11, weight: "Semibold", tracking: 0.4, lineHeight: nil),
             overlayNodeTag: .init(family: "SF Mono", sizePt: 10, weight: "Medium", tracking: nil, lineHeight: nil),
-            coachCardTitle: .init(family: "SF Pro Display", sizePt: 13, weight: "Semibold", tracking: nil, lineHeight: nil),
-            coachCardBody: .init(family: "SF Pro Text", sizePt: 12, weight: "Regular", tracking: nil, lineHeight: 16)
+            coachCardTitle: .init(family: "SF Pro Display", sizePt: 12, weight: "Semibold", tracking: nil, lineHeight: nil),
+            coachCardBody: .init(family: "SF Pro Text", sizePt: 11, weight: "Regular", tracking: nil, lineHeight: 14)
         ),
         geometry: Geometry(
             floatingPill: .init(
@@ -250,11 +250,11 @@ public struct DesignTokens: Codable, Sendable, Equatable {
                 defaultTtlSeconds: 4.0
             ),
             coachCard: .init(
-                widthPt: 340,
-                maxHeightPt: 420,
-                cornerRadiusPt: 16,
-                paddingPt: 14,
-                screenEdgeMarginPt: 16
+                widthPt: 300,
+                maxHeightPt: 132,
+                cornerRadiusPt: 13,
+                paddingPt: 10,
+                screenEdgeMarginPt: 14
             )
         ),
         stateIndicators: StateIndicators(
@@ -605,7 +605,7 @@ public struct CoachCard: Codable, Sendable, Equatable, Identifiable {
         bullets: [String],
         accentHex: String = "#8B5CF6",
         createdAt: Date = Date(),
-        ttlSeconds: Double = 18.0
+        ttlSeconds: Double = 4.5
     ) {
         self.id = id
         self.title = title
