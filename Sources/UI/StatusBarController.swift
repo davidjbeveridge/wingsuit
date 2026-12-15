@@ -260,6 +260,21 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         micItem.target = self
         tccMenu.addItem(micItem)
 
+        let speechStatus = HexAudioBridge.speechAuthorizationStatus()
+        let speechLabel: String
+        switch speechStatus {
+        case .authorized: speechLabel = "Granted"
+        case .notDetermined: speechLabel = "Not Determined — Click to Request"
+        default: speechLabel = "Denied — Open Settings"
+        }
+        let speechItem = NSMenuItem(
+            title: "Speech Recognition: \(speechLabel)",
+            action: #selector(requestSpeechRecognition),
+            keyEquivalent: ""
+        )
+        speechItem.target = self
+        tccMenu.addItem(speechItem)
+
         let tccParent = NSMenuItem(title: "TCC Permissions", action: nil, keyEquivalent: "")
         tccParent.submenu = tccMenu
         rootMenu.addItem(tccParent)
@@ -394,6 +409,13 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func requestMicrophone() {
         AVCaptureDevice.requestAccess(for: .audio) { _ in }
+    }
+
+    @objc private func requestSpeechRecognition() {
+        HexAudioBridge.requestSpeechAuthorization { _ in }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func quitApp() {

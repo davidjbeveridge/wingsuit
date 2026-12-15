@@ -29,7 +29,9 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Wingsuit captures microphone audio levels and streams speech to Hex for voice commands and coaching.</string>
+    <string>Wingsuit captures microphone audio levels and streams speech to Hex or on-device speech recognition for voice commands.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Wingsuit transcribes your voice on-device to execute desktop commands, routines, and hands-free coaching.</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Wingsuit monitors ScreenCaptureKit dirty-rect deltas and captures snapshots on explicit delimiters or System 2 escalation.</string>
     <key>NSAppleEventsUsageDescription</key>

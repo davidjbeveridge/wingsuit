@@ -88,6 +88,27 @@ public final class CursorArbitrator: @unchecked Sendable {
         lock.withLock { $0.isAborted = false }
     }
 
+    /// Clears human HID takeover debounce when the user explicitly commits a text or voice command.
+    public func clearHumanYieldForExplicitCommand() {
+        let oldWork = lock.withLock { state -> WorkItemBox in
+            let w = state.resumeWorkItem
+            state.resumeWorkItem = nil
+            state.isAborted = false
+            state.lastHumanInputAt = nil
+            if state.controlOwner == .human {
+                state.controlOwner = .idle
+            }
+            return WorkItemBox(item: w)
+        }
+        oldWork.item?.cancel()
+        stateStore.updateControlOwner(.idle)
+        eventBus.publish(.controlOwnerChanged(.idle, reason: "explicit_command"))
+    }
+
+    private struct WorkItemBox: @unchecked Sendable {
+        let item: DispatchWorkItem?
+    }
+
     @discardableResult
     public func beginAgentControl() -> UInt64 {
         let token = lock.withLock { state -> UInt64 in

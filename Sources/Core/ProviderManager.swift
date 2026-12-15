@@ -252,6 +252,14 @@ public struct ProviderCapabilities: Codable, Sendable, Equatable {
     }
 }
 
+public enum OAuthFlowStyle: String, Codable, Sendable, CaseIterable, Identifiable {
+    case standardPKCE = "standard_pkce"
+    case openRouterPKCE = "openrouter_pkce"
+    case githubCopilotDevice = "github_copilot_device"
+
+    public var id: String { rawValue }
+}
+
 public struct OAuthConfig: Codable, Sendable, Equatable {
     public var authorizationURL: String
     public var tokenURL: String
@@ -259,6 +267,10 @@ public struct OAuthConfig: Codable, Sendable, Equatable {
     public var clientId: String
     public var scopes: String
     public var redirectPort: UInt16
+    public var redirectHost: String
+    public var redirectPath: String
+    public var extraAuthorizeParams: [String: String]
+    public var flowStyle: OAuthFlowStyle
 
     enum CodingKeys: String, CodingKey {
         case authorizationURL = "authorization_url"
@@ -267,6 +279,10 @@ public struct OAuthConfig: Codable, Sendable, Equatable {
         case clientId = "client_id"
         case scopes
         case redirectPort = "redirect_port"
+        case redirectHost = "redirect_host"
+        case redirectPath = "redirect_path"
+        case extraAuthorizeParams = "extra_authorize_params"
+        case flowStyle = "flow_style"
     }
 
     public init(
@@ -275,7 +291,11 @@ public struct OAuthConfig: Codable, Sendable, Equatable {
         deviceAuthorizationURL: String? = nil,
         clientId: String = "",
         scopes: String = "openid profile",
-        redirectPort: UInt16 = 0
+        redirectPort: UInt16 = 0,
+        redirectHost: String = "localhost",
+        redirectPath: String = "/callback",
+        extraAuthorizeParams: [String: String] = [:],
+        flowStyle: OAuthFlowStyle = .standardPKCE
     ) {
         self.authorizationURL = authorizationURL
         self.tokenURL = tokenURL
@@ -283,6 +303,24 @@ public struct OAuthConfig: Codable, Sendable, Equatable {
         self.clientId = clientId
         self.scopes = scopes
         self.redirectPort = redirectPort
+        self.redirectHost = redirectHost
+        self.redirectPath = redirectPath
+        self.extraAuthorizeParams = extraAuthorizeParams
+        self.flowStyle = flowStyle
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.authorizationURL = try c.decodeIfPresent(String.self, forKey: .authorizationURL) ?? ""
+        self.tokenURL = try c.decodeIfPresent(String.self, forKey: .tokenURL) ?? ""
+        self.deviceAuthorizationURL = try c.decodeIfPresent(String.self, forKey: .deviceAuthorizationURL)
+        self.clientId = try c.decodeIfPresent(String.self, forKey: .clientId) ?? ""
+        self.scopes = try c.decodeIfPresent(String.self, forKey: .scopes) ?? "openid profile"
+        self.redirectPort = try c.decodeIfPresent(UInt16.self, forKey: .redirectPort) ?? 0
+        self.redirectHost = try c.decodeIfPresent(String.self, forKey: .redirectHost) ?? "localhost"
+        self.redirectPath = try c.decodeIfPresent(String.self, forKey: .redirectPath) ?? "/callback"
+        self.extraAuthorizeParams = try c.decodeIfPresent([String: String].self, forKey: .extraAuthorizeParams) ?? [:]
+        self.flowStyle = try c.decodeIfPresent(OAuthFlowStyle.self, forKey: .flowStyle) ?? .standardPKCE
     }
 }
 
@@ -442,9 +480,9 @@ public struct ProviderProfile: Codable, Sendable, Equatable, Identifiable {
             return .builtInAndLocal
         case .opencode, .claudeCode, .codexCLI, .hermes:
             return .localCodingAgents
-        case .githubCopilot, .googleGemini, .openrouter:
+        case .githubCopilot, .openrouter:
             return .oauthSignIn
-        case .openai:
+        case .openai, .googleGemini:
             return (authMethod == .oauth2) ? .oauthSignIn : .apiKey
         case .anthropic, .groq:
             return .apiKey
@@ -503,6 +541,7 @@ public enum OAuthFlowError: Error, LocalizedError, Sendable {
     case invalidConfiguration(String)
     case listenerFailed(String)
     case callbackStateMismatch
+    case authorizationDenied(String)
     case missingAuthorizationCode
     case tokenExchangeFailed(Int, String)
     case timedOut
@@ -512,6 +551,7 @@ public enum OAuthFlowError: Error, LocalizedError, Sendable {
         case .invalidConfiguration(let msg): return "OAuth configuration invalid: \(msg)"
         case .listenerFailed(let msg): return "OAuth loopback server error: \(msg)"
         case .callbackStateMismatch: return "OAuth state mismatch in callback."
+        case .authorizationDenied(let msg): return "Authorization denied: \(msg)"
         case .missingAuthorizationCode: return "Authorization code missing from OAuth callback."
         case .tokenExchangeFailed(let code, let body): return "Token exchange failed (HTTP \(code)): \(body)"
         case .timedOut: return "Timed out waiting for OAuth authorization."
@@ -562,9 +602,10 @@ public final class OAuthFlowCoordinator: @unchecked Sendable {
         config: OAuthConfig,
         timeoutSeconds: TimeInterval = 180
     ) async throws -> OAuthTokenSet {
+        let requiresClientId = config.flowStyle != .openRouterPKCE
         guard !config.authorizationURL.isEmpty,
               !config.tokenURL.isEmpty,
-              !config.clientId.isEmpty,
+              (!requiresClientId || !config.clientId.isEmpty),
               let authBase = URL(string: config.authorizationURL),
               let tokenEndpoint = URL(string: config.tokenURL) else {
             throw OAuthFlowError.invalidConfiguration("Authorization URL, Token URL, and Client ID are required.")
@@ -578,19 +619,35 @@ public final class OAuthFlowCoordinator: @unchecked Sendable {
         let actualPort = try await callbackServer.start()
         defer { callbackServer.stop() }
 
-        let redirectURI = "http://127.0.0.1:\(actualPort)/callback"
+        let cleanPath = config.redirectPath.hasPrefix("/") ? config.redirectPath : "/\(config.redirectPath)"
+        let redirectHost = config.redirectHost.isEmpty ? "localhost" : config.redirectHost
+        let redirectURI = "http://\(redirectHost):\(actualPort)\(cleanPath)"
 
         var components = URLComponents(url: authBase, resolvingAgainstBaseURL: false)
         var queryItems = components?.queryItems ?? []
-        queryItems.append(contentsOf: [
-            URLQueryItem(name: "response_type", value: "code"),
-            URLQueryItem(name: "client_id", value: config.clientId),
-            URLQueryItem(name: "redirect_uri", value: redirectURI),
-            URLQueryItem(name: "scope", value: config.scopes),
-            URLQueryItem(name: "state", value: expectedState),
-            URLQueryItem(name: "code_challenge", value: codeChallenge),
-            URLQueryItem(name: "code_challenge_method", value: "S256")
-        ])
+
+        if config.flowStyle == .openRouterPKCE {
+            queryItems.append(contentsOf: [
+                URLQueryItem(name: "callback_url", value: redirectURI),
+                URLQueryItem(name: "code_challenge", value: codeChallenge),
+                URLQueryItem(name: "code_challenge_method", value: "S256")
+            ])
+        } else {
+            queryItems.append(contentsOf: [
+                URLQueryItem(name: "response_type", value: "code"),
+                URLQueryItem(name: "client_id", value: config.clientId),
+                URLQueryItem(name: "redirect_uri", value: redirectURI),
+                URLQueryItem(name: "scope", value: config.scopes),
+                URLQueryItem(name: "state", value: expectedState),
+                URLQueryItem(name: "code_challenge", value: codeChallenge),
+                URLQueryItem(name: "code_challenge_method", value: "S256")
+            ])
+            for key in config.extraAuthorizeParams.keys.sorted() {
+                if let val = config.extraAuthorizeParams[key] {
+                    queryItems.append(URLQueryItem(name: key, value: val))
+                }
+            }
+        }
         components?.queryItems = queryItems
         guard let authorizeURL = components?.url else {
             throw OAuthFlowError.invalidConfiguration("Could not construct authorization URL.")
@@ -601,11 +658,45 @@ public final class OAuthFlowCoordinator: @unchecked Sendable {
         }
 
         let callbackQuery = try await callbackServer.waitForCallback(timeoutSeconds: timeoutSeconds)
-        guard callbackQuery["state"] == expectedState else {
-            throw OAuthFlowError.callbackStateMismatch
+        if let err = callbackQuery["error"], !err.isEmpty {
+            let desc = callbackQuery["error_description"] ?? err
+            throw OAuthFlowError.authorizationDenied(desc)
+        }
+        if config.flowStyle != .openRouterPKCE {
+            guard callbackQuery["state"] == expectedState else {
+                throw OAuthFlowError.callbackStateMismatch
+            }
         }
         guard let code = callbackQuery["code"], !code.isEmpty else {
             throw OAuthFlowError.missingAuthorizationCode
+        }
+
+        if config.flowStyle == .openRouterPKCE {
+            let payload: [String: String] = [
+                "code": code,
+                "code_verifier": codeVerifier,
+                "code_challenge_method": "S256"
+            ]
+            var request = URLRequest(url: tokenEndpoint)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 20
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.httpBody = try JSONEncoder().encode(payload)
+
+            let (data, response) = try await urlSession.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                throw OAuthFlowError.tokenExchangeFailed(status, String(data: data, encoding: .utf8) ?? "")
+            }
+            struct OpenRouterKeyResponse: Decodable {
+                let key: String?
+            }
+            let decoded = try JSONDecoder().decode(OpenRouterKeyResponse.self, from: data)
+            guard let apiKey = decoded.key, !apiKey.isEmpty else {
+                throw OAuthFlowError.tokenExchangeFailed(http.statusCode, "OpenRouter response missing 'key'")
+            }
+            return OAuthTokenSet(accessToken: apiKey, refreshToken: nil, tokenType: "Bearer", expiresAt: nil)
         }
 
         let params = [
@@ -780,11 +871,8 @@ private final class LoopbackCallbackServer: @unchecked Sendable {
     }
 
     func start() async throws -> UInt16 {
-        let params = NWParameters.tcp
         let nwPort: NWEndpoint.Port = requestedPort == 0 ? .any : (NWEndpoint.Port(rawValue: requestedPort) ?? .any)
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host("127.0.0.1"), port: nwPort)
-
-        let listener = try NWListener(using: params)
+        let listener = try NWListener(using: .tcp, on: nwPort)
         lock.withLock { $0.listener = listener }
 
         return try await withCheckedThrowingContinuation { cont in
@@ -849,18 +937,35 @@ private final class LoopbackCallbackServer: @unchecked Sendable {
             }
             let firstLine = raw.components(separatedBy: "\r\n").first ?? ""
             let parts = firstLine.split(separator: " ")
+            let targetPath = parts.count >= 2 ? String(parts[1]) : "/"
+            if targetPath.hasPrefix("/favicon.ico") {
+                let noContent = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+                connection.send(content: Data(noContent.utf8), completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+                return
+            }
+
             var params: [String: String] = [:]
-            if parts.count >= 2, let urlComps = URLComponents(string: "http://127.0.0.1\(parts[1])") {
+            if parts.count >= 2, let urlComps = URLComponents(string: "http://localhost\(parts[1])") {
                 for item in urlComps.queryItems ?? [] {
                     params[item.name] = item.value ?? ""
                 }
             }
-            let html = """
-            <html><body style="font-family:-apple-system,sans-serif;background:#0b0f17;color:#f8fafc;padding:48px;text-align:center;">
-            <h2>Wingsuit Connected</h2>
-            <p>OAuth authorization succeeded. You may close this window and return to Wingsuit.</p>
-            </body></html>
-            """
+            let hasError = !(params["error"] ?? "").isEmpty
+            let html = hasError
+                ? """
+                <html><body style="font-family:-apple-system,sans-serif;background:#0b0f17;color:#f8fafc;padding:48px;text-align:center;">
+                <h2>Wingsuit Authorization Error</h2>
+                <p>\(params["error_description"] ?? params["error"] ?? "Authorization was declined.")</p>
+                </body></html>
+                """
+                : """
+                <html><body style="font-family:-apple-system,sans-serif;background:#0b0f17;color:#f8fafc;padding:48px;text-align:center;">
+                <h2>Wingsuit Connected</h2>
+                <p>OAuth authorization succeeded. You may close this window and return to Wingsuit.</p>
+                </body></html>
+                """
             let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(html.utf8.count)\r\nConnection: close\r\n\r\n\(html)"
             connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in
                 connection.cancel()
@@ -947,17 +1052,17 @@ public final class ProviderManager: @unchecked Sendable {
             ProviderProfile(
                 id: "wingsuit-local-mlx",
                 name: "Wingsuit Local MLX",
-                subtitle: "Qwen2.5-3B-4bit · Local MLX / oMLX",
+                subtitle: "Qwen3.5-4B-4bit · Local MLX / oMLX",
                 kind: .mlxLocal,
                 category: .builtInAndLocal,
                 wireProtocol: .openaiChat,
                 role: .system1,
                 baseURL: "http://127.0.0.1:8000/v1",
-                defaultModel: "qwen2.5-3b-instruct-4bit",
-                availableModels: ["qwen2.5-3b-instruct-4bit", "Qwen3-4B-4bit", "qwen2.5-vl-7b-instruct-4bit"],
+                defaultModel: "Qwen3.5-4B-4bit",
+                availableModels: ["Qwen3.5-4B-4bit", "qwen2.5-3b-instruct-4bit", "Qwen3-4B-4bit"],
                 authMethod: .none,
                 capabilities: ProviderCapabilities(supportsStructuredOutputs: true, supportsVision: false, supportsStreaming: true),
-                timeoutMs: 350,
+                timeoutMs: 5000,
                 enabled: true,
                 isDefaultSystem1: true,
                 isDefaultSystem2: false
@@ -1040,23 +1145,32 @@ public final class ProviderManager: @unchecked Sendable {
             ProviderProfile(
                 id: "openai-oauth",
                 name: "OpenAI ChatGPT / Codex",
-                subtitle: "OAuth 2.0 PKCE Sign-In",
+                subtitle: "OAuth 2.0 PKCE (ChatGPT Subscription)",
                 kind: .openai,
                 category: .oauthSignIn,
                 wireProtocol: .openaiChat,
                 role: .both,
-                baseURL: "https://api.openai.com/v1",
-                defaultModel: "gpt-4.1-mini",
-                availableModels: ["gpt-4.1-mini", "gpt-4.1", "o4-mini"],
+                baseURL: "https://chatgpt.com/backend-api/codex",
+                defaultModel: "gpt-5.3-codex",
+                availableModels: ["gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.1-codex-mini"],
                 authMethod: .oauth2,
                 oauthConfig: OAuthConfig(
                     authorizationURL: "https://auth.openai.com/oauth/authorize",
                     tokenURL: "https://auth.openai.com/oauth/token",
                     clientId: "app_EMoamEEZ73f0CkXaXp7hrann",
-                    scopes: "openid profile email offline_access"
+                    scopes: "openid profile email offline_access",
+                    redirectPort: 1455,
+                    redirectHost: "localhost",
+                    redirectPath: "/auth/callback",
+                    extraAuthorizeParams: [
+                        "id_token_add_organizations": "true",
+                        "codex_cli_simplified_flow": "true",
+                        "originator": "codex_cli_rs"
+                    ],
+                    flowStyle: .standardPKCE
                 ),
                 capabilities: ProviderCapabilities(supportsStructuredOutputs: true, supportsVision: true, supportsStreaming: true),
-                timeoutMs: 15_000,
+                timeoutMs: 25_000,
                 enabled: true
             ),
             ProviderProfile(
@@ -1076,30 +1190,9 @@ public final class ProviderManager: @unchecked Sendable {
                     tokenURL: "https://github.com/login/oauth/access_token",
                     deviceAuthorizationURL: "https://github.com/login/device/code",
                     clientId: "Iv1.b507a08c87ecfe98",
-                    scopes: "read:user"
+                    scopes: "read:user",
+                    flowStyle: .githubCopilotDevice
                 ),
-                timeoutMs: 15_000,
-                enabled: true
-            ),
-            ProviderProfile(
-                id: "google-gemini",
-                name: "Google Gemini",
-                subtitle: "OAuth 2.0 Loopback",
-                kind: .googleGemini,
-                category: .oauthSignIn,
-                wireProtocol: .openaiChat,
-                role: .both,
-                baseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
-                defaultModel: "gemini-2.5-flash",
-                availableModels: ["gemini-2.5-flash", "gemini-2.5-pro"],
-                authMethod: .oauth2,
-                oauthConfig: OAuthConfig(
-                    authorizationURL: "https://accounts.google.com/o/oauth2/v2/auth",
-                    tokenURL: "https://oauth2.googleapis.com/token",
-                    clientId: "",
-                    scopes: "https://www.googleapis.com/auth/generative-language.retriever"
-                ),
-                capabilities: ProviderCapabilities(supportsStructuredOutputs: true, supportsVision: true, supportsStreaming: true),
                 timeoutMs: 15_000,
                 enabled: true
             ),
@@ -1119,7 +1212,11 @@ public final class ProviderManager: @unchecked Sendable {
                     authorizationURL: "https://openrouter.ai/auth",
                     tokenURL: "https://openrouter.ai/api/v1/auth/keys",
                     clientId: "wingsuit-macos",
-                    scopes: "openid"
+                    scopes: "openid",
+                    redirectPort: 0,
+                    redirectHost: "localhost",
+                    redirectPath: "/callback",
+                    flowStyle: .openRouterPKCE
                 ),
                 capabilities: ProviderCapabilities(supportsStructuredOutputs: true, supportsVision: true, supportsStreaming: true),
                 timeoutMs: 20_000,
@@ -1127,6 +1224,22 @@ public final class ProviderManager: @unchecked Sendable {
             ),
 
             // API KEY ONLY
+            ProviderProfile(
+                id: "google-gemini",
+                name: "Google Gemini",
+                subtitle: "API Key (generativelanguage)",
+                kind: .googleGemini,
+                category: .apiKey,
+                wireProtocol: .openaiChat,
+                role: .both,
+                baseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+                defaultModel: "gemini-2.5-flash",
+                availableModels: ["gemini-2.5-flash", "gemini-2.5-pro"],
+                authMethod: .apiKey,
+                capabilities: ProviderCapabilities(supportsStructuredOutputs: true, supportsVision: true, supportsStreaming: true),
+                timeoutMs: 15_000,
+                enabled: true
+            ),
             ProviderProfile(
                 id: "anthropic",
                 name: "Anthropic Claude",
@@ -1182,8 +1295,14 @@ public final class ProviderManager: @unchecked Sendable {
         if let data = try? Data(contentsOf: fileURL),
            let decoded = try? JSONDecoder().decode([ProviderProfile].self, from: data),
            !decoded.isEmpty {
+            var map = Dictionary(uniqueKeysWithValues: decoded.map { ($0.id, $0) })
+            let migrated = migrateStalePresetsIfNeeded(&map)
+            let snapshot = map
             lock.withLock { state in
-                state.profiles = Dictionary(uniqueKeysWithValues: decoded.map { ($0.id, $0) })
+                state.profiles = snapshot
+            }
+            if migrated {
+                try? persistLockedProfiles()
             }
             return
         }
@@ -1193,6 +1312,57 @@ public final class ProviderManager: @unchecked Sendable {
             state.profiles = Dictionary(uniqueKeysWithValues: presets.map { ($0.id, $0) })
         }
         try? persistLockedProfiles()
+    }
+
+    private func migrateStalePresetsIfNeeded(_ map: inout [String: ProviderProfile]) -> Bool {
+        let defaults = Dictionary(uniqueKeysWithValues: Self.defaultPresets().map { ($0.id, $0) })
+        var changed = false
+
+        if var oauth = map["openai-oauth"], let fresh = defaults["openai-oauth"],
+           (oauth.oauthConfig?.redirectPort ?? 0) == 0 || oauth.oauthConfig?.redirectPath == "/callback" {
+            oauth.oauthConfig = fresh.oauthConfig
+            if oauth.baseURL == "https://api.openai.com/v1" {
+                oauth.baseURL = fresh.baseURL
+                oauth.defaultModel = fresh.defaultModel
+                oauth.availableModels = fresh.availableModels
+                oauth.subtitle = fresh.subtitle
+                oauth.timeoutMs = fresh.timeoutMs
+            }
+            map["openai-oauth"] = oauth
+            changed = true
+        }
+
+        if var orProfile = map["openrouter"], let fresh = defaults["openrouter"],
+           orProfile.oauthConfig?.flowStyle != .openRouterPKCE {
+            orProfile.oauthConfig = fresh.oauthConfig
+            map["openrouter"] = orProfile
+            changed = true
+        }
+
+        if var copilot = map["github-copilot"], let fresh = defaults["github-copilot"],
+           copilot.oauthConfig?.flowStyle != .githubCopilotDevice {
+            copilot.oauthConfig = fresh.oauthConfig
+            map["github-copilot"] = copilot
+            changed = true
+        }
+
+        if var gemini = map["google-gemini"], let fresh = defaults["google-gemini"],
+           gemini.authMethod == .oauth2 && (gemini.oauthConfig?.clientId ?? "").isEmpty {
+            gemini.category = fresh.category
+            gemini.authMethod = fresh.authMethod
+            gemini.subtitle = fresh.subtitle
+            gemini.oauthConfig = nil
+            map["google-gemini"] = gemini
+            changed = true
+        }
+
+        if var mlx = map["wingsuit-local-mlx"], mlx.timeoutMs < 1500 {
+            mlx.timeoutMs = 5000
+            map["wingsuit-local-mlx"] = mlx
+            changed = true
+        }
+
+        return changed
     }
 
     public func allProfiles() -> [ProviderProfile] {
@@ -1348,6 +1518,73 @@ public final class ProviderManager: @unchecked Sendable {
         let tokenSet = try await oauthCoordinator.authorizeWithPKCE(config: config)
         try saveOAuthTokens(tokenSet, for: profileId)
         return tokenSet
+    }
+
+    /// Exchanges a GitHub OAuth (`ghu_...`) token for an active Copilot internal session token.
+    public func exchangeGitHubCopilotToken(githubToken: String) async throws -> (token: String, endpoint: String) {
+        guard let url = URL(string: "https://api.github.com/copilot_internal/v2/token") else {
+            throw OAuthFlowError.invalidConfiguration("Invalid Copilot token URL.")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 15
+        request.setValue("token \(githubToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("vscode/1.99.0", forHTTPHeaderField: "Editor-Version")
+        request.setValue("GithubCopilot/1.250.0", forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await urlSession.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw OAuthFlowError.tokenExchangeFailed(status, String(data: data, encoding: .utf8) ?? "")
+        }
+        struct CopilotTokenResp: Decodable {
+            struct Endpoints: Decodable { let api: String? }
+            let token: String?
+            let endpoints: Endpoints?
+        }
+        let decoded = try JSONDecoder().decode(CopilotTokenResp.self, from: data)
+        guard let token = decoded.token, !token.isEmpty else {
+            throw OAuthFlowError.tokenExchangeFailed(http.statusCode, "Missing Copilot internal token")
+        }
+        let endpoint = decoded.endpoints?.api ?? "https://api.githubcopilot.com"
+        return (token, endpoint)
+    }
+
+    /// Imports an existing local ChatGPT / Codex OAuth session from `~/.codex/auth.json` or `~/.local/share/opencode/auth.json`.
+    @discardableResult
+    public func importLocalCodexOrOpenCodeOAuth(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) throws -> Bool {
+        let codexURL = homeDirectory.appendingPathComponent(".codex/auth.json")
+        if let data = try? Data(contentsOf: codexURL),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let tokens = root["tokens"] as? [String: Any],
+               let access = tokens["access_token"] as? String, !access.isEmpty {
+                let refresh = tokens["refresh_token"] as? String
+                try saveOAuthTokens(
+                    OAuthTokenSet(accessToken: access, refreshToken: refresh, tokenType: "Bearer"),
+                    for: "openai-oauth"
+                )
+                return true
+            }
+        }
+
+        let opencodeURL = homeDirectory.appendingPathComponent(".local/share/opencode/auth.json")
+        if let data = try? Data(contentsOf: opencodeURL),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let openai = root["openai"] as? [String: Any],
+           let access = openai["access"] as? String, !access.isEmpty {
+            let refresh = openai["refresh"] as? String
+            let expiresMs = openai["expires"] as? Double
+            let expiresAt = expiresMs.map { Date(timeIntervalSince1970: $0 / 1000.0) }
+            try saveOAuthTokens(
+                OAuthTokenSet(accessToken: access, refreshToken: refresh, tokenType: "Bearer", expiresAt: expiresAt),
+                for: "openai-oauth"
+            )
+            return true
+        }
+        return false
     }
 
     public func beginDeviceFlow(for profileId: String) async throws -> DeviceFlowPrompt {
@@ -1573,7 +1810,31 @@ public final class ProviderManager: @unchecked Sendable {
         }
     }
 
-    /// Probes the provider endpoint (`/models`, `/global/health`, or CLI presence) and discovers available models.
+    /// Automatically aligns `wingsuit-local-mlx` with the live model served on local `:8000` / `:18080`.
+    public func syncLocalServerModels() async {
+        let report = await probeLocalServersAndAgents()
+        let activePort: Int? = report.activeServerPorts[8000] != nil ? 8000 : (report.activeServerPorts[18080] != nil ? 18080 : nil)
+        if let activePort,
+           let models = report.activeServerPorts[activePort],
+           !models.isEmpty,
+           var mlx = profile(id: "wingsuit-local-mlx") {
+            let preferred = models.first(where: { $0.localizedCaseInsensitiveContains("qwen") })
+                ?? models.first(where: { $0.localizedCaseInsensitiveContains("instruct") })
+                ?? models.first!
+            mlx.baseURL = "http://127.0.0.1:\(activePort)/v1"
+            mlx.availableModels = models
+            if !models.contains(mlx.defaultModel) {
+                mlx.defaultModel = preferred
+                mlx.subtitle = "\(preferred) · Local oMLX :\(activePort)"
+            }
+            if mlx.timeoutMs < 1500 {
+                mlx.timeoutMs = 5000
+            }
+            _ = try? upsertProfile(mlx)
+        }
+    }
+
+    /// Probes the provider endpoint (`/models`, `/global/health`, Codex/Copilot auth, or CLI presence) and discovers available models.
     public func testConnection(profileId: String) async -> ProviderTestResult {
         guard let prof = profile(id: profileId) else {
             return ProviderTestResult(ok: false, latencyMs: 0, message: "Profile '\(profileId)' not found.")
@@ -1591,7 +1852,59 @@ public final class ProviderManager: @unchecked Sendable {
             return ProviderTestResult(ok: false, httpStatus: nil, latencyMs: 2, message: "CLI '\(cliName)' not found in PATH")
         }
 
+        if prof.kind == .githubCopilot {
+            guard let token = oauthTokenSet(for: profileId)?.accessToken, !token.isEmpty else {
+                return ProviderTestResult(ok: false, latencyMs: 0, message: "Sign in with GitHub Copilot Device Flow first.")
+            }
+            let started = Date()
+            do {
+                let (_, endpoint) = try await exchangeGitHubCopilotToken(githubToken: token)
+                let ms = Int(Date().timeIntervalSince(started) * 1000.0)
+                return ProviderTestResult(ok: true, httpStatus: 200, latencyMs: ms, message: "Copilot Token Active (\(endpoint))")
+            } catch {
+                let ms = Int(Date().timeIntervalSince(started) * 1000.0)
+                return ProviderTestResult(ok: false, latencyMs: ms, message: error.localizedDescription)
+            }
+        }
+
         let trimmedBase = prof.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if trimmedBase.contains("chatgpt.com/backend-api/codex") {
+            guard let url = URL(string: "\(trimmedBase)/responses") else {
+                return ProviderTestResult(ok: false, latencyMs: 0, message: "Invalid Codex backend URL")
+            }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 12
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            for (k, v) in authorizationHeaders(for: profileId) {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+            let payload: [String: Any] = [
+                "model": prof.defaultModel,
+                "instructions": "Reply with OK.",
+                "input": [["role": "user", "content": "OK"]],
+                "store": false,
+                "stream": true
+            ]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+            let started = Date()
+            do {
+                let (_, resp) = try await urlSession.data(for: req)
+                let ms = Int(Date().timeIntervalSince(started) * 1000.0)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let ok = (200...299).contains(status)
+                return ProviderTestResult(
+                    ok: ok,
+                    httpStatus: status,
+                    latencyMs: ms,
+                    message: ok ? "ChatGPT Codex OAuth Connected (\(prof.defaultModel))" : "HTTP \(status) — try Re-Signing In or Import Local Session"
+                )
+            } catch {
+                let ms = Int(Date().timeIntervalSince(started) * 1000.0)
+                return ProviderTestResult(ok: false, latencyMs: ms, message: error.localizedDescription)
+            }
+        }
+
         let probePath: String
         switch prof.kind {
         case .opencode: probePath = "\(trimmedBase)/global/health"

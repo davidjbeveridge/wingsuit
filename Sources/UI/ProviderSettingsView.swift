@@ -252,7 +252,7 @@ public final class ProviderSettingsViewModel: ObservableObject {
             startDeviceFlow(for: target)
             return
         }
-        guard !(target.oauthConfig?.clientId ?? "").isEmpty else {
+        guard target.oauthConfig?.flowStyle == .openRouterPKCE || !(target.oauthConfig?.clientId ?? "").isEmpty else {
             bannerIsError = true
             bannerMessage = "Enter OAuth Client ID for '\(target.name)' in Authentication Details first (or paste an API Key)."
             select(profile: target)
@@ -297,6 +297,23 @@ public final class ProviderSettingsViewModel: ObservableObject {
                 self?.bannerMessage = "Device Flow failed: \(error.localizedDescription)"
             }
             self?.isAuthenticatingOAuth = false
+        }
+    }
+
+    public func importLocalOpenAISession() {
+        do {
+            let imported = try providerManager.importLocalCodexOrOpenCodeOAuth()
+            if imported {
+                bannerIsError = false
+                bannerMessage = "Imported local Codex / OpenCode ChatGPT OAuth session into Keychain."
+                reload(selectId: "openai-oauth")
+            } else {
+                bannerIsError = true
+                bannerMessage = "No local Codex (~/.codex/auth.json) or OpenCode ChatGPT session found."
+            }
+        } catch {
+            bannerIsError = true
+            bannerMessage = "Session import failed: \(error.localizedDescription)"
         }
     }
 
@@ -749,6 +766,13 @@ public struct ProviderSettingsView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(viewModel.isAuthenticatingOAuth)
+
+                    if viewModel.draft.id == "openai-oauth" {
+                        Button("Import Local Codex / OpenCode Session") {
+                            viewModel.importLocalOpenAISession()
+                        }
+                        .controlSize(.small)
+                    }
 
                     Button(viewModel.showOAuthAdvanced ? "Hide Endpoints" : "OAuth Client Settings") {
                         viewModel.showOAuthAdvanced.toggle()

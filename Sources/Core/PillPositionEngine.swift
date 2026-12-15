@@ -60,6 +60,11 @@ public enum PillDockPosition: String, Codable, Sendable, CaseIterable, Identifia
     }
 }
 
+public enum PillOrientation: String, Codable, Sendable, Equatable {
+    case horizontal
+    case vertical
+}
+
 public enum PillPlacement: Codable, Sendable, Equatable {
     case docked(PillDockPosition)
     case freeform(x: Double, y: Double)
@@ -67,22 +72,72 @@ public enum PillPlacement: Codable, Sendable, Equatable {
 
 /// Pure geometry and two-finger swipe fling math for Wingsuit's floating pill.
 public enum PillPositionEngine {
-    public static let verticalRailSize = CGSize(width: 48, height: 244)
+    public static let verticalRailSize = CGSize(width: 48, height: 288)
+
+    /// Returns `.vertical` whenever a frame sits strictly closer to the left or right edge than top or bottom edge.
+    public static func autoOrientation(for frame: CGRect, in visibleFrame: CGRect) -> PillOrientation {
+        let leftDist = max(0, frame.minX - visibleFrame.minX)
+        let rightDist = max(0, visibleFrame.maxX - frame.maxX)
+        let topDist = max(0, visibleFrame.maxY - frame.maxY)
+        let bottomDist = max(0, frame.minY - visibleFrame.minY)
+        return min(leftDist, rightDist) < min(topDist, bottomDist) ? .vertical : .horizontal
+    }
 
     public static func size(
         for position: PillDockPosition?,
         isCompact: Bool,
         isInputFocused: Bool,
+        orientationOverride: PillOrientation? = nil,
+        autoOrientation: PillOrientation? = nil,
         tokens: DesignTokens
     ) -> CGSize {
-        if let position, position.isVertical && !isInputFocused {
-            return verticalRailSize
+        if !isInputFocused {
+            let effective = orientationOverride
+                ?? autoOrientation
+                ?? ((position?.isVertical ?? false) ? .vertical : .horizontal)
+            if effective == .vertical {
+                return verticalRailSize
+            }
         }
         let width = isCompact
             ? tokens.geometry.floatingPill.widthCompactPt
             : tokens.geometry.floatingPill.widthDefaultPt
         let height = tokens.geometry.floatingPill.heightPt
         return CGSize(width: width, height: height)
+    }
+
+    /// Re-anchors a frame after a size/orientation change so it stays pinned to its nearest screen edge.
+    public static func anchoredFrame(
+        from oldFrame: CGRect,
+        newSize: CGSize,
+        in visibleFrame: CGRect,
+        margin: CGFloat = 12
+    ) -> CGRect {
+        let leftDist = max(0, oldFrame.minX - visibleFrame.minX)
+        let rightDist = max(0, visibleFrame.maxX - oldFrame.maxX)
+        let topDist = max(0, visibleFrame.maxY - oldFrame.maxY)
+        let bottomDist = max(0, oldFrame.minY - visibleFrame.minY)
+
+        let x: CGFloat
+        if leftDist <= 48 && leftDist <= rightDist {
+            x = visibleFrame.minX + margin
+        } else if rightDist <= 48 && rightDist < leftDist {
+            x = visibleFrame.maxX - margin - newSize.width
+        } else {
+            x = oldFrame.midX - newSize.width / 2.0
+        }
+
+        let y: CGFloat
+        if topDist <= 48 && topDist <= bottomDist {
+            y = visibleFrame.maxY - margin - newSize.height
+        } else if bottomDist <= 48 && bottomDist < topDist {
+            y = visibleFrame.minY + margin
+        } else {
+            y = oldFrame.midY - newSize.height / 2.0
+        }
+
+        let raw = CGRect(x: round(x), y: round(y), width: newSize.width, height: newSize.height)
+        return clampFrame(raw, to: visibleFrame, margin: 8)
     }
 
     /// Computes exact AppKit frame (bottom-left origin) for one of the 8 perimeter slots.

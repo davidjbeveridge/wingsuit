@@ -30,6 +30,7 @@ public final class SetupWizardViewModel: ObservableObject {
     @Published public var axGranted: Bool = false
     @Published public var screenGranted: Bool = false
     @Published public var micGranted: Bool = false
+    @Published public var speechGranted: Bool = false
 
     @Published public var selectedIntelligence: IntelligenceChoice = .appleIntelligence
     @Published public var mlxReady: Bool = false
@@ -72,6 +73,7 @@ public final class SetupWizardViewModel: ObservableObject {
         axGranted = SemanticMapEngine.isAccessibilityTrusted(prompt: false)
         screenGranted = ScreenStream.hasScreenCapturePermission()
         micGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        speechGranted = HexAudioBridge.speechAuthorizationStatus() == .authorized
         mlxReady = providerManager.isLocalMLXModelReady()
     }
 
@@ -119,6 +121,13 @@ public final class SetupWizardViewModel: ObservableObject {
 
     public func requestMicrophone() {
         AVCaptureDevice.requestAccess(for: .audio) { _ in }
+    }
+
+    public func requestSpeechRecognition() {
+        HexAudioBridge.requestSpeechAuthorization { _ in }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     public func downloadLocalPilotModel() {
@@ -374,11 +383,11 @@ private struct SetupWizardRootView: View {
     }
 
     private var permissionsStepView: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             Text("Grant macOS System Permissions")
                 .font(.system(size: 15, weight: .semibold))
             Text("Wingsuit updates these checkmarks live as soon as you toggle them in System Settings.")
-                .font(.system(size: 12))
+                .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
 
             permissionRow(
@@ -403,6 +412,14 @@ private struct SetupWizardRootView: View {
                 granted: viewModel.micGranted,
                 buttonTitle: "Allow Microphone",
                 action: { viewModel.requestMicrophone() }
+            )
+
+            permissionRow(
+                title: "Speech Recognition",
+                detail: "Transcribes voice commands locally on-device when Hex isn't running.",
+                granted: viewModel.speechGranted,
+                buttonTitle: "Allow Speech",
+                action: { viewModel.requestSpeechRecognition() }
             )
 
             Spacer(minLength: 0)
@@ -440,7 +457,7 @@ private struct SetupWizardRootView: View {
                     .buttonStyle(.bordered)
             }
         }
-        .padding(12)
+        .padding(9)
         .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
         .overlay(
             RoundedRectangle(cornerRadius: 10)

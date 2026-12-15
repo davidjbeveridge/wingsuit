@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+@testable import WingsuitArbitration
 @testable import WingsuitCore
 @testable import WingsuitRouting
 @testable import WingsuitSensors
@@ -137,5 +138,90 @@ struct AutoIntentRouterAndRoutineTests {
         #expect(reloaded.current().defaultFeedbackMode == .spokenSummary)
         #expect(reloaded.current().hasCompletedOnboarding == true)
         #expect(reloaded.current().conversationalIdleTimeoutSec == 45)
+    }
+
+    @Test("System1Router deterministic fast-path handles click, type, scroll, open, and highlight")
+    func system1DeterministicFastPath() {
+        let bus = EventBus()
+        let store = RuntimeStateStore()
+        let router = System1Router(
+            eventBus: bus,
+            stateStore: store,
+            toolRegistry: ExternalToolRegistry()
+        )
+        let mode = ModeManifest(
+            id: "auto",
+            name: "Auto",
+            description: "Test",
+            icon: "paperplane",
+            accentColor: "#06B6D4",
+            trigger: TriggerConfig(type: .hybridVadOrDelimiter),
+            sensors: SensorsConfig(),
+            arbitration: ArbitrationConfig(),
+            hud: HUDConfig(visibleInScreenshare: false, pillStyle: "expanded_hybrid", renderTargets: ["floating_pill"]),
+            routing: RoutingConfig(),
+            tools: ["ui.click", "ui.type_text", "ui.scroll", "app.launch", "hud.highlight_node", "ui.key_chord"]
+        )
+        let bounds = SemanticRect(x: 300, y: 200, width: 120, height: 36)
+        let map = SemanticMap(
+            bundleId: "com.apple.Safari",
+            appName: "Safari",
+            windowTitle: "Browser",
+            windowBounds: SemanticRect(x: 0, y: 0, width: 1400, height: 900),
+            nodes: [
+                SemanticNode(id: "ax_1", role: "AXButton", title: "Submit", bounds: bounds, normalizedBounds: bounds)
+            ]
+        )
+
+        if case .toolCall(let clickStep, _) = router.deterministicAction(for: "click Submit", semanticMap: map, mode: mode) {
+            #expect(clickStep.tool == "ui.click")
+            #expect(clickStep.nodeId == "ax_1")
+        } else {
+            Issue.record("Expected ui.click for 'click Submit'")
+        }
+
+        if case .toolCall(let typeStep, _) = router.deterministicAction(for: "type hello world", semanticMap: map, mode: mode) {
+            #expect(typeStep.tool == "ui.type_text")
+            #expect(typeStep.arguments["text"]?.stringValue == "hello world")
+        } else {
+            Issue.record("Expected ui.type_text for 'type hello world'")
+        }
+
+        if case .toolCall(let scrollStep, _) = router.deterministicAction(for: "scroll down", semanticMap: map, mode: mode) {
+            #expect(scrollStep.tool == "ui.scroll")
+            #expect((scrollStep.arguments["dy"]?.intValue ?? 0) < 0)
+        } else {
+            Issue.record("Expected ui.scroll for 'scroll down'")
+        }
+
+        if case .toolCall(let launchStep, _) = router.deterministicAction(for: "open Safari", semanticMap: map, mode: mode) {
+            #expect(launchStep.tool == "app.launch")
+            #expect(launchStep.arguments["app"]?.stringValue == "Safari")
+        } else {
+            Issue.record("Expected app.launch for 'open Safari'")
+        }
+
+        if case .toolCall(let hlStep, _) = router.deterministicAction(for: "highlight Submit", semanticMap: map, mode: mode) {
+            #expect(hlStep.tool == "hud.highlight_node")
+            #expect(hlStep.nodeId == "ax_1")
+        } else {
+            Issue.record("Expected hud.highlight_node for 'highlight Submit'")
+        }
+    }
+
+    @Test("CursorArbitrator clearHumanYieldForExplicitCommand releases human yield immediately")
+    func clearHumanYieldExplicitCommand() {
+        let bus = EventBus()
+        let store = RuntimeStateStore()
+        let arbitrator = CursorArbitrator(eventBus: bus, stateStore: store)
+        arbitrator.configure(sharedCursor: SharedCursorConfig(enabled: true, yieldOnMouseMove: true, yieldOnMouseClick: true, yieldOnKeyDown: true))
+
+        let yieldOutcome = arbitrator.handleIncomingEvent(kind: .keyDown, userData: 0, timestamp: Date(), asyncPublish: false)
+        #expect(yieldOutcome == .yieldToHuman)
+        #expect(arbitrator.currentOwner() == .human)
+
+        arbitrator.clearHumanYieldForExplicitCommand()
+        #expect(arbitrator.currentOwner() == .idle)
+        #expect(arbitrator.isAborted() == false)
     }
 }

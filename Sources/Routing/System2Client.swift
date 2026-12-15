@@ -241,16 +241,37 @@ public final class System2Client: @unchecked Sendable {
         mode: ModeManifest?
     ) async throws -> System2Response {
         let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(base)/chat/completions") else {
-            throw System2Error.invalidEndpoint(profile.baseURL)
-        }
-
         let sysPrompt = """
         You are Wingsuit System 2 planner. Reply with JSON matching:
         {"steps":[{"tool":"ui.click","node_id":"ax_1","arguments":{}}],"cards":[{"title":"...","bullets":["..."]}],"message":"short 1-sentence summary"}
         """
         let mapTSV = payload.semanticMap?.compactTSV(maxNodes: 45) ?? "No semantic map"
         let userText = "Utterance: \(payload.utterance)\nReason: \(payload.reason)\n\(mapTSV)"
+
+        if base.contains("chatgpt.com/backend-api/codex") {
+            return try await invokeChatGPTCodexResponses(
+                baseURL: base,
+                profile: profile,
+                systemPrompt: sysPrompt,
+                userText: userText,
+                title: mode?.name ?? profile.name
+            )
+        }
+
+        var endpointBase = base
+        var extraHeaders = providerManager?.authorizationHeaders(for: profile.id) ?? [:]
+        if profile.kind == .githubCopilot,
+           let ghToken = providerManager?.oauthTokenSet(for: profile.id)?.accessToken,
+           let exchanged = try? await providerManager?.exchangeGitHubCopilotToken(githubToken: ghToken) {
+            endpointBase = exchanged.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            extraHeaders["Authorization"] = "Bearer \(exchanged.token)"
+            extraHeaders["Editor-Version"] = "vscode/1.99.0"
+            extraHeaders["Openai-Intent"] = "conversation-panel"
+        }
+
+        guard let url = URL(string: "\(endpointBase)/chat/completions") else {
+            throw System2Error.invalidEndpoint(profile.baseURL)
+        }
 
         let reqBody: [String: JSONValue] = [
             "model": .string(profile.defaultModel),
@@ -265,7 +286,7 @@ public final class System2Client: @unchecked Sendable {
         req.httpMethod = "POST"
         req.timeoutInterval = max(5.0, Double(profile.timeoutMs) / 1000.0)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        for (h, v) in providerManager?.authorizationHeaders(for: profile.id) ?? [:] {
+        for (h, v) in extraHeaders {
             req.setValue(v, forHTTPHeaderField: h)
         }
         req.httpBody = try JSONEncoder().encode(reqBody)
@@ -286,6 +307,62 @@ public final class System2Client: @unchecked Sendable {
         let decoded = try JSONDecoder().decode(OpenAIComp.self, from: data)
         let content = decoded.choices.first?.message.content ?? ""
         return parseModelJSONOrText(content, title: mode?.name ?? profile.name)
+    }
+
+    private func invokeChatGPTCodexResponses(
+        baseURL: String,
+        profile: ProviderProfile,
+        systemPrompt: String,
+        userText: String,
+        title: String
+    ) async throws -> System2Response {
+        guard let url = URL(string: "\(baseURL)/responses") else {
+            throw System2Error.invalidEndpoint(baseURL)
+        }
+        let body: [String: Any] = [
+            "model": profile.defaultModel,
+            "instructions": systemPrompt,
+            "input": [["role": "user", "content": userText]],
+            "store": false,
+            "stream": true
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = max(10.0, Double(profile.timeoutMs) / 1000.0)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        for (h, v) in providerManager?.authorizationHeaders(for: profile.id) ?? [:] {
+            req.setValue(v, forHTTPHeaderField: h)
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await urlSession.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw System2Error.httpError(status, String(data: data, encoding: .utf8) ?? "")
+        }
+
+        let rawText = String(data: data, encoding: .utf8) ?? ""
+        var accumulated = ""
+        for line in rawText.split(separator: "\n") {
+            guard line.hasPrefix("data:") else { continue }
+            let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            guard jsonStr != "[DONE]",
+                  let jData = jsonStr.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: jData) as? [String: Any] else {
+                continue
+            }
+            if let type = obj["type"] as? String, type == "response.output_text.delta",
+               let delta = obj["delta"] as? String {
+                accumulated += delta
+            } else if let outputText = obj["output_text"] as? String, accumulated.isEmpty {
+                accumulated = outputText
+            }
+        }
+        if accumulated.isEmpty {
+            accumulated = rawText
+        }
+        return parseModelJSONOrText(accumulated, title: title)
     }
 
     private func invokeAnthropicMessages(

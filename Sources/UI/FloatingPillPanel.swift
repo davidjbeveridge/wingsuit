@@ -10,15 +10,18 @@ public final class FloatingPillModel: ObservableObject {
     @Published public var status: HUDStatus = .idle
     @Published public var audioLevel: Float = 0.0
     @Published public var inputText: String = ""
+    @Published public var partialTranscript: String = ""
     @Published public var isInputFocused: Bool = false
     @Published public var isCompact: Bool = false
     @Published public var isListening: Bool = true
     @Published public var feedbackMode: FeedbackMode = .silentHUD
     @Published public var dockPosition: PillDockPosition? = .topCenter
+    @Published public var autoOrientation: PillOrientation = .horizontal
+    @Published public var orientationOverride: PillOrientation? = nil
     public let tokens: DesignTokens
 
     public var isVerticalRail: Bool {
-        (dockPosition?.isVertical ?? false) && !isInputFocused
+        !isInputFocused && ((orientationOverride ?? autoOrientation) == .vertical)
     }
 
     public init(tokens: DesignTokens = .load()) {
@@ -70,6 +73,15 @@ private struct HybridCommandTextField: NSViewRepresentable {
     func updateNSView(_ nsView: NSTextField, context: Context) {
         if nsView.stringValue != text {
             nsView.stringValue = text
+        }
+        if nsView.placeholderAttributedString?.string != placeholder {
+            nsView.placeholderAttributedString = NSAttributedString(
+                string: placeholder,
+                attributes: [
+                    .foregroundColor: NSColor(srgbRed: 148 / 255, green: 163 / 255, blue: 184 / 255, alpha: 0.85),
+                    .font: NSFont.systemFont(ofSize: 13, weight: .regular)
+                ]
+            )
         }
         if isFocused, let window = nsView.window, window.firstResponder !== nsView.currentEditor() {
             window.makeKey()
@@ -126,6 +138,7 @@ public struct FloatingPillView: View {
     public let onRequestInputFocus: () -> Void
     public let onToggleListening: () -> Void
     public let onCycleFeedbackMode: () -> Void
+    public let onToggleOrientation: () -> Void
     public let onOpenSettings: () -> Void
 
     public var body: some View {
@@ -134,6 +147,8 @@ public struct FloatingPillView: View {
             for: model.dockPosition,
             isCompact: model.isCompact,
             isInputFocused: model.isInputFocused,
+            orientationOverride: model.orientationOverride,
+            autoOrientation: model.autoOrientation,
             tokens: tokens
         )
         let cornerRadius = model.isVerticalRail ? 24.0 : tokens.geometry.floatingPill.cornerRadiusPt
@@ -237,7 +252,7 @@ public struct FloatingPillView: View {
                 HybridCommandTextField(
                     text: $model.inputText,
                     isFocused: $model.isInputFocused,
-                    placeholder: "Ask or command… (⌘D)",
+                    placeholder: model.partialTranscript.isEmpty ? "Ask or command… (⌘D)" : "🎙 \(model.partialTranscript)",
                     onFocusRequested: onRequestInputFocus,
                     onSubmit: onSubmitCommand,
                     onCancel: onCancelInput
@@ -293,6 +308,17 @@ public struct FloatingPillView: View {
             .background(statusColor.opacity(0.15), in: Capsule())
             .overlay(Capsule().strokeBorder(statusColor.opacity(0.35), lineWidth: 0.75))
             .fixedSize()
+
+            // Orientation Toggle (Horizontal <-> Vertical)
+            Button(action: onToggleOrientation) {
+                Image(systemName: "rectangle.portrait")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color(wingsuitRGBA: tokens.colors.text.secondary, fallback: .gray))
+                    .frame(width: 24, height: 24)
+                    .background(Color.white.opacity(0.06), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Switch to Vertical Layout")
 
             // Settings Gear
             Button(action: onOpenSettings) {
@@ -377,6 +403,16 @@ public struct FloatingPillView: View {
                 .frame(width: 8, height: 8)
                 .shadow(color: statusColor.opacity(0.65), radius: 4)
                 .help("Status: \(statusLabel)")
+
+            Button(action: onToggleOrientation) {
+                Image(systemName: "rectangle")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color(wingsuitRGBA: tokens.colors.text.secondary, fallback: .gray))
+                    .frame(width: 28, height: 28)
+                    .background(Color.white.opacity(0.06), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Switch to Horizontal Layout")
 
             Spacer(minLength: 0)
 
@@ -530,6 +566,9 @@ public final class FloatingPillPanel: NSPanel {
             },
             onToggleListening: onToggleListening,
             onCycleFeedbackMode: onCycleFeedbackMode,
+            onToggleOrientation: { [weak self] in
+                self?.toggleOrientation()
+            },
             onOpenSettings: onOpenSettings
         )
         self.contentView = NSHostingView(rootView: rootView)
@@ -589,7 +628,6 @@ public final class FloatingPillPanel: NSPanel {
                     if case .docked = currentPlacement {
                         model.dockPosition = nil
                         currentPlacement = .freeform(x: clamped.origin.x, y: clamped.origin.y)
-                        resizeForCurrentPlacement(animated: false)
                     } else {
                         currentPlacement = .freeform(x: clamped.origin.x, y: clamped.origin.y)
                     }
@@ -603,6 +641,16 @@ public final class FloatingPillPanel: NSPanel {
             pendingStartedInTextField = false
             isDraggingPanel = false
             if wasDragging {
+                if let screen = self.screen ?? NSScreen.main ?? NSScreen.screens.first {
+                    let edgeOrientation = PillPositionEngine.autoOrientation(for: frame, in: screen.visibleFrame)
+                    if edgeOrientation != model.autoOrientation || model.orientationOverride != nil {
+                        model.autoOrientation = edgeOrientation
+                        model.orientationOverride = nil
+                        UserDefaults.standard.removeObject(forKey: orientationOverrideDefaultsKey(for: screen))
+                        resizeForCurrentPlacement(animated: true)
+                    }
+                }
+                currentPlacement = .freeform(x: frame.origin.x, y: frame.origin.y)
                 savePlacement(currentPlacement)
                 return
             }
@@ -671,10 +719,43 @@ public final class FloatingPillPanel: NSPanel {
 
     public func dock(to position: PillDockPosition, animated: Bool = true) {
         model.dockPosition = position
+        model.orientationOverride = nil
+        if let screen = self.screen ?? NSScreen.main ?? NSScreen.screens.first {
+            UserDefaults.standard.removeObject(forKey: orientationOverrideDefaultsKey(for: screen))
+            let prelimSize = PillPositionEngine.size(
+                for: position,
+                isCompact: model.isCompact,
+                isInputFocused: false,
+                tokens: model.tokens
+            )
+            let prelimFrame = PillPositionEngine.frame(
+                for: position,
+                in: screen.visibleFrame,
+                size: prelimSize,
+                edgeMargin: model.tokens.geometry.floatingPill.topScreenOffsetPt
+            )
+            let edgeOrientation = PillPositionEngine.autoOrientation(for: prelimFrame, in: screen.visibleFrame)
+            model.autoOrientation = (position.isVertical || edgeOrientation == .vertical) ? .vertical : .horizontal
+        } else {
+            model.autoOrientation = position.isVertical ? .vertical : .horizontal
+        }
         currentPlacement = .docked(position)
         resizeForCurrentPlacement(animated: animated)
         savePlacement(currentPlacement)
         WingsuitLog.ui.debug("Docked pill to \(position.rawValue, privacy: .public)")
+    }
+
+    public func toggleOrientation() {
+        let next: PillOrientation = model.isVerticalRail ? .horizontal : .vertical
+        model.orientationOverride = next
+        if let screen = self.screen ?? NSScreen.main ?? NSScreen.screens.first {
+            UserDefaults.standard.set(next.rawValue, forKey: orientationOverrideDefaultsKey(for: screen))
+        }
+        resizeForCurrentPlacement(animated: true)
+        if case .freeform = currentPlacement {
+            currentPlacement = .freeform(x: frame.origin.x, y: frame.origin.y)
+            savePlacement(currentPlacement)
+        }
     }
 
     public func toggleVisibility() {
@@ -725,6 +806,10 @@ public final class FloatingPillPanel: NSPanel {
                     self.model.status = status
                 case .audioLevelUpdated(let level):
                     self.model.audioLevel = level
+                case .transcriptPartial(let partial, _):
+                    self.model.partialTranscript = partial
+                case .transcriptCommitted, .hardAbortTriggered:
+                    self.model.partialTranscript = ""
                 case .listeningToggled(let listening):
                     self.model.isListening = listening
                 case .feedbackModeChanged(let fbMode):
@@ -757,6 +842,8 @@ public final class FloatingPillPanel: NSPanel {
             for: model.dockPosition,
             isCompact: model.isCompact,
             isInputFocused: model.isInputFocused,
+            orientationOverride: model.orientationOverride,
+            autoOrientation: model.autoOrientation,
             tokens: model.tokens
         )
 
@@ -765,15 +852,13 @@ public final class FloatingPillPanel: NSPanel {
             let margin = model.tokens.geometry.floatingPill.topScreenOffsetPt
             nextFrame = PillPositionEngine.frame(for: dock, in: screen.visibleFrame, size: targetSize, edgeMargin: margin)
         } else {
-            let centerX = frame.midX
-            let centerY = frame.midY
-            let raw = NSRect(
-                x: centerX - targetSize.width / 2.0,
-                y: centerY - targetSize.height / 2.0,
-                width: targetSize.width,
-                height: targetSize.height
+            nextFrame = PillPositionEngine.anchoredFrame(
+                from: frame,
+                newSize: targetSize,
+                in: screen.visibleFrame,
+                margin: model.tokens.geometry.floatingPill.topScreenOffsetPt
             )
-            nextFrame = PillPositionEngine.clampFrame(raw, to: screen.visibleFrame)
+            currentPlacement = .freeform(x: nextFrame.origin.x, y: nextFrame.origin.y)
         }
 
         isRestoringPosition = true
@@ -798,16 +883,26 @@ public final class FloatingPillPanel: NSPanel {
         isRestoringPosition = true
         defer { isRestoringPosition = false }
 
+        if let rawOverride = UserDefaults.standard.string(forKey: orientationOverrideDefaultsKey(for: screen)),
+           let overrideOrientation = PillOrientation(rawValue: rawOverride) {
+            model.orientationOverride = overrideOrientation
+        } else {
+            model.orientationOverride = nil
+        }
+
         if let data = UserDefaults.standard.data(forKey: placementDefaultsKey(for: screen)),
            let saved = try? JSONDecoder().decode(PillPlacement.self, from: data) {
             currentPlacement = saved
             switch saved {
             case .docked(let dock):
                 model.dockPosition = dock
+                model.autoOrientation = dock.isVertical ? .vertical : .horizontal
                 let targetSize = PillPositionEngine.size(
                     for: dock,
                     isCompact: model.isCompact,
                     isInputFocused: model.isInputFocused,
+                    orientationOverride: model.orientationOverride,
+                    autoOrientation: model.autoOrientation,
                     tokens: model.tokens
                 )
                 let rect = PillPositionEngine.frame(
@@ -820,10 +915,14 @@ public final class FloatingPillPanel: NSPanel {
                 return
             case .freeform(let x, let y):
                 model.dockPosition = nil
+                let probe = CGRect(x: x, y: y, width: 48, height: 48)
+                model.autoOrientation = PillPositionEngine.autoOrientation(for: probe, in: screen.visibleFrame)
                 let targetSize = PillPositionEngine.size(
                     for: nil,
                     isCompact: model.isCompact,
                     isInputFocused: model.isInputFocused,
+                    orientationOverride: model.orientationOverride,
+                    autoOrientation: model.autoOrientation,
                     tokens: model.tokens
                 )
                 let candidate = NSRect(x: x, y: y, width: targetSize.width, height: targetSize.height)
@@ -836,10 +935,13 @@ public final class FloatingPillPanel: NSPanel {
 
         currentPlacement = .docked(.topCenter)
         model.dockPosition = .topCenter
+        model.autoOrientation = .horizontal
         let targetSize = PillPositionEngine.size(
             for: .topCenter,
             isCompact: model.isCompact,
             isInputFocused: model.isInputFocused,
+            orientationOverride: model.orientationOverride,
+            autoOrientation: model.autoOrientation,
             tokens: model.tokens
         )
         let defaultRect = PillPositionEngine.frame(
@@ -861,5 +963,10 @@ public final class FloatingPillPanel: NSPanel {
     private func placementDefaultsKey(for screen: NSScreen) -> String {
         let number = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue ?? 0
         return "wingsuit.pillPlacement.display.\(number)"
+    }
+
+    private func orientationOverrideDefaultsKey(for screen: NSScreen) -> String {
+        let number = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue ?? 0
+        return "wingsuit.pillOrientation.display.\(number)"
     }
 }

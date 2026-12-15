@@ -89,4 +89,34 @@ struct ProviderManagerTests {
         try manager.setAPIKey("tok-999", for: "custom-hdr")
         #expect(manager.authorizationHeaders(for: "custom-hdr")["X-Wingsuit-Token"] == "tok-999")
     }
+
+    @Test("OAuth presets configure Codex loopback 1455, OpenRouter PKCE, Copilot Device Flow, and Local MLX timeout")
+    func oauthAndLocalMLXPresets() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wingsuit-oauth-presets-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let manager = ProviderManager(
+            fileURL: tempDir.appendingPathComponent("providers.json"),
+            secretStore: InMemorySecretStore()
+        )
+
+        let openai = try #require(manager.profile(id: "openai-oauth"))
+        #expect(openai.baseURL == "https://chatgpt.com/backend-api/codex")
+        #expect(openai.oauthConfig?.redirectHost == "localhost")
+        #expect(openai.oauthConfig?.redirectPort == 1455)
+        #expect(openai.oauthConfig?.redirectPath == "/auth/callback")
+        #expect(openai.oauthConfig?.extraAuthorizeParams["codex_cli_simplified_flow"] == "true")
+        #expect(openai.oauthConfig?.extraAuthorizeParams["id_token_add_organizations"] == "true")
+
+        let openrouter = try #require(manager.profile(id: "openrouter"))
+        #expect(openrouter.oauthConfig?.flowStyle == .openRouterPKCE)
+
+        let copilot = try #require(manager.profile(id: "github-copilot"))
+        #expect(copilot.oauthConfig?.flowStyle == .githubCopilotDevice)
+
+        let mlx = try #require(manager.profile(id: "wingsuit-local-mlx"))
+        #expect(mlx.timeoutMs >= 5000)
+    }
 }

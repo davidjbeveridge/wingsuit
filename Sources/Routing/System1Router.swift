@@ -192,6 +192,10 @@ public final class System1Router: @unchecked Sendable {
             cancelSpeculativeWork()
         }
 
+        if !isSpeculative, let direct = deterministicAction(for: utterance, semanticMap: semanticMap, mode: mode) {
+            return direct
+        }
+
         guard let sys1 = mode.routing.system1 else {
             return .escalate(reason: "no_system1_configured")
         }
@@ -270,7 +274,7 @@ public final class System1Router: @unchecked Sendable {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = max(0.25, timeoutSec)
+        request.timeoutInterval = max(2.5, timeoutSec)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let resolvedProfile, let headers = providerManager?.authorizationHeaders(for: resolvedProfile.id) {
             for (header, value) in headers {
@@ -281,17 +285,159 @@ public final class System1Router: @unchecked Sendable {
 
         do {
             let (data, response) = try await urlSession.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                return .escalate(reason: "system1_http_error")
+            var status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            var responseData = data
+
+            // Some local servers (e.g. strict llama.cpp / oMLX grammars) reject json_schema; retry without schema once.
+            if (status == 400 || status == 422), schemaFormat != nil {
+                let fallbackBody = ChatCompletionRequest(
+                    model: modelName,
+                    messages: bodyObj.messages,
+                    temperature: 0.0,
+                    maxTokens: 200,
+                    responseFormat: nil
+                )
+                if let fallbackData = try? JSONEncoder().encode(fallbackBody) {
+                    request.httpBody = fallbackData
+                    let (retryData, retryResp) = try await urlSession.data(for: request)
+                    status = (retryResp as? HTTPURLResponse)?.statusCode ?? status
+                    responseData = retryData
+                }
             }
-            let completion = try JSONDecoder().decode(ChatCompletionResponse.self, from: data)
+
+            guard (200...299).contains(status) else {
+                WingsuitLog.routing.error("System 1 HTTP \(status) from \(modelName, privacy: .public)")
+                return .escalate(reason: "system1_http_\(status)")
+            }
+            let completion = try JSONDecoder().decode(ChatCompletionResponse.self, from: responseData)
             guard let rawContent = completion.choices.first?.message.content else {
                 return .escalate(reason: "empty_system1_response")
             }
+            WingsuitLog.routing.notice("System 1 (\(modelName, privacy: .public)) -> \(rawContent, privacy: .public)")
             return parseModelDecision(rawContent, semanticMap: semanticMap, isSpeculative: isSpeculative)
         } catch {
+            WingsuitLog.routing.error("System 1 request error (\(modelName, privacy: .public)): \(error.localizedDescription, privacy: .public)")
             return .escalate(reason: "system1_unreachable")
         }
+    }
+
+    /// Fast deterministic executor for explicit, unambiguous UI commands (works offline even before MLX/System 2 warms up).
+    public func deterministicAction(
+        for utterance: String,
+        semanticMap: SemanticMap?,
+        mode: ModeManifest
+    ) -> System1Decision? {
+        let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        let allowed = Set(mode.tools)
+
+        // 1. Typing: "type hello world" / "write foo"
+        for prefix in ["type ", "write ", "enter text "] where lower.hasPrefix(prefix) {
+            guard allowed.contains("ui.type_text") else { break }
+            let textToType = String(trimmed.dropFirst(prefix.count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
+            if !textToType.isEmpty {
+                let step = ActionStep(tool: "ui.type_text", arguments: ["text": .string(textToType)])
+                return .toolCall(step, confidence: 0.96)
+            }
+        }
+
+        // 2. Scroll directions: "scroll down / up / left / right"
+        if lower.hasPrefix("scroll") && allowed.contains("ui.scroll") {
+            let dy: Int
+            let dx: Int
+            if lower.contains("up") {
+                dy = 260; dx = 0
+            } else if lower.contains("left") {
+                dy = 0; dx = 220
+            } else if lower.contains("right") {
+                dy = 0; dx = -220
+            } else {
+                dy = -260; dx = 0
+            }
+            let step = ActionStep(tool: "ui.scroll", arguments: ["dx": .number(Double(dx)), "dy": .number(Double(dy))])
+            return .toolCall(step, confidence: 0.94)
+        }
+
+        // 3. Key chords & editing shortcuts
+        let keyMappings: [(phrases: [String], key: String, modifiers: [String])] = [
+            (["press enter", "hit enter", "press return", "hit return"], "return", []),
+            (["press tab", "hit tab"], "tab", []),
+            (["press escape", "hit escape"], "escape", []),
+            (["press space", "hit space"], "space", []),
+            (["copy that", "copy selection", "command c"], "c", ["cmd"]),
+            (["paste that", "paste here", "command v"], "v", ["cmd"]),
+            (["undo that", "command z"], "z", ["cmd"]),
+            (["new tab", "open tab"], "t", ["cmd"]),
+            (["close tab"], "w", ["cmd"]),
+            (["go back", "navigate back"], "[", ["cmd"]),
+            (["go forward", "navigate forward"], "]", ["cmd"])
+        ]
+        if allowed.contains("ui.key_chord") {
+            for mapping in keyMappings where mapping.phrases.contains(where: { lower == $0 || lower.hasPrefix($0 + " ") }) {
+                let step = ActionStep(
+                    tool: "ui.key_chord",
+                    arguments: [
+                        "key": .string(mapping.key),
+                        "modifiers": .array(mapping.modifiers.map { .string($0) })
+                    ]
+                )
+                return .toolCall(step, confidence: 0.94)
+            }
+        }
+
+        // 4. App launch / switch ("open Safari", "switch to Finder", "launch Terminal")
+        for prefix in ["open ", "launch ", "switch to ", "focus app ", "go to app "] where lower.hasPrefix(prefix) {
+            let target = String(trimmed.dropFirst(prefix.count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: ".!?\"' "))
+            guard !target.isEmpty else { break }
+
+            // Check if it matches an AX node first (e.g. "open Settings" button)
+            if let match = fuzzyMatchNode(utterance: target, semanticMap: semanticMap), match.score >= 0.85, allowed.contains("ui.click") {
+                let step = ActionStep(tool: "ui.click", nodeId: match.node.id, expectedBounds: match.node.bounds)
+                return .toolCall(step, confidence: match.score)
+            }
+            if allowed.contains("app.launch") || allowed.contains("app.focus") {
+                let step = ActionStep(tool: "app.launch", arguments: ["app": .string(target)])
+                return .toolCall(step, confidence: 0.90)
+            }
+        }
+
+        // 5. Targeted AX node actions: highlight, double click, right click, hover, click/tap/press
+        if lower.hasPrefix("highlight ") || lower.hasPrefix("show me ") {
+            if allowed.contains("hud.highlight_node"),
+               let match = fuzzyMatchNode(utterance: trimmed, semanticMap: semanticMap), match.score >= 0.60 {
+                let step = ActionStep(
+                    tool: "hud.highlight_node",
+                    nodeId: match.node.id,
+                    expectedBounds: match.node.bounds,
+                    arguments: ["label": .string("\(match.node.id) · \(match.node.displayName)")]
+                )
+                return .toolCall(step, confidence: match.score)
+            }
+        }
+
+        let targetTools: [(prefixes: [String], tool: String)] = [
+            (["double click ", "double-click "], "ui.double_click"),
+            (["right click ", "right-click ", "context click "], "ui.right_click"),
+            (["hover over ", "hover ", "move to ", "point at "], "ui.hover"),
+            (["click on ", "click ", "tap on ", "tap ", "press ", "select "], "ui.click")
+        ]
+        for entry in targetTools {
+            if entry.prefixes.contains(where: { lower.hasPrefix($0) }), allowed.contains(entry.tool) {
+                if let match = fuzzyMatchNode(utterance: trimmed, semanticMap: semanticMap), match.score >= 0.62 {
+                    let step = ActionStep(
+                        tool: entry.tool,
+                        nodeId: match.node.id,
+                        expectedBounds: match.node.bounds
+                    )
+                    return .toolCall(step, confidence: match.score)
+                }
+            }
+        }
+
+        return nil
     }
 
     public func fuzzyMatchNode(utterance: String, semanticMap: SemanticMap?) -> (node: SemanticNode, score: Double)? {

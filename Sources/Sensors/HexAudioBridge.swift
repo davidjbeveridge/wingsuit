@@ -2,6 +2,7 @@
 @preconcurrency import Dispatch
 import Foundation
 import os
+@preconcurrency import Speech
 import WingsuitCore
 
 public enum DelimiterEvent: Equatable, Sendable {
@@ -189,7 +190,24 @@ public final class HexAudioBridge: @unchecked Sendable {
         var audioEngine: AVAudioEngine?
         var isMicRunning = false
         var isListeningEnabled = true
+        var hexStreamConnected = false
+        var speechRecognizer: SFSpeechRecognizer?
+        var speechRequest: SFSpeechAudioBufferRecognitionRequest?
+        var speechTask: SFSpeechRecognitionTask?
+        var latestSpeechPartial: String = ""
+        var speechCommitWorkItem: DispatchWorkItem?
+        var didRequestSpeechAuth = false
         var onSpeechActivity: (@Sendable () -> Void)?
+    }
+
+    public static func speechAuthorizationStatus() -> SFSpeechRecognizerAuthorizationStatus {
+        SFSpeechRecognizer.authorizationStatus()
+    }
+
+    public static func requestSpeechAuthorization(completion: (@Sendable (Bool) -> Void)? = nil) {
+        SFSpeechRecognizer.requestAuthorization { status in
+            completion?(status == .authorized)
+        }
     }
 
     private let eventBus: EventBus
@@ -251,6 +269,7 @@ public final class HexAudioBridge: @unchecked Sendable {
                 state.isMicRunning = false
                 return EngineBox(engine: e)
             }
+            stopBuiltInSpeechRecognition()
             engine.engine?.stop()
             engine.engine?.inputNode.removeTap(onBus: 0)
             eventBus.publish(.audioLevelUpdated(0))
@@ -284,6 +303,7 @@ public final class HexAudioBridge: @unchecked Sendable {
             state.isMicRunning = false
             return r
         }
+        stopBuiltInSpeechRecognition()
         resources.tailSource?.cancel()
         resources.streamTask?.cancel()
         resources.engine?.stop()
@@ -395,7 +415,13 @@ public final class HexAudioBridge: @unchecked Sendable {
         let throttleState = OSAllocatedUnfairLock<(lastSent: Date, lastValue: Float)>(
             initialState: (.distantPast, -1)
         )
+        startBuiltInSpeechRecognitionIfAuthorized()
+
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            if let activeRequest = bridgeLock.withLock({ $0.speechRequest }) {
+                activeRequest.append(buffer)
+            }
+
             guard let samples = buffer.floatChannelData?[0] else { return }
             let frameCount = Int(buffer.frameLength)
             guard frameCount > 0 else { return }
@@ -431,11 +457,170 @@ public final class HexAudioBridge: @unchecked Sendable {
                 state.audioEngine = engine
                 state.isMicRunning = true
             }
-            WingsuitLog.sensors.info("Mic audio level meter started")
+            WingsuitLog.sensors.notice("Mic audio + built-in speech pipeline started (speechAuth=\(SFSpeechRecognizer.authorizationStatus().rawValue))")
         } catch {
+            stopBuiltInSpeechRecognition()
             inputNode.removeTap(onBus: 0)
             WingsuitLog.sensors.error("Failed to start AVAudioEngine mic meter: \(error.localizedDescription, privacy: .public)")
         }
+    }
+
+    private func startBuiltInSpeechRecognitionIfAuthorized() {
+        guard isListeningEnabled() else { return }
+        let hexActive = lock.withLock { $0.hexStreamConnected }
+        guard !hexActive else { return }
+
+        let authStatus = SFSpeechRecognizer.authorizationStatus()
+        if authStatus == .notDetermined {
+            let shouldAsk = lock.withLock { state -> Bool in
+                guard !state.didRequestSpeechAuth else { return false }
+                state.didRequestSpeechAuth = true
+                return true
+            }
+            if shouldAsk {
+                Self.requestSpeechAuthorization { [weak self] granted in
+                    if granted {
+                        self?.ioQueue.async { [weak self] in
+                            self?.startBuiltInSpeechRecognitionIfAuthorized()
+                        }
+                    }
+                }
+            }
+            return
+        }
+        guard authStatus == .authorized else { return }
+
+        let alreadyRunning = lock.withLock { $0.speechTask != nil }
+        guard !alreadyRunning else { return }
+
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")) ?? SFSpeechRecognizer(),
+              recognizer.isAvailable else {
+            return
+        }
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        if recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+        }
+
+        let reqBox = SpeechRequestBox(request: request, recognizer: recognizer)
+        lock.withLock { state in
+            state.speechRecognizer = reqBox.recognizer
+            state.speechRequest = reqBox.request
+            state.latestSpeechPartial = ""
+        }
+
+        let task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            guard let self else { return }
+            if let result {
+                let transcript = result.bestTranscription.formattedString
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !transcript.isEmpty {
+                    let isChanged = self.lock.withLock { state -> Bool in
+                        let changed = state.latestSpeechPartial != transcript
+                        state.latestSpeechPartial = transcript
+                        return changed
+                    }
+                    if result.isFinal {
+                        self.commitPendingSpeechTranscript()
+                    } else if isChanged {
+                        self.handleBuiltInSpeechPartial(transcript)
+                        self.scheduleSpeechSilenceCommit()
+                    }
+                }
+            }
+
+            if error != nil || (result?.isFinal ?? false) {
+                self.commitPendingSpeechTranscript()
+                self.stopBuiltInSpeechRecognition()
+                if self.isListeningEnabled() {
+                    self.ioQueue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
+                        self?.startBuiltInSpeechRecognitionIfAuthorized()
+                    }
+                }
+            }
+        }
+
+        let taskBox = SpeechTaskBox(task: task)
+        lock.withLock { state in
+            state.speechTask = taskBox.task
+        }
+        WingsuitLog.sensors.notice("Started on-device Apple Speech recognition fallback (onDevice=\(recognizer.supportsOnDeviceRecognition))")
+    }
+
+    private func handleBuiltInSpeechPartial(_ partial: String) {
+        let phase = lock.withLock { $0.fsm.phase }
+        let lower = partial.lowercased()
+        // Avoid mutating stateful DelimiterFSM on intermediate cumulative hypotheses.
+        if phase == .idle && !lower.hasPrefix("annotation") && !lower.hasPrefix("command") {
+            eventBus.publish(.transcriptPartial(text: partial, channel: .mic))
+        }
+    }
+
+    private func scheduleSpeechSilenceCommit() {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.commitPendingSpeechTranscript()
+            self.stopBuiltInSpeechRecognition()
+            if self.isListeningEnabled() {
+                self.ioQueue.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
+                    self?.startBuiltInSpeechRecognitionIfAuthorized()
+                }
+            }
+        }
+        let workBox = SpeechWorkBox(work: work)
+        lock.withLock { state in
+            state.speechCommitWorkItem?.cancel()
+            state.speechCommitWorkItem = workBox.work
+        }
+        ioQueue.asyncAfter(deadline: .now() + .milliseconds(1150), execute: work)
+    }
+
+    private func commitPendingSpeechTranscript() {
+        let pending = lock.withLock { state -> String in
+            state.speechCommitWorkItem?.cancel()
+            state.speechCommitWorkItem = nil
+            let text = state.latestSpeechPartial.trimmingCharacters(in: .whitespacesAndNewlines)
+            state.latestSpeechPartial = ""
+            return text
+        }
+        guard !pending.isEmpty else { return }
+        WingsuitLog.sensors.notice("Committed built-in speech utterance: \(pending, privacy: .public)")
+        ingestTranscript(pending, channel: .mic, isFinal: true)
+    }
+
+    private func stopBuiltInSpeechRecognition() {
+        let box = lock.withLock { state -> SpeechTeardownBox in
+            state.speechCommitWorkItem?.cancel()
+            state.speechCommitWorkItem = nil
+            state.latestSpeechPartial = ""
+            let b = SpeechTeardownBox(request: state.speechRequest, task: state.speechTask)
+            state.speechRequest = nil
+            state.speechTask = nil
+            state.speechRecognizer = nil
+            return b
+        }
+        box.request?.endAudio()
+        box.task?.cancel()
+    }
+
+    private struct SpeechRequestBox: @unchecked Sendable {
+        let request: SFSpeechAudioBufferRecognitionRequest
+        let recognizer: SFSpeechRecognizer
+    }
+
+    private struct SpeechTaskBox: @unchecked Sendable {
+        let task: SFSpeechRecognitionTask?
+    }
+
+    private struct SpeechWorkBox: @unchecked Sendable {
+        let work: DispatchWorkItem
+    }
+
+    private struct SpeechTeardownBox: @unchecked Sendable {
+        let request: SFSpeechAudioBufferRecognitionRequest?
+        let task: SFSpeechRecognitionTask?
     }
 
     private func startTranscriptFileTail() {
@@ -532,6 +717,8 @@ public final class HexAudioBridge: @unchecked Sendable {
         do {
             let (bytes, response) = try await urlSession.bytes(for: sseReq)
             guard let sseHTTP = response as? HTTPURLResponse, (200...299).contains(sseHTTP.statusCode) else { return }
+            lock.withLock { $0.hexStreamConnected = true }
+            stopBuiltInSpeechRecognition()
             for try await line in bytes.lines {
                 if Task.isCancelled { break }
                 if line.hasPrefix("data:") {

@@ -22,6 +22,7 @@ private struct FrontmostAppInfo: Sendable {
 public final class SemanticMapEngine: @unchecked Sendable {
     private struct State: Sendable {
         var latestMap: SemanticMap?
+        var lastExternalApp: FrontmostAppInfo?
         var isCapturing: Bool = false
         var lastCaptureStartedAt: Date?
     }
@@ -92,11 +93,17 @@ public final class SemanticMapEngine: @unchecked Sendable {
             )
         }
 
-        guard let frontApp else { return nil }
-        // Never AX-walk Wingsuit's own process to avoid self-deadlock on main thread.
-        if frontApp.pid == ProcessInfo.processInfo.processIdentifier {
-            return latestMap()
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let targetApp: FrontmostAppInfo?
+        if let frontApp, frontApp.pid != ownPID {
+            lock.withLock { $0.lastExternalApp = frontApp }
+            targetApp = frontApp
+        } else {
+            // When Wingsuit pill/panel temporarily holds focus, continue targeting the last external app.
+            targetApp = lock.withLock { $0.lastExternalApp }
         }
+
+        guard let targetApp else { return latestMap() }
 
         let snapshot: SemanticMap? = await withCheckedContinuation { continuation in
             axQueue.async { [weak self] in
@@ -104,7 +111,7 @@ public final class SemanticMapEngine: @unchecked Sendable {
                     continuation.resume(returning: nil)
                     return
                 }
-                let result = self.extractWindowMap(appInfo: frontApp, config: config)
+                let result = self.extractWindowMap(appInfo: targetApp, config: config)
                 continuation.resume(returning: result)
             }
         }

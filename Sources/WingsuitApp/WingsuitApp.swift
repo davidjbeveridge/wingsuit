@@ -275,8 +275,8 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         mode: ModeManifest
     ) async {
         system1Router.cancelSpeculativeWork()
-        arbitrator.clearAbortFlag()
-        WingsuitLog.routing.info("Processing utterance (\(kind.rawValue, privacy: .public)) in mode '\(mode.id, privacy: .public)'")
+        arbitrator.clearHumanYieldForExplicitCommand()
+        WingsuitLog.routing.notice("Processing utterance (\(kind.rawValue, privacy: .public)) in mode '\(mode.id, privacy: .public)': \(text, privacy: .public)")
 
         // Onboarding 10s Live Test trigger ("Highlight the Done button")
         let lower = text.lowercased()
@@ -324,6 +324,7 @@ final class WingsuitOrchestrator: @unchecked Sendable {
                 activeAppName: appName,
                 contextVariables: vars
             )
+            WingsuitLog.routing.notice("AutoIntentRouter classified '\(text, privacy: .public)' -> \(String(describing: lane), privacy: .public)")
 
             switch lane {
             case .routine(let routine, let renderedPrompt):
@@ -409,6 +410,7 @@ final class WingsuitOrchestrator: @unchecked Sendable {
 
         switch decision {
         case .toolCall(let step, _):
+            WingsuitLog.actuators.notice("Executing step '\(step.tool, privacy: .public)' (node=\(step.nodeId ?? "none", privacy: .public))")
             let execResult = await actionExecutor.execute(steps: [step], mode: mode)
             switch execResult {
             case .staleTarget:
@@ -421,13 +423,28 @@ final class WingsuitOrchestrator: @unchecked Sendable {
                     mode: mode
                 )
             case .executed:
-                if let targetDesc = step.nodeId ?? step.arguments["text"]?.stringValue {
+                if let targetDesc = step.nodeId ?? step.arguments["text"]?.stringValue ?? step.arguments["app"]?.stringValue {
                     await voiceFeedback.speakIfEnabled("Done: \(step.tool) on \(targetDesc).")
                 } else {
                     await voiceFeedback.speakIfEnabled("Executed \(step.tool).")
                 }
-            default:
-                break
+            case .blocked(let reason), .failed(let reason):
+                WingsuitLog.actuators.error("ActionExecutor \(step.tool, privacy: .public) did not complete: \(reason, privacy: .public)")
+                eventBus.publish(.coachCardPush(CoachCard(
+                    title: "Action Blocked / Failed",
+                    bullets: [reason],
+                    accentHex: "#F59E0B",
+                    ttlSeconds: 4.5
+                )))
+                stateStore.updateHUDStatus(.idle)
+                eventBus.publish(.hudStatusChanged(.idle))
+            case .yieldedToHuman:
+                WingsuitLog.actuators.notice("ActionExecutor yielded to human cursor")
+                stateStore.updateHUDStatus(.humanYield)
+                eventBus.publish(.hudStatusChanged(.humanYield))
+            case .aborted:
+                stateStore.updateHUDStatus(.idle)
+                eventBus.publish(.hudStatusChanged(.idle))
             }
 
         case .coachCard(let card):
@@ -671,6 +688,12 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             }
         } catch {
             WingsuitLog.routing.error("System 2 escalation failed: \(error.localizedDescription, privacy: .public)")
+            eventBus.publish(.coachCardPush(CoachCard(
+                title: "Escalation Failed",
+                bullets: [error.localizedDescription],
+                accentHex: "#F59E0B",
+                ttlSeconds: 5.0
+            )))
         }
 
         stateStore.updateHUDStatus(.idle)
@@ -855,7 +878,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        Task.detached(priority: .utility) { [appleIntelligence] in
+        Task.detached(priority: .utility) { [appleIntelligence, providerManager] in
+            await providerManager.syncLocalServerModels()
             await appleIntelligence.prewarm()
         }
 

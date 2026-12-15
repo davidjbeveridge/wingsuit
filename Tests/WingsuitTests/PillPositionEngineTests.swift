@@ -84,4 +84,42 @@ struct PillPositionEngineTests {
         #expect(classicUpRight.dx == 60)
         #expect(classicUpRight.dy == 80)
     }
+
+    @Test("Auto-orientation picks vertical near left/right edges, respects manual override, and anchors cleanly")
+    func edgeAutoOrientationAndAnchoring() {
+        let visible = CGRect(x: 0, y: 0, width: 1440, height: 875)
+        let tokens = DesignTokens.default
+
+        // Near left edge (x: 16, y: 400 -> leftDist=16 < top/bottom=430) => vertical
+        let nearLeft = CGRect(x: 16, y: 400, width: 540, height: 42)
+        #expect(PillPositionEngine.autoOrientation(for: nearLeft, in: visible) == .vertical)
+
+        // Near right edge (maxX = 1428 -> rightDist=12 < top/bottom=430) => vertical
+        let nearRight = CGRect(x: 888, y: 400, width: 540, height: 42)
+        #expect(PillPositionEngine.autoOrientation(for: nearRight, in: visible) == .vertical)
+
+        // Near top edge (maxY = 863 -> topDist=12 < left=450) => horizontal
+        let nearTop = CGRect(x: 450, y: 821, width: 540, height: 42)
+        #expect(PillPositionEngine.autoOrientation(for: nearTop, in: visible) == .horizontal)
+
+        // Override beats autoOrientation unless inline text input is focused
+        let overridden = PillPositionEngine.size(
+            for: .topCenter,
+            isCompact: false,
+            isInputFocused: false,
+            orientationOverride: .vertical,
+            autoOrientation: .horizontal,
+            tokens: tokens
+        )
+        #expect(overridden == PillPositionEngine.verticalRailSize)
+
+        let anchoredLeft = PillPositionEngine.anchoredFrame(
+            from: nearLeft,
+            newSize: PillPositionEngine.verticalRailSize,
+            in: visible,
+            margin: 12
+        )
+        #expect(anchoredLeft.minX == 12)
+        #expect(visible.contains(anchoredLeft))
+    }
 }
