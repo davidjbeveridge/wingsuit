@@ -74,6 +74,7 @@ public final class ExtensionServer: @unchecked Sendable {
     private let stateStore: RuntimeStateStore
     private let semanticMapEngine: SemanticMapEngine
     private let toolRegistry: ExternalToolRegistry
+    private let mcpServer: MCPServer?
 
     private struct ListenerState: @unchecked Sendable {
         var listener: NWListener?
@@ -92,7 +93,8 @@ public final class ExtensionServer: @unchecked Sendable {
         eventBus: EventBus,
         stateStore: RuntimeStateStore,
         semanticMapEngine: SemanticMapEngine,
-        toolRegistry: ExternalToolRegistry
+        toolRegistry: ExternalToolRegistry,
+        mcpServer: MCPServer? = nil
     ) {
         self.port = port
         self.modeManager = modeManager
@@ -100,6 +102,7 @@ public final class ExtensionServer: @unchecked Sendable {
         self.stateStore = stateStore
         self.semanticMapEngine = semanticMapEngine
         self.toolRegistry = toolRegistry
+        self.mcpServer = mcpServer
     }
 
     deinit {
@@ -152,6 +155,16 @@ public final class ExtensionServer: @unchecked Sendable {
             }
 
             if let parsed = self.parseHTTPRequest(from: accumulated) {
+                if parsed.method == "POST", parsed.path == "/mcp", let mcpServer = self.mcpServer {
+                    Task {
+                        if let replyData = await mcpServer.handleMessage(parsed.body) {
+                            self.sendHTTPResponse(connection: connection, status: 200, body: replyData)
+                        } else {
+                            self.sendHTTPResponse(connection: connection, status: 202, body: Data())
+                        }
+                    }
+                    return
+                }
                 let (status, responseData) = self.route(request: parsed)
                 self.sendHTTPResponse(connection: connection, status: status, body: responseData)
                 return
@@ -339,6 +352,7 @@ public final class ExtensionServer: @unchecked Sendable {
         let reason: String
         switch status {
         case 200: reason = "OK"
+        case 202: reason = "Accepted"
         case 400: reason = "Bad Request"
         case 404: reason = "Not Found"
         default: reason = "Internal Server Error"

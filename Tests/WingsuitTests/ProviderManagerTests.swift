@@ -1,0 +1,92 @@
+import Foundation
+import Testing
+@testable import WingsuitCore
+
+@Suite("ProviderManager")
+struct ProviderManagerTests {
+    @Test("Seeds default presets and persists profiles without secrets")
+    func seedsPresetsAndPersistsProfiles() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wingsuit-providers-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileURL = tempDir.appendingPathComponent("providers.json")
+        let secretStore = InMemorySecretStore()
+        let manager = ProviderManager(fileURL: fileURL, secretStore: secretStore)
+
+        let presets = manager.allProfiles()
+        #expect(presets.count >= 6)
+        #expect(manager.defaultProfile(for: .system1)?.id == "local-mlx")
+        #expect(manager.defaultProfile(for: .system2)?.id == "local-opencode")
+
+        try manager.setAPIKey("sk-super-secret-value", for: "openai")
+        #expect(manager.hasSecret(for: "openai") == true)
+        #expect(manager.authorizationHeaders(for: "openai")["Authorization"] == "Bearer sk-super-secret-value")
+
+        // Ensure secret is never written into providers.json
+        let jsonText = try String(contentsOf: fileURL, encoding: .utf8)
+        #expect(!jsonText.contains("sk-super-secret-value"))
+
+        // Reload from disk using same store
+        let reloaded = ProviderManager(fileURL: fileURL, secretStore: secretStore)
+        #expect(reloaded.profile(id: "openai")?.defaultModel == "gpt-4.1-mini")
+        #expect(reloaded.authorizationHeaders(for: "openai")["Authorization"] == "Bearer sk-super-secret-value")
+    }
+
+    @Test("Resolves Anthropic, OAuth2, Basic, and Custom Header auth headers")
+    func resolvesAllAuthHeaderModes() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wingsuit-auth-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileURL = tempDir.appendingPathComponent("providers.json")
+        let secretStore = InMemorySecretStore()
+        let manager = ProviderManager(fileURL: fileURL, secretStore: secretStore)
+
+        try manager.setAPIKey("ant-key-123", for: "anthropic")
+        let antHeaders = manager.authorizationHeaders(for: "anthropic")
+        #expect(antHeaders["x-api-key"] == "ant-key-123")
+        #expect(antHeaders["anthropic-version"] == "2023-06-01")
+
+        let oauthProfile = ProviderProfile(
+            id: "oauth-test",
+            name: "OAuth Test",
+            kind: .customOpenAICompatible,
+            baseURL: "https://example.com/v1",
+            defaultModel: "m1",
+            authMethod: .oauth2
+        )
+        _ = try manager.upsertProfile(oauthProfile)
+        try manager.saveOAuthTokens(OAuthTokenSet(accessToken: "oat-xyz", refreshToken: "rt-1"), for: "oauth-test")
+        #expect(manager.authorizationHeaders(for: "oauth-test")["Authorization"] == "Bearer oat-xyz")
+
+        let basicProfile = ProviderProfile(
+            id: "basic-test",
+            name: "Basic Test",
+            kind: .opencode,
+            baseURL: "http://127.0.0.1:4096",
+            defaultModel: "default",
+            authMethod: .basicAuth,
+            basicUsername: "opencode"
+        )
+        _ = try manager.upsertProfile(basicProfile)
+        try manager.setAPIKey("pw123", for: "basic-test")
+        let expectedBasic = Data("opencode:pw123".utf8).base64EncodedString()
+        #expect(manager.authorizationHeaders(for: "basic-test")["Authorization"] == "Basic \(expectedBasic)")
+
+        let customProfile = ProviderProfile(
+            id: "custom-hdr",
+            name: "Custom Header",
+            kind: .customOpenAICompatible,
+            baseURL: "https://example.com/v1",
+            defaultModel: "m2",
+            authMethod: .customHeader,
+            customHeaderName: "X-Wingsuit-Token"
+        )
+        _ = try manager.upsertProfile(customProfile)
+        try manager.setAPIKey("tok-999", for: "custom-hdr")
+        #expect(manager.authorizationHeaders(for: "custom-hdr")["X-Wingsuit-Token"] == "tok-999")
+    }
+}

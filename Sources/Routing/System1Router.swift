@@ -66,6 +66,7 @@ public final class System1Router: @unchecked Sendable {
     private let eventBus: EventBus
     private let stateStore: RuntimeStateStore
     private let toolRegistry: ExternalToolRegistry
+    private let providerManager: ProviderManager?
     private let urlSession: URLSession
     private let speculativeTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
 
@@ -73,11 +74,13 @@ public final class System1Router: @unchecked Sendable {
         eventBus: EventBus,
         stateStore: RuntimeStateStore,
         toolRegistry: ExternalToolRegistry,
+        providerManager: ProviderManager? = nil,
         urlSession: URLSession = .shared
     ) {
         self.eventBus = eventBus
         self.stateStore = stateStore
         self.toolRegistry = toolRegistry
+        self.providerManager = providerManager
         self.urlSession = urlSession
     }
 
@@ -175,13 +178,23 @@ public final class System1Router: @unchecked Sendable {
             return direct
         }
 
-        let baseUrlString = (sys1.baseUrl ?? WingsuitConfig.defaultSystem1BaseURL)
+        let resolvedProfile: ProviderProfile?
+        if let providerId = sys1.providerId, let byId = providerManager?.profile(id: providerId) {
+            resolvedProfile = byId
+        } else if let explicitBase = sys1.baseUrl, let matched = providerManager?.matchProfile(byBaseURL: explicitBase) {
+            resolvedProfile = matched
+        } else {
+            resolvedProfile = providerManager?.defaultProfile(for: .system1)
+        }
+
+        let baseUrlString = (sys1.baseUrl ?? resolvedProfile?.baseURL ?? WingsuitConfig.defaultSystem1BaseURL)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: "\(baseUrlString)/chat/completions") else {
             return .escalate(reason: "invalid_system1_url")
         }
 
-        let timeoutSec = Double(sys1.timeoutMs ?? 600) / 1000.0
+        let timeoutSec = Double(sys1.timeoutMs ?? resolvedProfile?.timeoutMs ?? 600) / 1000.0
+        let modelName = sys1.model ?? resolvedProfile?.defaultModel ?? "qwen-4b-mlx"
         let allowedTools: [String]
         if isSpeculative {
             allowedTools = mode.trigger.speculativeExecution?.allowedSpeculativeTools ?? []
@@ -193,7 +206,7 @@ public final class System1Router: @unchecked Sendable {
         let userPrompt = buildUserPrompt(utterance: utterance, kind: kind, semanticMap: semanticMap)
 
         let bodyObj = ChatCompletionRequest(
-            model: sys1.model ?? "qwen-4b-mlx",
+            model: modelName,
             messages: [
                 .init(role: "system", content: systemPrompt),
                 .init(role: "user", content: userPrompt)
@@ -210,6 +223,11 @@ public final class System1Router: @unchecked Sendable {
         request.httpMethod = "POST"
         request.timeoutInterval = max(0.25, timeoutSec)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let resolvedProfile, let headers = providerManager?.authorizationHeaders(for: resolvedProfile.id) {
+            for (header, value) in headers {
+                request.setValue(value, forHTTPHeaderField: header)
+            }
+        }
         request.httpBody = bodyData
 
         do {

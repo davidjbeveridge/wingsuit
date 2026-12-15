@@ -11,6 +11,7 @@ public final class StatusBarController: NSObject {
     private let eventBus: EventBus
     private let onTogglePill: @MainActor () -> Void
     private let onToggleScreenshareVisibility: @MainActor () -> Void
+    private let onOpenSettings: @MainActor (SettingsTab) -> Void
 
     private var currentStatus: HUDStatus = .idle
     private var currentModes: [ModeManifest] = []
@@ -26,13 +27,15 @@ public final class StatusBarController: NSObject {
         modeManager: ModeManager,
         eventBus: EventBus,
         onTogglePill: @escaping @MainActor () -> Void,
-        onToggleScreenshareVisibility: @escaping @MainActor () -> Void
+        onToggleScreenshareVisibility: @escaping @MainActor () -> Void,
+        onOpenSettings: @escaping @MainActor (SettingsTab) -> Void = { _ in }
     ) {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         self.modeManager = modeManager
         self.eventBus = eventBus
         self.onTogglePill = onTogglePill
         self.onToggleScreenshareVisibility = onToggleScreenshareVisibility
+        self.onOpenSettings = onOpenSettings
         super.init()
 
         self.iconIdle = loadMenuBarIcon(baseName: "menubar-idle", fallbackSymbol: "paperplane")
@@ -137,6 +140,24 @@ public final class StatusBarController: NSObject {
 
         menu.addItem(.separator())
 
+        let settingsItem = NSMenuItem(title: "Settings & Configuration…", action: #selector(openProvidersSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
+        let providersItem = NSMenuItem(title: "  Providers & Models…", action: #selector(openProvidersSettings), keyEquivalent: "")
+        providersItem.target = self
+        menu.addItem(providersItem)
+
+        let modesEditorItem = NSMenuItem(title: "  Mode Editor…", action: #selector(openModeEditorSettings), keyEquivalent: "")
+        modesEditorItem.target = self
+        menu.addItem(modesEditorItem)
+
+        let mcpItem = NSMenuItem(title: "  MCP & Local Agents…", action: #selector(openMCPSettings), keyEquivalent: "")
+        mcpItem.target = self
+        menu.addItem(mcpItem)
+
+        menu.addItem(.separator())
+
         // TCC Permission Diagnostics Submenu
         let tccMenu = NSMenu()
         let axTrusted = SemanticMapEngine.isAccessibilityTrusted(prompt: false)
@@ -206,6 +227,18 @@ public final class StatusBarController: NSObject {
     @objc private func openModesDirectory() {
         try? FileManager.default.createDirectory(at: WingsuitConfig.modesDirectory, withIntermediateDirectories: true)
         NSWorkspace.shared.open(WingsuitConfig.modesDirectory)
+    }
+
+    @objc private func openProvidersSettings() {
+        onOpenSettings(.providers)
+    }
+
+    @objc private func openModeEditorSettings() {
+        onOpenSettings(.modes)
+    }
+
+    @objc private func openMCPSettings() {
+        onOpenSettings(.mcp)
     }
 
     @objc private func requestAccessibility() {

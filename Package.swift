@@ -48,7 +48,7 @@ let package = Package(
         ),
         .target(
             name: "WingsuitUI",
-            dependencies: ["WingsuitCore", "WingsuitSensors", "WingsuitArbitration"],
+            dependencies: ["WingsuitCore", "WingsuitSensors", "WingsuitArbitration", "WingsuitRouting"],
             path: "Sources/UI"
         ),
         .executableTarget(

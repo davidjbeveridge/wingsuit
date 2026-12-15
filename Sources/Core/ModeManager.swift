@@ -302,19 +302,28 @@ public struct HUDConfig: Codable, Sendable, Equatable {
 
 public struct System1Config: Codable, Sendable, Equatable {
     public let provider: String
+    public let providerId: String?
     public let baseUrl: String?
     public let model: String?
     public let timeoutMs: Int?
 
     enum CodingKeys: String, CodingKey {
         case provider
+        case providerId = "provider_id"
         case baseUrl = "base_url"
         case model
         case timeoutMs = "timeout_ms"
     }
 
-    public init(provider: String, baseUrl: String? = nil, model: String? = nil, timeoutMs: Int? = nil) {
+    public init(
+        provider: String,
+        providerId: String? = nil,
+        baseUrl: String? = nil,
+        model: String? = nil,
+        timeoutMs: Int? = nil
+    ) {
         self.provider = provider
+        self.providerId = providerId
         self.baseUrl = baseUrl
         self.model = model
         self.timeoutMs = timeoutMs
@@ -323,17 +332,25 @@ public struct System1Config: Codable, Sendable, Equatable {
 
 public struct System2Config: Codable, Sendable, Equatable {
     public let provider: String
+    public let providerId: String?
     public let endpoint: String
     public let escalationTriggers: [String]?
 
     enum CodingKeys: String, CodingKey {
         case provider
+        case providerId = "provider_id"
         case endpoint
         case escalationTriggers = "escalation_triggers"
     }
 
-    public init(provider: String, endpoint: String, escalationTriggers: [String]? = nil) {
+    public init(
+        provider: String,
+        providerId: String? = nil,
+        endpoint: String,
+        escalationTriggers: [String]? = nil
+    ) {
         self.provider = provider
+        self.providerId = providerId
         self.endpoint = endpoint
         self.escalationTriggers = escalationTriggers
     }
@@ -589,6 +606,15 @@ public final class ModeManager: @unchecked Sendable {
 
     @discardableResult
     public func upsertModeYAML(id: String? = nil, yaml: String) throws -> ModeManifest {
+        let decoded = try validateYAML(yaml)
+        let effectiveId = id ?? decoded.id
+        guard Self.validateModeId(effectiveId), effectiveId == decoded.id else {
+            throw ModeManagerError.invalidModeId(effectiveId)
+        }
+        return try writeAndReload(manifest: decoded, yaml: yaml)
+    }
+
+    public func validateYAML(_ yaml: String) throws -> ModeManifest {
         let decoder = YAMLDecoder()
         let decoded: ModeManifest
         do {
@@ -596,11 +622,85 @@ public final class ModeManager: @unchecked Sendable {
         } catch {
             throw ModeManagerError.yamlDecodeFailed(error.localizedDescription)
         }
-        let effectiveId = id ?? decoded.id
-        guard Self.validateModeId(effectiveId), effectiveId == decoded.id else {
-            throw ModeManagerError.invalidModeId(effectiveId)
+        guard Self.validateModeId(decoded.id) else {
+            throw ModeManagerError.invalidModeId(decoded.id)
         }
-        return try writeAndReload(manifest: decoded, yaml: yaml)
+        return decoded
+    }
+
+    public func rawYAML(for id: String) throws -> String {
+        guard Self.validateModeId(id) else {
+            throw ModeManagerError.invalidModeId(id)
+        }
+        let targetURL = modesDirectory.appendingPathComponent("\(id).yaml")
+        if let raw = try? String(contentsOf: targetURL, encoding: .utf8) {
+            return raw
+        }
+        let ymlURL = modesDirectory.appendingPathComponent("\(id).yml")
+        if let raw = try? String(contentsOf: ymlURL, encoding: .utf8) {
+            return raw
+        }
+        guard let existing = mode(id: id) else {
+            throw ModeManagerError.modeNotFound(id)
+        }
+        return try YAMLEncoder().encode(existing)
+    }
+
+    @discardableResult
+    public func duplicateMode(id: String, newId: String, newName: String) throws -> ModeManifest {
+        guard Self.validateModeId(newId) else {
+            throw ModeManagerError.invalidModeId(newId)
+        }
+        guard let source = mode(id: id) else {
+            throw ModeManagerError.modeNotFound(id)
+        }
+        let copy = ModeManifest(
+            id: newId,
+            name: newName,
+            description: source.description,
+            icon: source.icon,
+            accentColor: source.accentColor,
+            trigger: source.trigger,
+            sensors: source.sensors,
+            arbitration: source.arbitration,
+            hud: source.hud,
+            routing: source.routing,
+            tools: source.tools,
+            hooks: source.hooks
+        )
+        return try upsertMode(copy)
+    }
+
+    public func deleteMode(id: String) throws {
+        guard Self.validateModeId(id) else {
+            throw ModeManagerError.invalidModeId(id)
+        }
+        let yamlURL = modesDirectory.appendingPathComponent("\(id).yaml")
+        let ymlURL = modesDirectory.appendingPathComponent("\(id).yml")
+        if FileManager.default.fileExists(atPath: yamlURL.path) {
+            try FileManager.default.removeItem(at: yamlURL)
+        }
+        if FileManager.default.fileExists(atPath: ymlURL.path) {
+            try FileManager.default.removeItem(at: ymlURL)
+        }
+
+        let (sortedModes, nextActive) = lock.withLock { state -> ([ModeManifest], ModeManifest?) in
+            state.modes.removeValue(forKey: id)
+            let sorted = state.modes.values.sorted { $0.id < $1.id }
+            var changed: ModeManifest?
+            if state.activeModeId == id {
+                let fallback = state.modes["pilot"] ?? sorted.first
+                state.activeModeId = fallback?.id
+                changed = fallback
+            }
+            return (sorted, changed)
+        }
+
+        eventBus.publish(.modesReloaded(sortedModes))
+        if let nextActive {
+            eventBus.publish(.modeChanged(nextActive))
+            eventBus.publish(.screenshareVisibilityChanged(nextActive.hud.visibleInScreenshare))
+        }
     }
 
     private func writeAndReload(manifest: ModeManifest, yaml: String) throws -> ModeManifest {

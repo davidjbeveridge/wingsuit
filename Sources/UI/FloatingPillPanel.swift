@@ -105,6 +105,7 @@ public struct FloatingPillView: View {
     public let onSelectMode: (String) -> Void
     public let onSubmitCommand: (String) -> Void
     public let onCancelInput: () -> Void
+    public let onOpenSettings: () -> Void
 
     public var body: some View {
         let tokens = model.tokens
@@ -191,6 +192,16 @@ public struct FloatingPillView: View {
             .background(statusColor.opacity(0.15), in: Capsule())
             .overlay(Capsule().strokeBorder(statusColor.opacity(0.35), lineWidth: 0.75))
             .fixedSize()
+
+            Button(action: onOpenSettings) {
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color(wingsuitRGBA: tokens.colors.text.secondary, fallback: .gray))
+                    .frame(width: 24, height: 24)
+                    .background(Color.white.opacity(0.06), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Open Wingsuit Settings (Providers, Modes, MCP)")
         }
         .padding(.horizontal, 12)
         .frame(width: pillWidth, height: pillHeight)
@@ -241,17 +252,20 @@ public final class FloatingPillPanel: NSPanel {
     public let model: FloatingPillModel
     private let eventBus: EventBus
     private let modeManager: ModeManager
+    private let onOpenSettings: @MainActor () -> Void
     private var eventTask: Task<Void, Never>?
     private var isRestoringPosition = false
 
     public init(
         eventBus: EventBus,
         modeManager: ModeManager,
-        tokens: DesignTokens = .load()
+        tokens: DesignTokens = .load(),
+        onOpenSettings: @escaping @MainActor () -> Void = {}
     ) {
         self.model = FloatingPillModel(tokens: tokens)
         self.eventBus = eventBus
         self.modeManager = modeManager
+        self.onOpenSettings = onOpenSettings
 
         let initialFrame = NSRect(
             x: 0,
@@ -290,7 +304,8 @@ public final class FloatingPillPanel: NSPanel {
             },
             onCancelInput: { [weak self] in
                 self?.resignKeyFocus()
-            }
+            },
+            onOpenSettings: onOpenSettings
         )
         self.contentView = NSHostingView(rootView: rootView)
 

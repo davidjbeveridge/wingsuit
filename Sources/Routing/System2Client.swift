@@ -108,14 +108,17 @@ public enum System2Error: Error, LocalizedError, Sendable {
 
 /// Async planner & webhook adapter for OpenCode / Hermes (`http://127.0.0.1:4096`).
 public final class System2Client: @unchecked Sendable {
+    private let providerManager: ProviderManager?
     private let urlSession: URLSession
     private let openCodeStateURL: URL
 
     public init(
+        providerManager: ProviderManager? = nil,
         urlSession: URLSession = .shared,
         openCodeStateURL: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".local/state/opencode/service.json")
     ) {
+        self.providerManager = providerManager
         self.urlSession = urlSession
         self.openCodeStateURL = openCodeStateURL
     }
@@ -124,7 +127,17 @@ public final class System2Client: @unchecked Sendable {
         request payload: System2EscalationRequest,
         mode: ModeManifest
     ) async throws -> System2Response {
-        guard let endpointRaw = mode.routing.system2?.endpoint, !endpointRaw.isEmpty else {
+        let resolvedProfile: ProviderProfile?
+        if let providerId = mode.routing.system2?.providerId, let byId = providerManager?.profile(id: providerId) {
+            resolvedProfile = byId
+        } else if let endpoint = mode.routing.system2?.endpoint, let matched = providerManager?.matchProfile(byBaseURL: endpoint) {
+            resolvedProfile = matched
+        } else {
+            resolvedProfile = providerManager?.defaultProfile(for: .system2)
+        }
+
+        let endpointRaw = (mode.routing.system2?.endpoint.isEmpty == false ? mode.routing.system2?.endpoint : resolvedProfile?.baseURL) ?? ""
+        guard !endpointRaw.isEmpty else {
             throw System2Error.missingEndpoint
         }
         guard let url = URL(string: endpointRaw) else {
@@ -137,9 +150,13 @@ public final class System2Client: @unchecked Sendable {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 45.0
+        request.timeoutInterval = max(5.0, Double(resolvedProfile?.timeoutMs ?? 45_000) / 1000.0)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let auth = loadOpenCodeAuthHeader(for: url) {
+        if let resolvedProfile, let headers = providerManager?.authorizationHeaders(for: resolvedProfile.id), !headers.isEmpty {
+            for (header, value) in headers {
+                request.setValue(value, forHTTPHeaderField: header)
+            }
+        } else if let auth = loadOpenCodeAuthHeader(for: url) {
             request.setValue(auth, forHTTPHeaderField: "Authorization")
         }
         request.httpBody = body

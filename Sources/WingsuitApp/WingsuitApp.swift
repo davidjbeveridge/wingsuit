@@ -12,6 +12,16 @@ import WingsuitUI
 @main
 enum WingsuitMain {
     static func main() {
+        if CommandLine.arguments.contains("--mcp") {
+            let semaphore = DispatchSemaphore(value: 0)
+            Task.detached(priority: .userInitiated) {
+                await MCPStdioBridge.run()
+                semaphore.signal()
+            }
+            semaphore.wait()
+            return
+        }
+
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
@@ -28,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let tokens = DesignTokens.load()
 
     private lazy var modeManager = ModeManager(eventBus: eventBus)
+    private lazy var providerManager = ProviderManager()
     private lazy var semanticMapEngine = SemanticMapEngine(eventBus: eventBus)
     private lazy var screenStream = ScreenStream(eventBus: eventBus)
     private lazy var hexAudioBridge = HexAudioBridge(eventBus: eventBus, stateStore: stateStore)
@@ -45,20 +56,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var system1Router = System1Router(
         eventBus: eventBus,
         stateStore: stateStore,
-        toolRegistry: toolRegistry
+        toolRegistry: toolRegistry,
+        providerManager: providerManager
     )
-    private lazy var system2Client = System2Client()
+    private lazy var system2Client = System2Client(providerManager: providerManager)
+    private lazy var mcpServer = MCPServer(
+        modeManager: modeManager,
+        eventBus: eventBus,
+        stateStore: stateStore,
+        semanticMapEngine: semanticMapEngine,
+        toolRegistry: toolRegistry,
+        actionExecutor: actionExecutor
+    )
+    private lazy var mcpInstaller = MCPAgentInstaller()
     private lazy var extensionServer = ExtensionServer(
         modeManager: modeManager,
         eventBus: eventBus,
         stateStore: stateStore,
         semanticMapEngine: semanticMapEngine,
-        toolRegistry: toolRegistry
+        toolRegistry: toolRegistry,
+        mcpServer: mcpServer
     )
 
     private var statusBarController: StatusBarController?
     private var floatingPillPanel: FloatingPillPanel?
     private var spatialOverlayWindow: SpatialOverlayWindow?
+    private var settingsWindowController: SettingsWindowController?
     private var localKeyMonitor: Any?
     private var orchestratorTask: Task<Void, Never>?
 
@@ -71,7 +94,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = try? modeManager.loadModes()
         modeManager.startWatching()
 
-        let pill = FloatingPillPanel(eventBus: eventBus, modeManager: modeManager, tokens: tokens)
+        let pill = FloatingPillPanel(
+            eventBus: eventBus,
+            modeManager: modeManager,
+            tokens: tokens,
+            onOpenSettings: { [weak self] in
+                self?.openSettings(tab: .providers)
+            }
+        )
         let overlay = SpatialOverlayWindow(eventBus: eventBus, tokens: tokens)
         self.floatingPillPanel = pill
         self.spatialOverlayWindow = overlay
@@ -84,6 +114,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onToggleScreenshareVisibility: { [weak self] in
                 self?.toggleScreensharePrivacy()
+            },
+            onOpenSettings: { [weak self] tab in
+                self?.openSettings(tab: tab)
             }
         )
 
@@ -152,6 +185,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
+    private func openSettings(tab: SettingsTab) {
+        if settingsWindowController == nil {
+            settingsWindowController = SettingsWindowController(
+                providerManager: providerManager,
+                modeManager: modeManager,
+                mcpInstaller: mcpInstaller
+            )
+        }
+        settingsWindowController?.show(tab: tab)
+    }
+
     private func toggleScreensharePrivacy() {
         let current = screenshareVisibleOverride ?? (modeManager.activeMode()?.hud.visibleInScreenshare ?? false)
         let next = !current
@@ -170,6 +214,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             if event.keyCode == UInt16(kVK_ANSI_D) && flags == [.command] {
                 self.eventBus.publish(.toggleInputFocusRequested)
+                return nil
+            }
+            if event.keyCode == UInt16(kVK_ANSI_Comma) && flags == [.command] {
+                self.openSettings(tab: .providers)
                 return nil
             }
             if event.keyCode == UInt16(kVK_ANSI_A) && flags == [.control, .shift] {
