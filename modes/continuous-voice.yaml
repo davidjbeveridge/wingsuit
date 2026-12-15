@@ -1,0 +1,56 @@
+id: continuous-voice
+name: "Hands-Free Voice"
+description: "Continuous interruptible voice copilot with hardware-AEC barge-in and spoken talk-back."
+icon: "mic.fill"
+accent_color: "#38BDF8"
+
+trigger:
+  type: continuous_with_wake_or_hotkey
+  hotkey: "ctrl+shift+v"
+  toggle_input_hotkey: "cmd+d"
+  abort_hotkey: "double_esc"
+  wake_phrases: ["wingsuit", "hey wingsuit"]
+
+sensors:
+  audio:
+    sources: ["mic"]
+    provider: "hex_stream_or_apple_speech"
+  vision:
+    mode: "on_demand"
+    ax_tree:
+      enabled: true
+      max_depth: 10
+
+arbitration:
+  shared_cursor:
+    enabled: true
+    yield_on_mouse_move: true
+    yield_on_mouse_click: true
+    yield_on_key_down: true
+    resume_idle_debounce_ms: 1500
+    cursor_speed_px_per_sec: 1800
+
+hud:
+  visible_in_screenshare: false
+  pill_style: "expanded_hybrid"
+  render_targets: ["floating_pill", "spatial_overlay"]
+
+routing:
+  system1:
+    provider: "openai_compatible"
+    base_url: "http://127.0.0.1:8000/v1"
+    model: "qwen2.5-3b-instruct-4bit"
+    timeout_ms: 400
+  system2:
+    provider: "opencode_or_hermes"
+    endpoint: "http://127.0.0.1:4096/session/voice/message"
+
+tools:
+  - "ui.click"
+  - "ui.hover"
+  - "ui.type_text"
+  - "app.focus"
+  - "hud.highlight_node"
+  - "hud.render_card"
+  - "hud.clear"
+  - "modes.upsert"

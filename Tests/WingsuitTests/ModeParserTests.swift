@@ -18,7 +18,14 @@ struct ModeParserTests {
         let manager = ModeManager(modesDirectory: modesDir, eventBus: bus)
 
         let loaded = try manager.loadModes()
-        #expect(loaded.map(\.id) == ["annotation-pipe", "hex-coach", "pilot"])
+        #expect(loaded.map(\.id) == ["annotation-pipe", "auto", "continuous-voice", "hex-coach", "pilot"])
+
+        let autoMode = try #require(manager.mode(id: "auto"))
+        #expect(autoMode.trigger.type == .hybridVadOrDelimiter)
+        #expect(autoMode.hud.visibleInScreenshare == false)
+
+        let continuousVoice = try #require(manager.mode(id: "continuous-voice"))
+        #expect(continuousVoice.trigger.type == .continuousWithWakeOrHotkey)
 
         let pilot = try #require(manager.mode(id: "pilot"))
         #expect(pilot.trigger.type == .hybridVadOrDelimiter)

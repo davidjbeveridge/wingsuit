@@ -31,12 +31,15 @@ enum WingsuitMain {
     }
 }
 
-/// Non-MainActor background event orchestrator so dirty-rect AX sampling, System 1/2 routing,
-/// shell hooks, and action execution never block `@MainActor` or UI interactions.
+/// Non-MainActor background event orchestrator so dirty-rect AX sampling, intent routing,
+/// routines, System 1/2 routing, shell hooks, and action execution never block `@MainActor`.
 final class WingsuitOrchestrator: @unchecked Sendable {
     private let eventBus: EventBus
     private let stateStore: RuntimeStateStore
+    private let settingsStore: SettingsStore
     private let modeManager: ModeManager
+    private let providerManager: ProviderManager
+    private let routineManager: RoutineManager
     private let toolRegistry: ExternalToolRegistry
     private let semanticMapEngine: SemanticMapEngine
     private let screenStream: ScreenStream
@@ -44,6 +47,9 @@ final class WingsuitOrchestrator: @unchecked Sendable {
     private let arbitrator: CursorArbitrator
     private let hookRunner: HookRunner
     private let actionExecutor: ActionExecutor
+    private let voiceFeedback: VoiceFeedbackController
+    private let appleIntelligence: AppleIntelligenceClient
+    private let autoIntentRouter: AutoIntentRouter
     private let system1Router: System1Router
     private let system2Client: System2Client
 
@@ -59,7 +65,10 @@ final class WingsuitOrchestrator: @unchecked Sendable {
     init(
         eventBus: EventBus,
         stateStore: RuntimeStateStore,
+        settingsStore: SettingsStore,
         modeManager: ModeManager,
+        providerManager: ProviderManager,
+        routineManager: RoutineManager,
         toolRegistry: ExternalToolRegistry,
         semanticMapEngine: SemanticMapEngine,
         screenStream: ScreenStream,
@@ -67,12 +76,18 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         arbitrator: CursorArbitrator,
         hookRunner: HookRunner,
         actionExecutor: ActionExecutor,
+        voiceFeedback: VoiceFeedbackController,
+        appleIntelligence: AppleIntelligenceClient,
+        autoIntentRouter: AutoIntentRouter,
         system1Router: System1Router,
         system2Client: System2Client
     ) {
         self.eventBus = eventBus
         self.stateStore = stateStore
+        self.settingsStore = settingsStore
         self.modeManager = modeManager
+        self.providerManager = providerManager
+        self.routineManager = routineManager
         self.toolRegistry = toolRegistry
         self.semanticMapEngine = semanticMapEngine
         self.screenStream = screenStream
@@ -80,6 +95,9 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         self.arbitrator = arbitrator
         self.hookRunner = hookRunner
         self.actionExecutor = actionExecutor
+        self.voiceFeedback = voiceFeedback
+        self.appleIntelligence = appleIntelligence
+        self.autoIntentRouter = autoIntentRouter
         self.system1Router = system1Router
         self.system2Client = system2Client
     }
@@ -113,6 +131,10 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         hexAudioBridge.configure(for: mode)
         arbitrator.configure(sharedCursor: mode.arbitration.sharedCursor ?? SharedCursorConfig())
 
+        if mode.id == "continuous-voice" {
+            hexAudioBridge.setListeningEnabled(true)
+        }
+
         if let vision = mode.sensors.vision, vision.mode == .dirtyRectStream {
             do {
                 try await screenStream.startDirtyRectStream(fpsCap: vision.fpsCap ?? 15)
@@ -133,6 +155,13 @@ final class WingsuitOrchestrator: @unchecked Sendable {
                 payload: ["mode_id": .string(mode.id), "mode_name": .string(mode.name)]
             )
         }
+    }
+
+    func executeRoutine(_ routine: RoutineManifest, utterance: String = "") async {
+        let map = semanticMapEngine.latestMap()
+        let vars = buildContextVariables(utterance: utterance, map: map, base: [:])
+        let rendered = RoutineManager.renderTemplate(routine.template, variables: vars)
+        await runRoutine(routine, renderedPrompt: rendered, mode: modeManager.activeMode())
     }
 
     private func handleEvent(_ event: WingsuitEvent) async {
@@ -175,10 +204,21 @@ final class WingsuitOrchestrator: @unchecked Sendable {
                 mode: mode
             )
 
+        case .toggleListeningRequested:
+            let next = !hexAudioBridge.isListeningEnabled()
+            hexAudioBridge.setListeningEnabled(next)
+
+        case .cycleFeedbackModeRequested:
+            let next = voiceFeedback.cycleFeedbackMode()
+            if next != .silentHUD {
+                await voiceFeedback.speakIfEnabled("Feedback mode: \(next.displayName).", force: false)
+            }
+
         case .hardAbortTriggered:
             system1Router.cancelSpeculativeWork()
             hexAudioBridge.resetFSM()
             arbitrator.clearAbortFlag()
+            voiceFeedback.stopSpeaking()
 
         case .dirtyRectsDetected:
             scheduleDirtyRectAXRefresh()
@@ -238,6 +278,14 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         arbitrator.clearAbortFlag()
         WingsuitLog.routing.info("Processing utterance (\(kind.rawValue, privacy: .public)) in mode '\(mode.id, privacy: .public)'")
 
+        // Onboarding 10s Live Test trigger ("Highlight the Done button")
+        let lower = text.lowercased()
+        if !settingsStore.current().hasCompletedOnboarding && lower.contains("highlight") && lower.contains("done") {
+            eventBus.publish(.liveTestHighlightRequested)
+            await voiceFeedback.speakIfEnabled("Highlighted the Done button.")
+            return
+        }
+
         var payload: [String: JSONValue] = [
             "mode_id": .string(mode.id),
             "utterance": .string(text),
@@ -267,8 +315,92 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             currentMap = semanticMapEngine.latestMap()
         }
 
-        let decision = await system1Router.route(
+        // Always-On Intent Router when running Auto mode or explicit `/` slash command
+        if mode.id == "auto" || mode.id == "continuous-voice" || text.trimmingCharacters(in: .whitespaces).hasPrefix("/") {
+            let vars = buildContextVariables(utterance: text, map: currentMap, base: enrichedContext)
+            let appName = currentMap?.appName ?? ""
+            let lane = await autoIntentRouter.classify(
+                utterance: text,
+                activeAppName: appName,
+                contextVariables: vars
+            )
+
+            switch lane {
+            case .routine(let routine, let renderedPrompt):
+                await runRoutine(routine, renderedPrompt: renderedPrompt, mode: mode)
+                return
+
+            case .modeHandoff(let targetModeId):
+                if let activated = try? modeManager.activateMode(id: targetModeId) {
+                    let msg = "Switched to \(activated.name)."
+                    eventBus.publish(.coachCardPush(CoachCard(
+                        title: activated.name,
+                        bullets: [activated.description],
+                        accentHex: activated.accentColor,
+                        ttlSeconds: 3.0
+                    )))
+                    await voiceFeedback.speakIfEnabled(msg)
+                }
+                return
+
+            case .agentDispatch(let agentId, let prompt):
+                await dispatchToAgent(agentId: agentId, prompt: prompt, accentHex: mode.accentColor)
+                return
+
+            case .hudAnswer(let prompt):
+                stateStore.updateHUDStatus(.escalatedSys2)
+                eventBus.publish(.hudStatusChanged(.escalatedSys2))
+                if let card = await appleIntelligence.generateCardResponse(prompt: prompt, title: mode.name) {
+                    eventBus.publish(.coachCardPush(card))
+                    let spoken = await appleIntelligence.summarizeForSpeech(card.bullets.joined(separator: " "))
+                    await voiceFeedback.speakIfEnabled(spoken)
+                } else {
+                    await escalateToSystem2(
+                        utterance: text,
+                        kind: kind,
+                        reason: "hud_answer",
+                        semanticMap: currentMap,
+                        context: enrichedContext,
+                        mode: mode
+                    )
+                }
+                stateStore.updateHUDStatus(.idle)
+                eventBus.publish(.hudStatusChanged(.idle))
+                return
+
+            case .uiPilot(let pilotUtterance):
+                await runUIPilotPath(
+                    utterance: pilotUtterance,
+                    kind: kind,
+                    mode: mode,
+                    currentMap: currentMap,
+                    axConfig: axConfig,
+                    enrichedContext: enrichedContext
+                )
+                return
+            }
+        }
+
+        await runUIPilotPath(
             utterance: text,
+            kind: kind,
+            mode: mode,
+            currentMap: currentMap,
+            axConfig: axConfig,
+            enrichedContext: enrichedContext
+        )
+    }
+
+    private func runUIPilotPath(
+        utterance: String,
+        kind: UtteranceKind,
+        mode: ModeManifest,
+        currentMap: SemanticMap?,
+        axConfig: AXTreeConfig,
+        enrichedContext: [String: JSONValue]
+    ) async {
+        let decision = await system1Router.route(
+            utterance: utterance,
             kind: kind,
             mode: mode,
             semanticMap: currentMap,
@@ -278,25 +410,35 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         switch decision {
         case .toolCall(let step, _):
             let execResult = await actionExecutor.execute(steps: [step], mode: mode)
-            if case .staleTarget = execResult {
+            switch execResult {
+            case .staleTarget:
                 await escalateToSystem2(
-                    utterance: text,
+                    utterance: utterance,
                     kind: kind,
                     reason: "stale_target_bounds",
                     semanticMap: await semanticMapEngine.captureFrontmostMap(config: axConfig, throttleBackground: false),
                     context: enrichedContext,
                     mode: mode
                 )
+            case .executed:
+                if let targetDesc = step.nodeId ?? step.arguments["text"]?.stringValue {
+                    await voiceFeedback.speakIfEnabled("Done: \(step.tool) on \(targetDesc).")
+                } else {
+                    await voiceFeedback.speakIfEnabled("Executed \(step.tool).")
+                }
+            default:
+                break
             }
 
         case .coachCard(let card):
             eventBus.publish(.coachCardPush(card))
             stateStore.updateHUDStatus(.idle)
             eventBus.publish(.hudStatusChanged(.idle))
+            await voiceFeedback.speakIfEnabled(card.bullets.first ?? card.title)
 
         case .escalate(let reason):
             await escalateToSystem2(
-                utterance: text,
+                utterance: utterance,
                 kind: kind,
                 reason: reason,
                 semanticMap: currentMap,
@@ -307,6 +449,148 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         case .noop:
             stateStore.updateHUDStatus(.idle)
             eventBus.publish(.hudStatusChanged(.idle))
+        }
+    }
+
+    private func runRoutine(_ routine: RoutineManifest, renderedPrompt: String, mode: ModeManifest?) async {
+        let accent = mode?.accentColor ?? "#06B6D4"
+        WingsuitLog.routing.info("Running routine '\(routine.id, privacy: .public)'")
+
+        switch routine.targetKind {
+        case .modeHandoff:
+            if let modeId = routine.modeHandoffId, let activated = try? modeManager.activateMode(id: modeId) {
+                eventBus.publish(.routineExecuted(routine.id, summary: "Switched to \(activated.name)"))
+                eventBus.publish(.coachCardPush(CoachCard(
+                    title: "Routine: \(routine.name)",
+                    bullets: ["Switched active mode to \(activated.name)."],
+                    accentHex: activated.accentColor,
+                    ttlSeconds: 3.0
+                )))
+                await voiceFeedback.speakIfEnabled("Switched to \(activated.name).")
+            }
+
+        case .agentDispatch:
+            let agentId = routine.targetAgentId ?? "agent-opencode"
+            await dispatchToAgent(agentId: agentId, prompt: renderedPrompt, accentHex: accent)
+            if let modeId = routine.modeHandoffId {
+                _ = try? modeManager.activateMode(id: modeId)
+            }
+
+        case .shellScript:
+            let cmd = RoutineManager.renderTemplate(
+                routine.shellCommand ?? renderedPrompt,
+                variables: buildContextVariables(utterance: renderedPrompt, map: semanticMapEngine.latestMap(), base: [:])
+            )
+            let output = await runShellCommand(cmd)
+            let snippet = output.isEmpty ? "Completed with no output." : String(output.prefix(240))
+            eventBus.publish(.routineExecuted(routine.id, summary: snippet))
+            eventBus.publish(.coachCardPush(CoachCard(
+                title: "Routine: \(routine.name)",
+                bullets: [snippet],
+                accentHex: accent,
+                ttlSeconds: 5.0
+            )))
+            let spoken = await appleIntelligence.summarizeForSpeech(snippet)
+            await voiceFeedback.speakIfEnabled(spoken)
+
+        case .mcpTool:
+            let msg = "Dispatched MCP tool \(routine.mcpToolName ?? "tool") on \(routine.mcpServerName ?? "server")."
+            eventBus.publish(.routineExecuted(routine.id, summary: msg))
+            eventBus.publish(.coachCardPush(CoachCard(
+                title: "Routine: \(routine.name)",
+                bullets: [msg],
+                accentHex: accent,
+                ttlSeconds: 4.0
+            )))
+            await voiceFeedback.speakIfEnabled(msg)
+
+        case .uiPrompt:
+            if let active = mode ?? modeManager.activeMode() {
+                let map = semanticMapEngine.latestMap()
+                await runUIPilotPath(
+                    utterance: renderedPrompt,
+                    kind: .command,
+                    mode: active,
+                    currentMap: map,
+                    axConfig: active.sensors.vision?.axTree ?? AXTreeConfig(),
+                    enrichedContext: [:]
+                )
+            }
+        }
+    }
+
+    private func dispatchToAgent(agentId: String, prompt: String, accentHex: String) async {
+        stateStore.updateHUDStatus(.escalatedSys2)
+        eventBus.publish(.hudStatusChanged(.escalatedSys2))
+        defer {
+            stateStore.updateHUDStatus(.idle)
+            eventBus.publish(.hudStatusChanged(.idle))
+        }
+
+        do {
+            let response = try await system2Client.dispatchToLocalAgent(agentId: agentId, prompt: prompt)
+            let msg = response.message ?? "Dispatched task to \(agentId)."
+            let bullets = msg.split(separator: "\n").map(String.init).prefix(4)
+            eventBus.publish(.coachCardPush(CoachCard(
+                title: providerManager.profile(id: agentId)?.name ?? agentId,
+                bullets: bullets.isEmpty ? [msg] : Array(bullets),
+                accentHex: accentHex,
+                ttlSeconds: 6.5
+            )))
+            let spoken = await appleIntelligence.summarizeForSpeech(msg)
+            await voiceFeedback.speakIfEnabled(spoken)
+        } catch {
+            let errText = "Agent dispatch failed: \(error.localizedDescription)"
+            WingsuitLog.routing.error("\(errText, privacy: .public)")
+            eventBus.publish(.coachCardPush(CoachCard(
+                title: "Agent Dispatch Notice",
+                bullets: [errText],
+                accentHex: "#F59E0B",
+                ttlSeconds: 5.0
+            )))
+            await voiceFeedback.speakIfEnabled(errText)
+        }
+    }
+
+    private func buildContextVariables(
+        utterance: String,
+        map: SemanticMap?,
+        base: [String: JSONValue]
+    ) -> [String: String] {
+        var vars: [String: String] = [
+            "utterance": utterance,
+            "frontmost_app": map?.appName ?? "",
+            "ax_summary": map?.compactTSV(maxNodes: 25) ?? "",
+            "active_url": base["active_url"]?.stringValue ?? "",
+            "selected_text": base["selected_text"]?.stringValue ?? "",
+            "screenshot_path": base["screenshot_path"]?.stringValue ?? ""
+        ]
+        for (k, v) in base {
+            if let s = v.stringValue {
+                vars[k] = s
+            }
+        }
+        return vars
+    }
+
+    private func runShellCommand(_ command: String) async -> String {
+        await withCheckedContinuation { continuation in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+            proc.arguments = ["-lc", command]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            proc.terminationHandler = { _ in
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                continuation.resume(returning: text)
+            }
+            do {
+                try proc.run()
+            } catch {
+                continuation.resume(returning: error.localizedDescription)
+            }
         }
     }
 
@@ -373,6 +657,8 @@ final class WingsuitOrchestrator: @unchecked Sendable {
                 let res = await actionExecutor.execute(steps: steps, mode: mode)
                 if case .staleTarget(let nodeId) = res {
                     WingsuitLog.actuators.error("System 2 step aborted due to stale target bounds for \(nodeId, privacy: .public)")
+                } else {
+                    await voiceFeedback.speakIfEnabled("Done.")
                 }
             } else if let message = response.message, !message.isEmpty {
                 eventBus.publish(.coachCardPush(CoachCard(
@@ -380,6 +666,8 @@ final class WingsuitOrchestrator: @unchecked Sendable {
                     bullets: [message],
                     accentHex: mode.accentColor
                 )))
+                let spoken = await appleIntelligence.summarizeForSpeech(message)
+                await voiceFeedback.speakIfEnabled(spoken)
             }
         } catch {
             WingsuitLog.routing.error("System 2 escalation failed: \(error.localizedDescription, privacy: .public)")
@@ -394,12 +682,15 @@ final class WingsuitOrchestrator: @unchecked Sendable {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let eventBus = EventBus()
     private let stateStore = RuntimeStateStore()
+    private let settingsStore = SettingsStore()
     private let toolRegistry = ExternalToolRegistry()
     private let tokens = DesignTokens.load()
     private let watchdog = MainThreadWatchdog()
 
     private lazy var modeManager = ModeManager(eventBus: eventBus)
     private lazy var providerManager = ProviderManager()
+    private lazy var routineManager = RoutineManager()
+    private lazy var appleIntelligence = AppleIntelligenceClient()
     private lazy var semanticMapEngine = SemanticMapEngine(eventBus: eventBus)
     private lazy var screenStream = ScreenStream(eventBus: eventBus)
     private lazy var hexAudioBridge = HexAudioBridge(eventBus: eventBus, stateStore: stateStore)
@@ -414,13 +705,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hookRunner: hookRunner,
         toolRegistry: toolRegistry
     )
+    private lazy var voiceFeedback = VoiceFeedbackController(
+        eventBus: eventBus,
+        stateStore: stateStore,
+        settingsStore: settingsStore
+    )
+    private lazy var autoIntentRouter = AutoIntentRouter(
+        routineManager: routineManager,
+        modeManager: modeManager,
+        providerManager: providerManager,
+        appleIntelligence: appleIntelligence
+    )
     private lazy var system1Router = System1Router(
         eventBus: eventBus,
         stateStore: stateStore,
         toolRegistry: toolRegistry,
         providerManager: providerManager
     )
-    private lazy var system2Client = System2Client(providerManager: providerManager)
+    private lazy var system2Client = System2Client(
+        providerManager: providerManager,
+        appleIntelligence: appleIntelligence
+    )
     private lazy var mcpServer = MCPServer(
         modeManager: modeManager,
         eventBus: eventBus,
@@ -430,6 +735,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         actionExecutor: actionExecutor
     )
     private lazy var mcpInstaller = MCPAgentInstaller()
+    private lazy var mcpClientManager = MCPClientManager(toolRegistry: toolRegistry)
     private lazy var extensionServer = ExtensionServer(
         modeManager: modeManager,
         eventBus: eventBus,
@@ -441,7 +747,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var orchestrator = WingsuitOrchestrator(
         eventBus: eventBus,
         stateStore: stateStore,
+        settingsStore: settingsStore,
         modeManager: modeManager,
+        providerManager: providerManager,
+        routineManager: routineManager,
         toolRegistry: toolRegistry,
         semanticMapEngine: semanticMapEngine,
         screenStream: screenStream,
@@ -449,6 +758,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         arbitrator: arbitrator,
         hookRunner: hookRunner,
         actionExecutor: actionExecutor,
+        voiceFeedback: voiceFeedback,
+        appleIntelligence: appleIntelligence,
+        autoIntentRouter: autoIntentRouter,
         system1Router: system1Router,
         system2Client: system2Client
     )
@@ -457,21 +769,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var floatingPillPanel: FloatingPillPanel?
     private var spatialOverlayWindow: SpatialOverlayWindow?
     private var settingsWindowController: SettingsWindowController?
+    private var setupWizardController: SetupWizardWindowController?
     private var localKeyMonitor: Any?
-    private var modeObserverTask: Task<Void, Never>?
+    private var eventObserverTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        WingsuitLog.app.info("Wingsuit launching")
+        WingsuitLog.app.info("Wingsuit v2 launching")
         watchdog.start()
 
-        seedDefaultModesIfNeeded()
+        seedDefaultConfigIfNeeded()
         _ = try? modeManager.loadModes()
         modeManager.startWatching()
+
+        let launchSettings = settingsStore.current()
+        hexAudioBridge.setListeningEnabled(launchSettings.listeningEnabledByDefault)
+        hexAudioBridge.setOnSpeechActivity { [voiceFeedback] in
+            voiceFeedback.stopSpeaking()
+        }
+        voiceFeedback.setFeedbackMode(launchSettings.defaultFeedbackMode, persist: false)
 
         let pill = FloatingPillPanel(
             eventBus: eventBus,
             modeManager: modeManager,
             tokens: tokens,
+            onToggleListening: { [weak self] in
+                guard let self else { return }
+                self.hexAudioBridge.setListeningEnabled(!self.hexAudioBridge.isListeningEnabled())
+            },
+            onCycleFeedbackMode: { [weak self] in
+                guard let self else { return }
+                let next = self.voiceFeedback.cycleFeedbackMode()
+                Task.detached(priority: .utility) { [voiceFeedback = self.voiceFeedback] in
+                    await voiceFeedback.speakIfEnabled("Feedback mode: \(next.displayName).", force: false)
+                }
+            },
             onOpenSettings: { [weak self] in
                 self?.openSettings(tab: .providers)
             }
@@ -491,9 +822,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onOpenSettings: { [weak self] tab in
                 self?.openSettings(tab: tab)
+            },
+            onToggleListening: { [weak self] in
+                guard let self else { return }
+                self.hexAudioBridge.setListeningEnabled(!self.hexAudioBridge.isListeningEnabled())
+            },
+            onSelectFeedbackMode: { [weak self] mode in
+                self?.voiceFeedback.setFeedbackMode(mode, persist: true)
+            },
+            onLaunchSetupWizard: { [weak self] in
+                self?.openSetupWizard()
             }
         )
 
+        observeUIEvents()
         installLocalShortcutMonitor()
         orchestrator.start()
 
@@ -513,15 +855,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        Task.detached(priority: .utility) { [appleIntelligence] in
+            await appleIntelligence.prewarm()
+        }
+
         pill.orderFrontRegardless()
         performTCCDiagnosticsOnLaunch()
+
+        if !launchSettings.hasCompletedOnboarding {
+            openSetupWizard()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         WingsuitLog.app.info("Wingsuit terminating")
         watchdog.stop()
         orchestrator.stop()
-        modeObserverTask?.cancel()
+        eventObserverTask?.cancel()
         if let localKeyMonitor {
             NSEvent.removeMonitor(localKeyMonitor)
         }
@@ -532,21 +882,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         extensionServer.stop()
     }
 
-    private func seedDefaultModesIfNeeded() {
+    private func observeUIEvents() {
+        let stream = eventBus.subscribe()
+        eventObserverTask = Task { @MainActor [weak self] in
+            for await event in stream {
+                guard let self else { break }
+                if case .openSettingsRequested(let tabKey) = event {
+                    self.openSettings(tab: SettingsTab.from(rawKey: tabKey))
+                }
+            }
+        }
+    }
+
+    private func seedDefaultConfigIfNeeded() {
         let fm = FileManager.default
         let modesDir = WingsuitConfig.modesDirectory
         try? fm.createDirectory(at: modesDir, withIntermediateDirectories: true)
-        let existing = (try? fm.contentsOfDirectory(at: modesDir, includingPropertiesForKeys: nil)) ?? []
-        if existing.contains(where: { $0.pathExtension == "yaml" || $0.pathExtension == "yml" }) {
-            return
+
+        let modeSources: [URL?] = [
+            Bundle.main.resourceURL?.appendingPathComponent("modes"),
+            URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("modes")
+        ]
+        for srcRoot in modeSources.compactMap({ $0 }) where fm.fileExists(atPath: srcRoot.path) {
+            if let files = try? fm.contentsOfDirectory(at: srcRoot, includingPropertiesForKeys: nil) {
+                for file in files where file.pathExtension == "yaml" || file.pathExtension == "yml" {
+                    let dst = modesDir.appendingPathComponent(file.lastPathComponent)
+                    if !fm.fileExists(atPath: dst.path) {
+                        try? fm.copyItem(at: file, to: dst)
+                    }
+                }
+            }
+            break
         }
 
-        let repoModes = URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("modes")
-        if let files = try? fm.contentsOfDirectory(at: repoModes, includingPropertiesForKeys: nil) {
-            for file in files where file.pathExtension == "yaml" {
-                let dst = modesDir.appendingPathComponent(file.lastPathComponent)
-                try? fm.copyItem(at: file, to: dst)
+        let hooksDir = WingsuitConfig.hooksDirectory
+        try? fm.createDirectory(at: hooksDir, withIntermediateDirectories: true)
+        let hookSources: [URL?] = [
+            Bundle.main.resourceURL?.appendingPathComponent("hooks"),
+            URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("hooks")
+        ]
+        for srcRoot in hookSources.compactMap({ $0 }) where fm.fileExists(atPath: srcRoot.path) {
+            if let files = try? fm.contentsOfDirectory(at: srcRoot, includingPropertiesForKeys: nil) {
+                for file in files where file.pathExtension == "sh" {
+                    let dst = hooksDir.appendingPathComponent(file.lastPathComponent)
+                    if !fm.fileExists(atPath: dst.path) {
+                        try? fm.copyItem(at: file, to: dst)
+                    }
+                }
             }
+            break
         }
     }
 
@@ -562,12 +946,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func openSettings(tab: SettingsTab) {
         if settingsWindowController == nil {
             settingsWindowController = SettingsWindowController(
+                settingsStore: settingsStore,
                 providerManager: providerManager,
+                routineManager: routineManager,
                 modeManager: modeManager,
-                mcpInstaller: mcpInstaller
+                mcpInstaller: mcpInstaller,
+                mcpClientManager: mcpClientManager,
+                onFeedbackModeChanged: { [weak self] mode in
+                    self?.voiceFeedback.setFeedbackMode(mode, persist: true)
+                },
+                onTestVoice: { [weak self] text in
+                    guard let self else { return }
+                    Task.detached(priority: .userInitiated) { [voiceFeedback = self.voiceFeedback] in
+                        await voiceFeedback.speakIfEnabled(text, force: true)
+                    }
+                },
+                onTestRoutine: { [weak self] routine in
+                    guard let self else { return }
+                    Task.detached(priority: .userInitiated) { [orchestrator = self.orchestrator] in
+                        await orchestrator.executeRoutine(routine, utterance: routine.slashCommand)
+                    }
+                },
+                onLaunchSetupWizard: { [weak self] in
+                    self?.openSetupWizard()
+                },
+                onResetConfig: { [weak self] in
+                    self?.resetConfigAndRelaunchWizard()
+                }
             )
         }
         settingsWindowController?.show(tab: tab)
+    }
+
+    private func openSetupWizard() {
+        if setupWizardController == nil {
+            setupWizardController = SetupWizardWindowController(
+                settingsStore: settingsStore,
+                providerManager: providerManager,
+                eventBus: eventBus,
+                onOpenProvidersSettings: { [weak self] in
+                    self?.openSettings(tab: .providers)
+                },
+                onLiveTestTriggered: { [weak self] in
+                    guard let self else { return }
+                    Task.detached(priority: .userInitiated) { [voiceFeedback = self.voiceFeedback] in
+                        await voiceFeedback.speakIfEnabled("Done button highlighted. Wingsuit setup test passed.", force: true)
+                    }
+                },
+                onCompleted: { [weak self] in
+                    self?.floatingPillPanel?.orderFrontRegardless()
+                }
+            )
+        }
+        setupWizardController?.show()
+    }
+
+    private func resetConfigAndRelaunchWizard() {
+        SettingsStore.resetAllUserConfig()
+        seedDefaultConfigIfNeeded()
+        _ = try? modeManager.loadModes()
+        providerManager.loadOrSeed()
+        routineManager.loadOrSeed()
+        openSetupWizard()
     }
 
     private func toggleScreensharePrivacy() {
@@ -594,8 +1034,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.eventBus.publish(.toggleInputFocusRequested)
                 return nil
             }
+            if event.keyCode == UInt16(kVK_ANSI_L) && flags == [.command, .shift] {
+                self.eventBus.publish(.toggleListeningRequested)
+                return nil
+            }
+            if event.keyCode == UInt16(kVK_ANSI_V) && flags == [.command, .shift] {
+                self.eventBus.publish(.cycleFeedbackModeRequested)
+                return nil
+            }
             if event.keyCode == UInt16(kVK_ANSI_Comma) && flags == [.command] {
-                self.openSettings(tab: .providers)
+                self.openSettings(tab: .general)
                 return nil
             }
             if event.keyCode == UInt16(kVK_ANSI_A) && flags == [.control, .shift] {

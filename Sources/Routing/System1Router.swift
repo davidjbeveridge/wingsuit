@@ -1,6 +1,7 @@
 import Foundation
 import os
 import WingsuitCore
+import WingsuitSensors
 
 public enum System1Decision: Sendable, Equatable {
     case toolCall(ActionStep, confidence: Double)
@@ -19,12 +20,14 @@ private struct ChatCompletionRequest: Encodable {
     let messages: [Message]
     let temperature: Double
     let maxTokens: Int
+    let responseFormat: JSONValue?
 
     enum CodingKeys: String, CodingKey {
         case model
         case messages
         case temperature
         case maxTokens = "max_tokens"
+        case responseFormat = "response_format"
     }
 }
 
@@ -60,8 +63,10 @@ private struct System1ModelPayload: Decodable {
     }
 }
 
-/// Fast local System 1 reflex router talking to an OpenAI-compatible MLX endpoint (`127.0.0.1:8000/v1`)
-/// with `250ms` speculative partial-transcript execution for non-destructive tools.
+/// Fast local System 1 reflex router with pruned AX compact TSV serialization,
+/// `response_format` JSON schema enforcement, and a Two-Phase Speculative Gate:
+/// Phase A (partial): deterministic fuzzy score (`>0.80` zero-latency highlight, `0.45...0.80` MLX);
+/// Phase B (commit): full action execution or System 2 escalation.
 public final class System1Router: @unchecked Sendable {
     private let eventBus: EventBus
     private let stateStore: RuntimeStateStore
@@ -93,7 +98,7 @@ public final class System1Router: @unchecked Sendable {
         task?.cancel()
     }
 
-    /// Debounces partial transcript hypotheses (`250ms` by default) and triggers speculative non-destructive tools.
+    /// Phase A: 250ms debounced speculative tracking over pruned AX nodes.
     public func handlePartialTranscript(
         text: String,
         mode: ModeManifest,
@@ -116,6 +121,32 @@ public final class System1Router: @unchecked Sendable {
             }
             guard let self, !Task.isCancelled else { return }
 
+            // Phase A step 1: 0ms deterministic fuzzy match against pruned AX node titles
+            if let fuzzy = self.fuzzyMatchNode(utterance: text, semanticMap: semanticMap) {
+                let tool = spec.allowedSpeculativeTools.contains("hud.highlight_node")
+                    ? "hud.highlight_node"
+                    : (spec.allowedSpeculativeTools.first ?? "hud.highlight_node")
+
+                if fuzzy.score >= 0.80 {
+                    let directStep = ActionStep(
+                        tool: tool,
+                        nodeId: fuzzy.node.id,
+                        expectedBounds: fuzzy.node.bounds,
+                        arguments: ["label": .string("\(fuzzy.node.id) · \(fuzzy.node.displayName)")],
+                        isSpeculative: true
+                    )
+                    self.stateStore.updateHUDStatus(.speculating)
+                    self.eventBus.publish(.hudStatusChanged(.speculating))
+                    await onSpeculativeStep(directStep)
+                    return
+                } else if fuzzy.score < 0.45 {
+                    return
+                }
+            } else {
+                return
+            }
+
+            // Phase A step 2: fuzzy score in 0.45...0.80 -> query System 1 MLX restricted to highlight/hover
             let decision = await self.route(
                 utterance: text,
                 kind: .command,
@@ -149,7 +180,7 @@ public final class System1Router: @unchecked Sendable {
         previous?.cancel()
     }
 
-    /// Evaluates a committed utterance against System 1 or signals escalation to System 2.
+    /// Phase B: Evaluates a committed utterance against System 1 or signals escalation to System 2.
     public func route(
         utterance: String,
         kind: UtteranceKind,
@@ -173,11 +204,6 @@ public final class System1Router: @unchecked Sendable {
             return .escalate(reason: "unsupported_system1_provider")
         }
 
-        // Fast local deterministic match for direct node IDs (`ax_42`) during speculative tracking.
-        if isSpeculative, let direct = fastHeuristicMatch(utterance: utterance, mode: mode, semanticMap: semanticMap) {
-            return direct
-        }
-
         let resolvedProfile: ProviderProfile?
         if let providerId = sys1.providerId, let byId = providerManager?.profile(id: providerId) {
             resolvedProfile = byId
@@ -187,14 +213,32 @@ public final class System1Router: @unchecked Sendable {
             resolvedProfile = providerManager?.defaultProfile(for: .system1)
         }
 
-        let baseUrlString = (sys1.baseUrl ?? resolvedProfile?.baseURL ?? WingsuitConfig.defaultSystem1BaseURL)
+        // Apple on-device SystemLanguageModel is never used for UI clicking due to guardrails/4K ceiling.
+        if resolvedProfile?.wireProtocol == .appleFoundationModels {
+            if let fuzzy = fuzzyMatchNode(utterance: utterance, semanticMap: semanticMap), fuzzy.score >= 0.85 {
+                let lower = utterance.lowercased()
+                if lower.hasPrefix("highlight ") {
+                    let step = ActionStep(
+                        tool: "hud.highlight_node",
+                        nodeId: fuzzy.node.id,
+                        expectedBounds: fuzzy.node.bounds,
+                        arguments: ["label": .string("\(fuzzy.node.id) · \(fuzzy.node.displayName)")],
+                        isSpeculative: isSpeculative
+                    )
+                    return .toolCall(step, confidence: fuzzy.score)
+                }
+            }
+            return .escalate(reason: "apple_fm_delegates_ui_to_system2")
+        }
+
+        let baseUrlString = (resolvedProfile?.baseURL ?? sys1.baseUrl ?? WingsuitConfig.defaultSystem1BaseURL)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: "\(baseUrlString)/chat/completions") else {
             return .escalate(reason: "invalid_system1_url")
         }
 
-        let timeoutSec = Double(sys1.timeoutMs ?? resolvedProfile?.timeoutMs ?? 600) / 1000.0
-        let modelName = sys1.model ?? resolvedProfile?.defaultModel ?? "qwen-4b-mlx"
+        let timeoutSec = Double(resolvedProfile?.timeoutMs ?? sys1.timeoutMs ?? 600) / 1000.0
+        let modelName = resolvedProfile?.defaultModel ?? sys1.model ?? "qwen2.5-3b-instruct-4bit"
         let allowedTools: [String]
         if isSpeculative {
             allowedTools = mode.trigger.speculativeExecution?.allowedSpeculativeTools ?? []
@@ -205,6 +249,10 @@ public final class System1Router: @unchecked Sendable {
         let systemPrompt = buildSystemPrompt(mode: mode, allowedTools: allowedTools, isSpeculative: isSpeculative)
         let userPrompt = buildUserPrompt(utterance: utterance, kind: kind, semanticMap: semanticMap)
 
+        let schemaFormat: JSONValue? = (resolvedProfile?.capabilities.supportsStructuredOutputs ?? true)
+            ? Self.system1ResponseSchema
+            : nil
+
         let bodyObj = ChatCompletionRequest(
             model: modelName,
             messages: [
@@ -212,7 +260,8 @@ public final class System1Router: @unchecked Sendable {
                 .init(role: "user", content: userPrompt)
             ],
             temperature: 0.0,
-            maxTokens: 256
+            maxTokens: 200,
+            responseFormat: schemaFormat
         )
 
         guard let bodyData = try? JSONEncoder().encode(bodyObj) else {
@@ -245,59 +294,56 @@ public final class System1Router: @unchecked Sendable {
         }
     }
 
-    private func fastHeuristicMatch(
-        utterance: String,
-        mode: ModeManifest,
-        semanticMap: SemanticMap?
-    ) -> System1Decision? {
+    public func fuzzyMatchNode(utterance: String, semanticMap: SemanticMap?) -> (node: SemanticNode, score: Double)? {
         guard let map = semanticMap else { return nil }
-        let lower = utterance.lowercased()
-        let allowed = mode.trigger.speculativeExecution?.allowedSpeculativeTools ?? []
-        guard let tool = allowed.contains("hud.highlight_node") ? "hud.highlight_node" : allowed.first else {
-            return nil
+        let candidates = map.prunedForSystem1(maxNodes: 45)
+        let uttLower = utterance.lowercased()
+        let uttTokens = Set(uttLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+        let stopWords: Set<String> = ["the", "a", "an", "click", "tap", "press", "hover", "highlight", "on", "button"]
+        let queryTokens = uttTokens.subtracting(stopWords)
+        guard !queryTokens.isEmpty else { return nil }
+
+        var bestNode: SemanticNode?
+        var bestScore = 0.0
+
+        for node in candidates {
+            let nameLower = node.displayName.lowercased()
+            if nameLower.count >= 2 && uttLower.contains(nameLower) {
+                let score = 0.92
+                if score > bestScore {
+                    bestScore = score
+                    bestNode = node
+                }
+                continue
+            }
+            let nodeTokens = Set(nameLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+            guard !nodeTokens.isEmpty else { continue }
+            let overlap = queryTokens.intersection(nodeTokens).count
+            let score = Double(overlap) / Double(max(queryTokens.count, nodeTokens.count))
+            if score > bestScore {
+                bestScore = score
+                bestNode = node
+            }
         }
 
-        for node in map.nodes {
-            let name = node.displayName.lowercased()
-            if name.count >= 3 && lower.contains(name) {
-                let step = ActionStep(
-                    tool: tool,
-                    nodeId: node.id,
-                    expectedBounds: node.bounds,
-                    arguments: ["label": .string("\(node.id) · \(node.displayName)")],
-                    isSpeculative: true
-                )
-                return .toolCall(step, confidence: 0.78)
-            }
+        if let bestNode, bestScore > 0 {
+            return (bestNode, bestScore)
         }
         return nil
     }
 
     private func buildSystemPrompt(mode: ModeManifest, allowedTools: [String], isSpeculative: Bool) -> String {
         """
-        You are Wingsuit System 1 (\(mode.id)). Return ONLY compact JSON, no markdown.
-        Schema:
-        {"escalate":false,"confidence":0.9,"tool":"ui.click","node_id":"ax_1","arguments":{},"reason":""}
-        Or for coach card:
-        {"escalate":false,"confidence":0.9,"tool":"hud.render_card","card_title":"...","card_bullets":["..."]}
-        Or escalate multi-step/ambiguous tasks:
-        {"escalate":true,"reason":"multi_step_goal","confidence":0.3}
+        Wingsuit System 1 (\(mode.id)). Return ONLY compact JSON.
         Allowed tools: \(allowedTools.joined(separator: ", ")).
-        Speculative partial mode: \(isSpeculative).
+        Speculative: \(isSpeculative).
+        If multi-step or ambiguous, set {"escalate":true,"reason":"multi_step_goal","confidence":0.3}.
         """
     }
 
     private func buildUserPrompt(utterance: String, kind: UtteranceKind, semanticMap: SemanticMap?) -> String {
-        let nodesSummary: String
-        if let map = semanticMap {
-            let topNodes = map.nodes.prefix(60).map { node in
-                "\(node.id)[\(node.role)] '\(node.displayName)' @(\(Int(node.bounds.x)),\(Int(node.bounds.y)),\(Int(node.bounds.width))x\(Int(node.bounds.height)))"
-            }.joined(separator: "\n")
-            nodesSummary = "App: \(map.appName) (\(map.bundleId))\nWindow: \(map.windowTitle ?? "")\nNodes:\n\(topNodes)"
-        } else {
-            nodesSummary = "SemanticMap: unavailable"
-        }
-        return "Utterance (\(kind.rawValue)): \(utterance)\n\n\(nodesSummary)"
+        let mapTSV = semanticMap?.compactTSV(maxNodes: 45) ?? "SemanticMap: unavailable"
+        return "Utterance (\(kind.rawValue)): \(utterance)\n\n\(mapTSV)"
     }
 
     private func parseModelDecision(_ raw: String, semanticMap: SemanticMap?, isSpeculative: Bool) -> System1Decision {
@@ -349,4 +395,22 @@ public final class System1Router: @unchecked Sendable {
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    private static let system1ResponseSchema: JSONValue = .object([
+        "type": .string("json_schema"),
+        "json_schema": .object([
+            "name": .string("wingsuit_system1_action"),
+            "schema": .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "escalate": .object(["type": .string("boolean")]),
+                    "reason": .object(["type": .string("string")]),
+                    "confidence": .object(["type": .string("number")]),
+                    "tool": .object(["type": .string("string")]),
+                    "node_id": .object(["type": .string("string")]),
+                    "arguments": .object(["type": .string("object")])
+                ])
+            ])
+        ])
+    ])
 }

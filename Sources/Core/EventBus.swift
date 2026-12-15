@@ -21,6 +21,13 @@ public enum WingsuitEvent: Sendable {
     case toggleInputFocusRequested
     case inlineTextSubmitted(String)
     case dockPill(PillDockPosition)
+    case listeningToggled(Bool)
+    case toggleListeningRequested
+    case feedbackModeChanged(FeedbackMode)
+    case cycleFeedbackModeRequested
+    case routineExecuted(String, summary: String)
+    case openSettingsRequested(String)
+    case liveTestHighlightRequested
 }
 
 /// Thread-safe multi-subscriber typed event bus connecting sensors, arbitrators, routers, and HUD surfaces.

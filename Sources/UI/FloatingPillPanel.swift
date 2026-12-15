@@ -12,6 +12,8 @@ public final class FloatingPillModel: ObservableObject {
     @Published public var inputText: String = ""
     @Published public var isInputFocused: Bool = false
     @Published public var isCompact: Bool = false
+    @Published public var isListening: Bool = true
+    @Published public var feedbackMode: FeedbackMode = .silentHUD
     @Published public var dockPosition: PillDockPosition? = .topCenter
     public let tokens: DesignTokens
 
@@ -24,10 +26,20 @@ public final class FloatingPillModel: ObservableObject {
     }
 }
 
+private final class ClickableCommandTextField: NSTextField {
+    var onClicked: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        onClicked?()
+        super.mouseDown(with: event)
+    }
+}
+
 private struct HybridCommandTextField: NSViewRepresentable {
     @Binding var text: String
     @Binding var isFocused: Bool
     let placeholder: String
+    let onFocusRequested: () -> Void
     let onSubmit: (String) -> Void
     let onCancel: () -> Void
 
@@ -36,7 +48,7 @@ private struct HybridCommandTextField: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSTextField {
-        let field = NSTextField()
+        let field = ClickableCommandTextField()
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
@@ -51,6 +63,7 @@ private struct HybridCommandTextField: NSViewRepresentable {
         )
         field.delegate = context.coordinator
         field.lineBreakMode = .byTruncatingHead
+        field.onClicked = onFocusRequested
         return field
     }
 
@@ -111,6 +124,8 @@ public struct FloatingPillView: View {
     public let onSubmitCommand: (String) -> Void
     public let onCancelInput: () -> Void
     public let onRequestInputFocus: () -> Void
+    public let onToggleListening: () -> Void
+    public let onCycleFeedbackMode: () -> Void
     public let onOpenSettings: () -> Void
 
     public var body: some View {
@@ -164,12 +179,29 @@ public struct FloatingPillView: View {
         statusColor: Color,
         statusLabel: String
     ) -> some View {
-        HStack(spacing: 9) {
+        HStack(spacing: 8) {
             DragGripHandle(vertical: false)
 
-            AudioWaveformBars(level: model.audioLevel, accent: modeAccent)
-                .frame(width: 26, height: 18)
+            // Mic Listening Toggle Button + Waveform
+            Button(action: onToggleListening) {
+                HStack(spacing: 4) {
+                    Image(systemName: model.isListening ? "mic.fill" : "mic.slash.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(model.isListening ? modeAccent : Color(wingsuitRGBA: tokens.colors.text.muted, fallback: .gray))
+                    AudioWaveformBars(level: model.isListening ? model.audioLevel : 0, accent: model.isListening ? modeAccent : .gray)
+                        .frame(width: 22, height: 16)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .background(
+                    (model.isListening ? modeAccent : Color.gray).opacity(0.12),
+                    in: Capsule()
+                )
+            }
+            .buttonStyle(.plain)
+            .help(model.isListening ? "Listening ON — Click to Mute (⌘⇧L)" : "Listening OFF — Click to Unmute (⌘⇧L)")
 
+            // Mode Switcher Menu
             Menu {
                 ForEach(model.availableModes) { mode in
                     Button {
@@ -187,12 +219,12 @@ public struct FloatingPillView: View {
                 HStack(spacing: 5) {
                     Image(systemName: model.activeMode?.icon ?? "paperplane.fill")
                         .font(.system(size: 10, weight: .semibold))
-                    Text((model.activeMode?.id ?? "PILOT").uppercased())
+                    Text((model.activeMode?.id ?? "AUTO").uppercased())
                         .font(.system(size: tokens.typography.modeBadge.sizePt, weight: .semibold, design: .rounded))
                         .tracking(tokens.typography.modeBadge.tracking ?? 0.4)
                 }
                 .foregroundStyle(modeAccent)
-                .padding(.horizontal, 9)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .background(modeAccent.opacity(0.14), in: Capsule())
                 .overlay(Capsule().strokeBorder(modeAccent.opacity(0.35), lineWidth: 0.75))
@@ -200,11 +232,13 @@ public struct FloatingPillView: View {
             .menuStyle(.borderlessButton)
             .fixedSize()
 
+            // Click-to-focus Inline Hybrid Input
             if !model.isCompact || model.isInputFocused {
                 HybridCommandTextField(
                     text: $model.inputText,
                     isFocused: $model.isInputFocused,
-                    placeholder: "Type command or speak… (⌘D)",
+                    placeholder: "Ask or command… (⌘D)",
+                    onFocusRequested: onRequestInputFocus,
                     onSubmit: onSubmitCommand,
                     onCancel: onCancelInput
                 )
@@ -218,10 +252,33 @@ public struct FloatingPillView: View {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(model.isInputFocused ? modeAccent.opacity(0.65) : Color.clear, lineWidth: 1)
                 )
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onRequestInputFocus()
+                }
             } else {
                 Spacer(minLength: 4)
             }
 
+            // Feedback / Talk-Back Mode Toggle
+            Button(action: onCycleFeedbackMode) {
+                Image(systemName: model.feedbackMode.symbolName)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(
+                        model.feedbackMode == .silentHUD
+                            ? Color(wingsuitRGBA: tokens.colors.text.secondary, fallback: .gray)
+                            : modeAccent
+                    )
+                    .frame(width: 24, height: 24)
+                    .background(
+                        (model.feedbackMode == .silentHUD ? Color.white.opacity(0.06) : modeAccent.opacity(0.18)),
+                        in: Circle()
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("Feedback Mode: \(model.feedbackMode.displayName) — Click to cycle (⌘⇧V)")
+
+            // Status Pill
             HStack(spacing: 5) {
                 Circle()
                     .fill(statusColor)
@@ -231,12 +288,13 @@ public struct FloatingPillView: View {
                     .tracking(0.3)
                     .foregroundStyle(statusColor)
             }
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .background(statusColor.opacity(0.15), in: Capsule())
             .overlay(Capsule().strokeBorder(statusColor.opacity(0.35), lineWidth: 0.75))
             .fixedSize()
 
+            // Settings Gear
             Button(action: onOpenSettings) {
                 Image(systemName: "gearshape.fill")
                     .font(.system(size: 11, weight: .medium))
@@ -245,9 +303,9 @@ public struct FloatingPillView: View {
                     .background(Color.white.opacity(0.06), in: Circle())
             }
             .buttonStyle(.plain)
-            .help("Open Wingsuit Settings (Providers, Modes, MCP)")
+            .help("Open Wingsuit Settings (⌘,)")
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 10)
     }
 
     @ViewBuilder
@@ -257,11 +315,18 @@ public struct FloatingPillView: View {
         statusColor: Color,
         statusLabel: String
     ) -> some View {
-        VStack(spacing: 11) {
+        VStack(spacing: 9) {
             DragGripHandle(vertical: true)
 
-            AudioWaveformBars(level: model.audioLevel, accent: modeAccent)
-                .frame(width: 26, height: 18)
+            Button(action: onToggleListening) {
+                Image(systemName: model.isListening ? "mic.fill" : "mic.slash.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(model.isListening ? modeAccent : .gray)
+                    .frame(width: 30, height: 30)
+                    .background((model.isListening ? modeAccent : Color.gray).opacity(0.15), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help(model.isListening ? "Listening ON (⌘⇧L)" : "Listening OFF (⌘⇧L)")
 
             Menu {
                 ForEach(model.availableModes) { mode in
@@ -278,46 +343,54 @@ public struct FloatingPillView: View {
                 }
             } label: {
                 Image(systemName: model.activeMode?.icon ?? "paperplane.fill")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(modeAccent)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 30, height: 30)
                     .background(modeAccent.opacity(0.16), in: Circle())
                     .overlay(Circle().strokeBorder(modeAccent.opacity(0.38), lineWidth: 0.8))
             }
             .menuStyle(.borderlessButton)
-            .help("Mode: \(model.activeMode?.name ?? "Pilot")")
+            .help("Mode: \(model.activeMode?.name ?? "Auto")")
 
             Button(action: onRequestInputFocus) {
                 Image(systemName: "keyboard")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Color(wingsuitRGBA: tokens.colors.text.primary, fallback: .white))
-                    .frame(width: 32, height: 32)
+                    .frame(width: 30, height: 30)
                     .background(Color(wingsuitRGBA: tokens.colors.surface.inputFill, fallback: .white.opacity(0.08)), in: Circle())
             }
             .buttonStyle(.plain)
             .help("Type Command (⌘D)")
 
+            Button(action: onCycleFeedbackMode) {
+                Image(systemName: model.feedbackMode.symbolName)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(model.feedbackMode == .silentHUD ? .gray : modeAccent)
+                    .frame(width: 30, height: 30)
+                    .background(Color.white.opacity(0.06), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Feedback: \(model.feedbackMode.displayName) (⌘⇧V)")
+
             Circle()
                 .fill(statusColor)
-                .frame(width: 10, height: 10)
-                .shadow(color: statusColor.opacity(0.65), radius: 5)
-                .padding(6)
-                .background(statusColor.opacity(0.14), in: Circle())
+                .frame(width: 8, height: 8)
+                .shadow(color: statusColor.opacity(0.65), radius: 4)
                 .help("Status: \(statusLabel)")
 
             Spacer(minLength: 0)
 
             Button(action: onOpenSettings) {
                 Image(systemName: "gearshape.fill")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Color(wingsuitRGBA: tokens.colors.text.secondary, fallback: .gray))
-                    .frame(width: 30, height: 30)
+                    .frame(width: 28, height: 28)
                     .background(Color.white.opacity(0.06), in: Circle())
             }
             .buttonStyle(.plain)
-            .help("Open Wingsuit Settings")
+            .help("Open Wingsuit Settings (⌘,)")
         }
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
     }
 }
 
@@ -362,33 +435,36 @@ private struct AudioWaveformBars: View {
     var body: some View {
         HStack(spacing: 2) {
             ForEach(Array(weights.enumerated()), id: \.offset) { _, weight in
-                let activeHeight = max(3, min(16, 3 + CGFloat(level) * 14 * weight))
+                let activeHeight = max(3, min(14, 3 + CGFloat(level) * 12 * weight))
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                     .fill(accent.opacity(level > 0.03 ? 0.95 : 0.45))
-                    .frame(width: 2.2, height: activeHeight)
+                    .frame(width: 2.0, height: activeHeight)
                     .animation(.easeOut(duration: 0.08), value: level)
             }
         }
     }
 }
 
-/// Non-activating glassmorphic floating pill panel supporting freeform drag,
+/// Non-activating glassmorphic floating pill panel supporting click-friendly freeform drag (5pt threshold),
 /// two-finger swipe flinging to 8 perimeter dock slots (including vertical left/right rails),
-/// `⌃Space` toggle, and `⌘D` inline hybrid input.
+/// `⌃Space` toggle, `⌘D` / click-to-focus inline input, listening toggle, and feedback mode cycle.
 @MainActor
 public final class FloatingPillPanel: NSPanel {
     public let model: FloatingPillModel
     private let eventBus: EventBus
     private let modeManager: ModeManager
+    private let onToggleListening: @MainActor () -> Void
+    private let onCycleFeedbackMode: @MainActor () -> Void
     private let onOpenSettings: @MainActor () -> Void
     private var eventTask: Task<Void, Never>?
     private var isRestoringPosition = false
     private var currentPlacement: PillPlacement = .docked(.topCenter)
 
-    // Drag tracking state (freeform drag without activating the panel)
+    // Threshold-gated freeform drag state so normal SwiftUI button clicks always deliver cleanly
+    private var pendingMouseDownScreen: NSPoint?
+    private var pendingDragOrigin: NSPoint = .zero
+    private var pendingStartedInTextField = false
     private var isDraggingPanel = false
-    private var dragInitialMouseScreen: NSPoint = .zero
-    private var dragInitialOrigin: NSPoint = .zero
 
     // Two-finger swipe gesture accumulator
     private var swipeDeltaX: CGFloat = 0
@@ -400,11 +476,15 @@ public final class FloatingPillPanel: NSPanel {
         eventBus: EventBus,
         modeManager: ModeManager,
         tokens: DesignTokens = .load(),
+        onToggleListening: @escaping @MainActor () -> Void = {},
+        onCycleFeedbackMode: @escaping @MainActor () -> Void = {},
         onOpenSettings: @escaping @MainActor () -> Void = {}
     ) {
         self.model = FloatingPillModel(tokens: tokens)
         self.eventBus = eventBus
         self.modeManager = modeManager
+        self.onToggleListening = onToggleListening
+        self.onCycleFeedbackMode = onCycleFeedbackMode
         self.onOpenSettings = onOpenSettings
 
         let initialFrame = NSRect(
@@ -448,6 +528,8 @@ public final class FloatingPillPanel: NSPanel {
             onRequestInputFocus: { [weak self] in
                 self?.focusHybridInput()
             },
+            onToggleListening: onToggleListening,
+            onCycleFeedbackMode: onCycleFeedbackMode,
             onOpenSettings: onOpenSettings
         )
         self.contentView = NSHostingView(rootView: rootView)
@@ -474,30 +556,36 @@ public final class FloatingPillPanel: NSPanel {
             if handleSwipeScrollEvent(event) {
                 return
             }
+
         case .leftMouseDown:
-            if shouldBeginFreeformDrag(for: event) {
-                isDraggingPanel = true
-                dragInitialMouseScreen = NSEvent.mouseLocation
-                dragInitialOrigin = frame.origin
-                return
+            pendingMouseDownScreen = NSEvent.mouseLocation
+            pendingDragOrigin = frame.origin
+            isDraggingPanel = false
+            pendingStartedInTextField = isHitInsideTextInput(event)
+            if pendingStartedInTextField {
+                focusHybridInput()
             }
+            super.sendEvent(event)
+            return
+
         case .leftMouseDragged:
-            if isDraggingPanel {
+            if let downPoint = pendingMouseDownScreen, !pendingStartedInTextField {
                 let nowLoc = NSEvent.mouseLocation
-                let dx = nowLoc.x - dragInitialMouseScreen.x
-                let dy = nowLoc.y - dragInitialMouseScreen.y
-                let candidate = NSRect(
-                    x: dragInitialOrigin.x + dx,
-                    y: dragInitialOrigin.y + dy,
-                    width: frame.width,
-                    height: frame.height
-                )
-                let screen = self.screen ?? NSScreen.main ?? NSScreen.screens.first
-                let clamped = screen.map { PillPositionEngine.clampFrame(candidate, to: $0.visibleFrame) } ?? candidate
-                isRestoringPosition = true
-                setFrameOrigin(clamped.origin)
-                isRestoringPosition = false
-                if hypot(dx, dy) > 4 {
+                let dx = nowLoc.x - downPoint.x
+                let dy = nowLoc.y - downPoint.y
+                if isDraggingPanel || hypot(dx, dy) >= 5.0 {
+                    isDraggingPanel = true
+                    let candidate = NSRect(
+                        x: pendingDragOrigin.x + dx,
+                        y: pendingDragOrigin.y + dy,
+                        width: frame.width,
+                        height: frame.height
+                    )
+                    let screen = self.screen ?? NSScreen.main ?? NSScreen.screens.first
+                    let clamped = screen.map { PillPositionEngine.clampFrame(candidate, to: $0.visibleFrame) } ?? candidate
+                    isRestoringPosition = true
+                    setFrameOrigin(clamped.origin)
+                    isRestoringPosition = false
                     if case .docked = currentPlacement {
                         model.dockPosition = nil
                         currentPlacement = .freeform(x: clamped.origin.x, y: clamped.origin.y)
@@ -505,41 +593,41 @@ public final class FloatingPillPanel: NSPanel {
                     } else {
                         currentPlacement = .freeform(x: clamped.origin.x, y: clamped.origin.y)
                     }
+                    return
                 }
-                return
             }
+
         case .leftMouseUp:
-            if isDraggingPanel {
-                isDraggingPanel = false
+            let wasDragging = isDraggingPanel
+            pendingMouseDownScreen = nil
+            pendingStartedInTextField = false
+            isDraggingPanel = false
+            if wasDragging {
                 savePlacement(currentPlacement)
                 return
             }
+
         default:
             break
         }
         super.sendEvent(event)
     }
 
-    private func shouldBeginFreeformDrag(for event: NSEvent) -> Bool {
+    private func isHitInsideTextInput(_ event: NSEvent) -> Bool {
         guard let contentView else { return false }
-        let hit = contentView.hitTest(event.locationInWindow)
-        // Do not hijack clicks targeting text fields/editors or interactive AppKit controls.
-        var cursor: NSView? = hit
+        var cursor = contentView.hitTest(event.locationInWindow)
         while let view = cursor {
-            if view is NSTextView || view is NSTextField || view is NSButton {
-                return false
+            if view is NSTextView || view is NSTextField {
+                return true
             }
-            if view === contentView {
-                break
-            }
+            if view === contentView { break }
             cursor = view.superview
         }
-        return true
+        return false
     }
 
     private func handleSwipeScrollEvent(_ event: NSEvent) -> Bool {
         guard event.hasPreciseScrollingDeltas else { return false }
-        // Ignore post-release inertia momentum events so one swipe triggers one clean dock jump.
         if event.momentumPhase != [] {
             return true
         }
@@ -604,8 +692,10 @@ public final class FloatingPillPanel: NSPanel {
             positionForCurrentScreen()
             orderFrontRegardless()
         }
-        model.isInputFocused = true
-        resizeForCurrentPlacement(animated: true)
+        if !model.isInputFocused {
+            model.isInputFocused = true
+            resizeForCurrentPlacement(animated: true)
+        }
         makeKey()
     }
 
@@ -635,6 +725,10 @@ public final class FloatingPillPanel: NSPanel {
                     self.model.status = status
                 case .audioLevelUpdated(let level):
                     self.model.audioLevel = level
+                case .listeningToggled(let listening):
+                    self.model.isListening = listening
+                case .feedbackModeChanged(let fbMode):
+                    self.model.feedbackMode = fbMode
                 case .screenshareVisibilityChanged(let visible):
                     self.setScreenshareVisible(visible)
                 case .togglePillRequested:

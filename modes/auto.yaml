@@ -1,0 +1,77 @@
+id: auto
+name: "Auto (Always-On Default)"
+description: "Always-on intent router classifying utterances into UI Pilot, Agent Dispatch, Reusable Routines, or Mode Handoff."
+icon: "paperplane.fill"
+accent_color: "#06B6D4"
+
+trigger:
+  type: hybrid_vad_or_delimiter
+  hotkey: "ctrl+space"
+  toggle_input_hotkey: "cmd+d"
+  abort_hotkey: "double_esc"
+  delimiters:
+    start: "command"
+    end: "end command"
+    abort: "stop now"
+  speculative_execution:
+    enabled: true
+    partial_debounce_ms: 250
+    allowed_speculative_tools: ["ui.hover", "hud.highlight_node", "app.focus"]
+
+sensors:
+  audio:
+    sources: ["mic"]
+    provider: "hex_stream_or_apple_speech"
+  vision:
+    mode: "dirty_rect_stream"
+    fps_cap: 15
+    ax_tree:
+      enabled: true
+      max_depth: 12
+      include_offscreen: false
+      cache_app_schemas: true
+
+arbitration:
+  shared_cursor:
+    enabled: true
+    yield_on_mouse_move: true
+    yield_on_mouse_click: true
+    yield_on_key_down: true
+    resume_idle_debounce_ms: 1500
+    cursor_speed_px_per_sec: 1800
+
+hud:
+  visible_in_screenshare: false
+  pill_style: "expanded_hybrid"
+  render_targets: ["floating_pill", "spatial_overlay"]
+
+routing:
+  system1:
+    provider: "openai_compatible"
+    base_url: "http://127.0.0.1:8000/v1"
+    model: "qwen2.5-3b-instruct-4bit"
+    timeout_ms: 350
+  system2:
+    provider: "opencode_or_hermes"
+    endpoint: "http://127.0.0.1:4096/session/auto/message"
+    escalation_triggers: ["low_confidence", "multi_step_goal", "unmapped_canvas", "action_failed"]
+
+tools:
+  - "ui.click"
+  - "ui.double_click"
+  - "ui.right_click"
+  - "ui.hover"
+  - "ui.scroll"
+  - "ui.type_text"
+  - "ui.key_chord"
+  - "app.focus"
+  - "app.launch"
+  - "hud.highlight_node"
+  - "hud.draw_callout"
+  - "hud.render_card"
+  - "hud.clear"
+  - "clipboard.write"
+  - "modes.upsert"
+
+hooks:
+  pre_action_exec: "~/.config/wingsuit/hooks/safety_policy.sh"

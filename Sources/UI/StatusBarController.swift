@@ -12,12 +12,17 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private let onTogglePill: @MainActor () -> Void
     private let onToggleScreenshareVisibility: @MainActor () -> Void
     private let onOpenSettings: @MainActor (SettingsTab) -> Void
+    private let onToggleListening: @MainActor () -> Void
+    private let onSelectFeedbackMode: @MainActor (FeedbackMode) -> Void
+    private let onLaunchSetupWizard: @MainActor () -> Void
     private let rootMenu = NSMenu()
 
     private var currentStatus: HUDStatus = .idle
     private var currentModes: [ModeManifest] = []
     private var activeMode: ModeManifest?
     private var visibleInScreenshare: Bool = false
+    private var isListening: Bool = true
+    private var feedbackMode: FeedbackMode = .silentHUD
 
     private var iconIdle: NSImage?
     private var iconActive: NSImage?
@@ -29,7 +34,10 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         eventBus: EventBus,
         onTogglePill: @escaping @MainActor () -> Void,
         onToggleScreenshareVisibility: @escaping @MainActor () -> Void,
-        onOpenSettings: @escaping @MainActor (SettingsTab) -> Void = { _ in }
+        onOpenSettings: @escaping @MainActor (SettingsTab) -> Void = { _ in },
+        onToggleListening: @escaping @MainActor () -> Void = {},
+        onSelectFeedbackMode: @escaping @MainActor (FeedbackMode) -> Void = { _ in },
+        onLaunchSetupWizard: @escaping @MainActor () -> Void = {}
     ) {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         self.modeManager = modeManager
@@ -37,6 +45,9 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         self.onTogglePill = onTogglePill
         self.onToggleScreenshareVisibility = onToggleScreenshareVisibility
         self.onOpenSettings = onOpenSettings
+        self.onToggleListening = onToggleListening
+        self.onSelectFeedbackMode = onSelectFeedbackMode
+        self.onLaunchSetupWizard = onLaunchSetupWizard
         super.init()
 
         self.iconIdle = loadMenuBarIcon(baseName: "menubar-idle", fallbackSymbol: "paperplane")
@@ -82,6 +93,10 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
                     self.activeMode = self.modeManager.activeMode()
                 case .screenshareVisibilityChanged(let visible):
                     self.visibleInScreenshare = visible
+                case .listeningToggled(let enabled):
+                    self.isListening = enabled
+                case .feedbackModeChanged(let mode):
+                    self.feedbackMode = mode
                 default:
                     break
                 }
@@ -134,6 +149,27 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         pillItem.target = self
         rootMenu.addItem(pillItem)
 
+        let listenItem = NSMenuItem(
+            title: isListening ? "Microphone Listening: ON (⌘⇧L)" : "Microphone Listening: OFF (⌘⇧L)",
+            action: #selector(toggleListeningAction),
+            keyEquivalent: ""
+        )
+        listenItem.target = self
+        listenItem.state = isListening ? .on : .off
+        rootMenu.addItem(listenItem)
+
+        let fbMenu = NSMenu()
+        for mode in FeedbackMode.allCases {
+            let item = NSMenuItem(title: mode.displayName, action: #selector(selectFeedbackModeAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = (mode == feedbackMode) ? .on : .off
+            fbMenu.addItem(item)
+        }
+        let fbParent = NSMenuItem(title: "Feedback Mode: \(feedbackMode.shortLabel) (⌘⇧V)", action: nil, keyEquivalent: "")
+        fbParent.submenu = fbMenu
+        rootMenu.addItem(fbParent)
+
         // 8-Position Pill Docking Submenu
         let dockMenu = NSMenu()
         for pos in PillDockPosition.allCases {
@@ -162,21 +198,29 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         settingsItem.target = self
         rootMenu.addItem(settingsItem)
 
+        let generalItem = NSMenuItem(title: "  General & Voice…", action: #selector(openGeneralSettings), keyEquivalent: "")
+        generalItem.target = self
+        rootMenu.addItem(generalItem)
+
         let providersItem = NSMenuItem(title: "  Providers & Models…", action: #selector(openProvidersSettings), keyEquivalent: "")
         providersItem.target = self
         rootMenu.addItem(providersItem)
 
-        let modesEditorItem = NSMenuItem(title: "  Mode Editor…", action: #selector(openModeEditorSettings), keyEquivalent: "")
+        let routinesItem = NSMenuItem(title: "  Routines & Agents…", action: #selector(openRoutinesSettings), keyEquivalent: "")
+        routinesItem.target = self
+        rootMenu.addItem(routinesItem)
+
+        let modesEditorItem = NSMenuItem(title: "  Modes…", action: #selector(openModeEditorSettings), keyEquivalent: "")
         modesEditorItem.target = self
         rootMenu.addItem(modesEditorItem)
 
-        let mcpItem = NSMenuItem(title: "  MCP & Local Agents…", action: #selector(openMCPSettings), keyEquivalent: "")
+        let mcpItem = NSMenuItem(title: "  MCP & Diagnostics…", action: #selector(openMCPSettings), keyEquivalent: "")
         mcpItem.target = self
         rootMenu.addItem(mcpItem)
 
-        let logsItem = NSMenuItem(title: "  Diagnostics & Logs…", action: #selector(openDiagnosticsSettings), keyEquivalent: "")
-        logsItem.target = self
-        rootMenu.addItem(logsItem)
+        let wizardItem = NSMenuItem(title: "Run Setup Wizard…", action: #selector(launchSetupWizardAction), keyEquivalent: "")
+        wizardItem.target = self
+        rootMenu.addItem(wizardItem)
 
         rootMenu.addItem(.separator())
 
@@ -277,8 +321,16 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         NSWorkspace.shared.open(WingsuitConfig.modesDirectory)
     }
 
+    @objc private func openGeneralSettings() {
+        onOpenSettings(.general)
+    }
+
     @objc private func openProvidersSettings() {
         onOpenSettings(.providers)
+    }
+
+    @objc private func openRoutinesSettings() {
+        onOpenSettings(.routines)
     }
 
     @objc private func openModeEditorSettings() {
@@ -286,11 +338,25 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func openMCPSettings() {
-        onOpenSettings(.mcp)
+        onOpenSettings(.mcpDiagnostics)
     }
 
     @objc private func openDiagnosticsSettings() {
-        onOpenSettings(.diagnostics)
+        onOpenSettings(.mcpDiagnostics)
+    }
+
+    @objc private func toggleListeningAction() {
+        onToggleListening()
+    }
+
+    @objc private func selectFeedbackModeAction(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = FeedbackMode(rawValue: raw) else { return }
+        onSelectFeedbackMode(mode)
+    }
+
+    @objc private func launchSetupWizardAction() {
+        onLaunchSetupWizard()
     }
 
     @objc private func openConsoleApp() {

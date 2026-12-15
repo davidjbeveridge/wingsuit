@@ -188,6 +188,8 @@ public final class HexAudioBridge: @unchecked Sendable {
         var hexStreamTask: Task<Void, Never>?
         var audioEngine: AVAudioEngine?
         var isMicRunning = false
+        var isListeningEnabled = true
+        var onSpeechActivity: (@Sendable () -> Void)?
     }
 
     private let eventBus: EventBus
@@ -228,6 +230,38 @@ public final class HexAudioBridge: @unchecked Sendable {
         eventBus.publish(.delimiterStateChanged(.idle))
     }
 
+    public func setOnSpeechActivity(_ handler: (@Sendable () -> Void)?) {
+        lock.withLock { $0.onSpeechActivity = handler }
+    }
+
+    public func isListeningEnabled() -> Bool {
+        lock.withLock { $0.isListeningEnabled }
+    }
+
+    public func setListeningEnabled(_ enabled: Bool) {
+        lock.withLock { $0.isListeningEnabled = enabled }
+        stateStore.updateListening(enabled)
+        eventBus.publish(.listeningToggled(enabled))
+        if enabled {
+            startMicLevelMeterIfAuthorized()
+        } else {
+            let engine = lock.withLock { state -> EngineBox in
+                let e = state.audioEngine
+                state.audioEngine = nil
+                state.isMicRunning = false
+                return EngineBox(engine: e)
+            }
+            engine.engine?.stop()
+            engine.engine?.inputNode.removeTap(onBus: 0)
+            eventBus.publish(.audioLevelUpdated(0))
+        }
+        WingsuitLog.sensors.info("Listening toggled \(enabled ? "ON" : "OFF", privacy: .public)")
+    }
+
+    private struct EngineBox: @unchecked Sendable {
+        let engine: AVAudioEngine?
+    }
+
     public func start() {
         startTranscriptFileTail()
         startHexStreamIfAvailable()
@@ -262,9 +296,13 @@ public final class HexAudioBridge: @unchecked Sendable {
     }
 
     /// Unified transcript ingestion entry point for Hex streams, JSONL tail, pill input, and tests.
-    public func ingestTranscript(_ text: String, channel: AudioChannel = .mic, isFinal: Bool = true) {
+    public func ingestTranscript(_ text: String, channel: AudioChannel = .mic, isFinal: Bool = true, bypassListeningGate: Bool = false) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+
+        if !bypassListeningGate && !isListeningEnabled() {
+            return
+        }
 
         let (mode, events, phase) = lock.withLock { state -> (ModeManifest?, [DelimiterEvent], DelimiterPhase) in
             let events = state.fsm.process(chunk: trimmed, isFinal: isFinal)
@@ -338,6 +376,7 @@ public final class HexAudioBridge: @unchecked Sendable {
     }
 
     private func startMicLevelMeterIfAuthorized() {
+        guard isListeningEnabled() else { return }
         let auth = AVCaptureDevice.authorizationStatus(for: .audio)
         guard auth == .authorized else { return }
 
@@ -346,10 +385,13 @@ public final class HexAudioBridge: @unchecked Sendable {
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
+        // Enable Apple hardware Acoustic Echo Cancellation (AEC) so TTS playback doesn't trigger barge-in.
+        try? inputNode.setVoiceProcessingEnabled(true)
         let format = inputNode.outputFormat(forBus: 0)
         guard format.channelCount > 0, format.sampleRate > 0 else { return }
 
         let bus = eventBus
+        let bridgeLock = lock
         let throttleState = OSAllocatedUnfairLock<(lastSent: Date, lastValue: Float)>(
             initialState: (.distantPast, -1)
         )
@@ -364,6 +406,10 @@ public final class HexAudioBridge: @unchecked Sendable {
             }
             let rms = sqrt(sum / Float(frameCount))
             let normalized = min(1.0, max(0.0, rms * 14.0))
+            if normalized >= 0.22 {
+                let cb = bridgeLock.withLock { $0.onSpeechActivity }
+                cb?()
+            }
             let now = Date()
             let shouldSend = throttleState.withLock { state -> Bool in
                 guard now.timeIntervalSince(state.lastSent) >= 0.05 else { return false }

@@ -31,6 +31,13 @@ chmod +x "$MACOS_DIR/$EXECUTABLE_NAME"
 cp "$REPO_ROOT/Info.plist" "$CONTENTS_DIR/Info.plist"
 cp "$REPO_ROOT/Resources/design-tokens.json" "$RESOURCES_DIR/design-tokens.json"
 cp -R "$REPO_ROOT/Resources/MenuBarIcons" "$RESOURCES_DIR/MenuBarIcons"
+if [[ -d "$REPO_ROOT/modes" ]]; then
+    cp -R "$REPO_ROOT/modes" "$RESOURCES_DIR/modes"
+fi
+if [[ -d "$REPO_ROOT/hooks" ]]; then
+    cp -R "$REPO_ROOT/hooks" "$RESOURCES_DIR/hooks"
+    chmod +x "$RESOURCES_DIR/hooks"/*.sh 2>/dev/null || true
+fi
 
 # Convert AppIcon.appiconset PNGs to AppIcon.icns using a temporary .iconset directory (without Contents.json)
 TMP_ICONSET_PARENT="$(mktemp -d)"

@@ -91,6 +91,7 @@ public final class ModeEditorViewModel: ObservableObject {
         "ui.scroll", "ui.type_text", "ui.key_chord",
         "app.focus", "app.launch",
         "hud.highlight_node", "hud.draw_callout", "hud.render_card", "hud.clear",
+        "routine.run", "agent.dispatch",
         "clipboard.write", "modes.upsert"
     ]
 

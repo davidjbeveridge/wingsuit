@@ -1,5 +1,6 @@
 import Foundation
 import WingsuitCore
+import WingsuitSensors
 
 public struct System2EscalationRequest: Codable, Sendable {
     public let modeId: String
@@ -93,6 +94,7 @@ public enum System2Error: Error, LocalizedError, Sendable {
     case missingEndpoint
     case invalidEndpoint(String)
     case httpError(Int, String)
+    case cliNotFound(String)
 
     public var errorDescription: String? {
         switch self {
@@ -102,23 +104,32 @@ public enum System2Error: Error, LocalizedError, Sendable {
             return "Invalid System 2 endpoint URL: \(raw)"
         case .httpError(let code, let body):
             return "System 2 endpoint returned HTTP \(code): \(body)"
+        case .cliNotFound(let cli):
+            return "Local coding agent CLI '\(cli)' not found in PATH."
         }
     }
 }
 
-/// Async planner & webhook adapter for OpenCode / Hermes (`http://127.0.0.1:4096`).
+/// System 2 deep planner & agent dispatcher supporting 3 explicit wire adapters:
+/// 1. `openai_chat` (`POST /v1/chat/completions`)
+/// 2. `anthropic_messages` (`POST /v1/messages` with ephemeral prompt caching)
+/// 3. `agent_dispatch` (OpenCode HTTP `:4096`, `claude -p`, `codex exec`, `hermes`)
+/// plus `AppleIntelligenceClient` zero-config on-device fallback.
 public final class System2Client: @unchecked Sendable {
     private let providerManager: ProviderManager?
+    private let appleIntelligence: AppleIntelligenceClient
     private let urlSession: URLSession
     private let openCodeStateURL: URL
 
     public init(
         providerManager: ProviderManager? = nil,
+        appleIntelligence: AppleIntelligenceClient = AppleIntelligenceClient(),
         urlSession: URLSession = .shared,
         openCodeStateURL: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".local/state/opencode/service.json")
     ) {
         self.providerManager = providerManager
+        self.appleIntelligence = appleIntelligence
         self.urlSession = urlSession
         self.openCodeStateURL = openCodeStateURL
     }
@@ -136,10 +147,209 @@ public final class System2Client: @unchecked Sendable {
             resolvedProfile = providerManager?.defaultProfile(for: .system2)
         }
 
-        let endpointRaw = (mode.routing.system2?.endpoint.isEmpty == false ? mode.routing.system2?.endpoint : resolvedProfile?.baseURL) ?? ""
-        guard !endpointRaw.isEmpty else {
+        if let profile = resolvedProfile {
+            switch profile.wireProtocol {
+            case .appleFoundationModels:
+                if let card = await appleIntelligence.generateCardResponse(prompt: payload.utterance, title: "Apple Intelligence") {
+                    return System2Response(cards: [card], message: card.bullets.first)
+                }
+                return System2Response(message: "Apple Intelligence unavailable on this Mac.")
+
+            case .anthropicMessages:
+                return try await invokeAnthropicMessages(payload: payload, profile: profile, mode: mode)
+
+            case .openaiChat:
+                return try await invokeOpenAIChat(payload: payload, profile: profile, mode: mode)
+
+            case .agentDispatch:
+                if profile.baseURL.hasPrefix("cli://") {
+                    return try await dispatchToLocalAgent(agentId: profile.id, prompt: payload.utterance)
+                }
+                let endpointRaw = (mode.routing.system2?.endpoint.isEmpty == false ? mode.routing.system2?.endpoint : nil)
+                    ?? "\(profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/session/\(mode.id)/message"
+                return try await postAgentWebhook(payload: payload, endpointRaw: endpointRaw, profile: profile)
+            }
+        }
+
+        guard let endpointRaw = mode.routing.system2?.endpoint, !endpointRaw.isEmpty else {
             throw System2Error.missingEndpoint
         }
+        return try await postAgentWebhook(payload: payload, endpointRaw: endpointRaw, profile: nil)
+    }
+
+    /// Direct background prompt dispatch to a named local coding agent (`OpenCode`, `Claude Code`, `Codex`, `Hermes`).
+    public func dispatchToLocalAgent(agentId: String, prompt: String) async throws -> System2Response {
+        let profile = providerManager?.profile(id: agentId)
+        let kind = profile?.kind ?? inferKind(agentId: agentId)
+
+        switch kind {
+        case .opencode:
+            let base = (profile?.baseURL ?? WingsuitConfig.defaultSystem2BaseURL).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if let httpResp = try? await postAgentWebhook(
+                payload: System2EscalationRequest(
+                    modeId: "auto",
+                    utterance: prompt,
+                    kind: .command,
+                    reason: "agent_dispatch",
+                    semanticMap: nil,
+                    screenshotPngBase64: nil,
+                    context: [:],
+                    history: []
+                ),
+                endpointRaw: "\(base)/session/wingsuit/message",
+                profile: profile
+            ) {
+                return httpResp
+            }
+            return try await runAgentCLI(binary: "opencode", arguments: ["run", prompt])
+
+        case .claudeCode:
+            return try await runAgentCLI(binary: "claude", arguments: ["-p", prompt, "--output-format", "text"])
+
+        case .codexCLI:
+            return try await runAgentCLI(binary: "codex", arguments: ["exec", prompt])
+
+        case .hermes:
+            return try await runAgentCLI(binary: "hermes", arguments: ["ask", prompt])
+
+        default:
+            if let profile {
+                return try await invokeOpenAIChat(
+                    payload: System2EscalationRequest(
+                        modeId: "auto",
+                        utterance: prompt,
+                        kind: .command,
+                        reason: "agent_dispatch",
+                        semanticMap: nil,
+                        screenshotPngBase64: nil,
+                        context: [:],
+                        history: []
+                    ),
+                    profile: profile,
+                    mode: nil
+                )
+            }
+            throw System2Error.missingEndpoint
+        }
+    }
+
+    // MARK: - Wire Adapters
+
+    private func invokeOpenAIChat(
+        payload: System2EscalationRequest,
+        profile: ProviderProfile,
+        mode: ModeManifest?
+    ) async throws -> System2Response {
+        let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/chat/completions") else {
+            throw System2Error.invalidEndpoint(profile.baseURL)
+        }
+
+        let sysPrompt = """
+        You are Wingsuit System 2 planner. Reply with JSON matching:
+        {"steps":[{"tool":"ui.click","node_id":"ax_1","arguments":{}}],"cards":[{"title":"...","bullets":["..."]}],"message":"short 1-sentence summary"}
+        """
+        let mapTSV = payload.semanticMap?.compactTSV(maxNodes: 45) ?? "No semantic map"
+        let userText = "Utterance: \(payload.utterance)\nReason: \(payload.reason)\n\(mapTSV)"
+
+        let reqBody: [String: JSONValue] = [
+            "model": .string(profile.defaultModel),
+            "temperature": .number(0.1),
+            "messages": .array([
+                .object(["role": .string("system"), "content": .string(sysPrompt)]),
+                .object(["role": .string("user"), "content": .string(userText)])
+            ])
+        ]
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = max(5.0, Double(profile.timeoutMs) / 1000.0)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (h, v) in providerManager?.authorizationHeaders(for: profile.id) ?? [:] {
+            req.setValue(v, forHTTPHeaderField: h)
+        }
+        req.httpBody = try JSONEncoder().encode(reqBody)
+
+        let (data, response) = try await urlSession.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw System2Error.httpError(status, String(data: data, encoding: .utf8) ?? "")
+        }
+
+        struct OpenAIComp: Decodable {
+            struct Choice: Decodable {
+                struct Msg: Decodable { let content: String? }
+                let message: Msg
+            }
+            let choices: [Choice]
+        }
+        let decoded = try JSONDecoder().decode(OpenAIComp.self, from: data)
+        let content = decoded.choices.first?.message.content ?? ""
+        return parseModelJSONOrText(content, title: mode?.name ?? profile.name)
+    }
+
+    private func invokeAnthropicMessages(
+        payload: System2EscalationRequest,
+        profile: ProviderProfile,
+        mode: ModeManifest?
+    ) async throws -> System2Response {
+        let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/messages") else {
+            throw System2Error.invalidEndpoint(profile.baseURL)
+        }
+
+        let mapTSV = payload.semanticMap?.compactTSV(maxNodes: 45) ?? "No semantic map"
+        let sysPrompt = """
+        You are Wingsuit System 2 planner. Reply with JSON:
+        {"steps":[{"tool":"ui.click","node_id":"ax_1","arguments":{}}],"cards":[{"title":"...","bullets":["..."]}],"message":"short 1-sentence summary"}
+        """
+        let reqBody: [String: JSONValue] = [
+            "model": .string(profile.defaultModel),
+            "max_tokens": .number(1024),
+            "system": .array([
+                .object([
+                    "type": .string("text"),
+                    "text": .string(sysPrompt),
+                    "cache_control": .object(["type": .string("ephemeral")])
+                ])
+            ]),
+            "messages": .array([
+                .object([
+                    "role": .string("user"),
+                    "content": .string("Utterance: \(payload.utterance)\n\(mapTSV)")
+                ])
+            ])
+        ]
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = max(5.0, Double(profile.timeoutMs) / 1000.0)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (h, v) in providerManager?.authorizationHeaders(for: profile.id) ?? [:] {
+            req.setValue(v, forHTTPHeaderField: h)
+        }
+        req.httpBody = try JSONEncoder().encode(reqBody)
+
+        let (data, response) = try await urlSession.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw System2Error.httpError(status, String(data: data, encoding: .utf8) ?? "")
+        }
+
+        struct AnthropicResp: Decodable {
+            struct Block: Decodable { let type: String; let text: String? }
+            let content: [Block]
+        }
+        let decoded = try JSONDecoder().decode(AnthropicResp.self, from: data)
+        let text = decoded.content.compactMap(\.text).joined(separator: "\n")
+        return parseModelJSONOrText(text, title: mode?.name ?? "Claude")
+    }
+
+    private func postAgentWebhook(
+        payload: System2EscalationRequest,
+        endpointRaw: String,
+        profile: ProviderProfile?
+    ) async throws -> System2Response {
         guard let url = URL(string: endpointRaw) else {
             throw System2Error.invalidEndpoint(endpointRaw)
         }
@@ -150,9 +360,9 @@ public final class System2Client: @unchecked Sendable {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = max(5.0, Double(resolvedProfile?.timeoutMs ?? 45_000) / 1000.0)
+        request.timeoutInterval = max(5.0, Double(profile?.timeoutMs ?? 45_000) / 1000.0)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let resolvedProfile, let headers = providerManager?.authorizationHeaders(for: resolvedProfile.id), !headers.isEmpty {
+        if let profile, let headers = providerManager?.authorizationHeaders(for: profile.id), !headers.isEmpty {
             for (header, value) in headers {
                 request.setValue(value, forHTTPHeaderField: header)
             }
@@ -181,6 +391,66 @@ public final class System2Client: @unchecked Sendable {
         }
         let plainText = String(data: data, encoding: .utf8)
         return System2Response(message: plainText)
+    }
+
+    private func runAgentCLI(binary: String, arguments: [String]) async throws -> System2Response {
+        guard let execPath = ProviderManager.resolveCLIPath(binary) else {
+            throw System2Error.cliNotFound(binary)
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: execPath)
+            proc.arguments = arguments
+            let stdout = Pipe()
+            let stderr = Pipe()
+            proc.standardOutput = stdout
+            proc.standardError = stderr
+            proc.terminationHandler = { p in
+                let outData = stdout.fileHandleForReading.readDataToEndOfFile()
+                let errData = stderr.fileHandleForReading.readDataToEndOfFile()
+                let outText = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if p.terminationStatus == 0 {
+                    let preview = String(outText.prefix(500))
+                    continuation.resume(returning: System2Response(
+                        cards: [CoachCard(title: binary.capitalized, bullets: preview.isEmpty ? ["Completed"] : [preview])],
+                        message: preview.isEmpty ? "Dispatched to \(binary)." : preview
+                    ))
+                } else {
+                    continuation.resume(throwing: System2Error.httpError(Int(p.terminationStatus), errText.isEmpty ? outText : errText))
+                }
+            }
+            do {
+                try proc.run()
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
+    }
+
+    private func parseModelJSONOrText(_ raw: String, title: String) -> System2Response {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("```") {
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+            if lines.count >= 3 {
+                text = lines.dropFirst().dropLast().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        if let data = text.data(using: .utf8),
+           let parsed = try? JSONDecoder().decode(System2Response.self, from: data) {
+            return parsed
+        }
+        return System2Response(
+            cards: text.isEmpty ? nil : [CoachCard(title: title, bullets: [String(text.prefix(400))])],
+            message: text
+        )
+    }
+
+    private func inferKind(agentId: String) -> ProviderKind {
+        if agentId.contains("claude") { return .claudeCode }
+        if agentId.contains("codex") { return .codexCLI }
+        if agentId.contains("hermes") { return .hermes }
+        return .opencode
     }
 
     private func loadOpenCodeAuthHeader(for targetURL: URL) -> String? {

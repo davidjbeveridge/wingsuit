@@ -5,61 +5,177 @@ import WingsuitRouting
 
 @MainActor
 public final class MCPSettingsViewModel: ObservableObject {
+    public enum SubPane: String, CaseIterable, Identifiable {
+        case inbound = "Inbound MCP & Agents"
+        case outbound = "Outbound MCP Client"
+        public var id: String { rawValue }
+    }
+
+    @Published public var subPane: SubPane = .inbound
     @Published public var agents: [MCPAgentDescriptor] = []
     @Published public var selectedTransports: [String: MCPTransportOption] = [:]
+    @Published public var outboundServers: [OutboundMCPServerConfig] = []
+    @Published public var isLoading: Bool = false
     @Published public var bannerMessage: String?
     @Published public var bannerIsError: Bool = false
     @Published public var showCatalog: Bool = false
     @Published public var showUndetected: Bool = false
 
-    public let installer: MCPAgentInstaller
+    // New Outbound MCP Server sheet/inline fields
+    @Published public var newServerName: String = ""
+    @Published public var newServerTransport: MCPTransportOption = .stdio
+    @Published public var newServerCommand: String = "npx"
+    @Published public var newServerArgsCSV: String = "-y, @modelcontextprotocol/server-filesystem, ~"
+    @Published public var newServerURL: String = "http://127.0.0.1:3000/mcp"
 
-    public init(installer: MCPAgentInstaller) {
+    public let installer: MCPAgentInstaller
+    public let mcpClientManager: MCPClientManager?
+
+    public init(installer: MCPAgentInstaller, mcpClientManager: MCPClientManager? = nil) {
         self.installer = installer
-        refresh()
+        self.mcpClientManager = mcpClientManager
     }
 
     public func refresh() {
-        let inspected = installer.inspectAgents()
-        agents = inspected
-        for agent in inspected {
-            if selectedTransports[agent.id] == nil {
-                selectedTransports[agent.id] = agent.installedTransport ?? .stdio
+        isLoading = true
+        let clientMgr = mcpClientManager
+        let inst = installer
+        Task { @MainActor [weak self] in
+            let inspected = await Task.detached(priority: .utility) {
+                inst.inspectAgents()
+            }.value
+            let outbound = clientMgr?.allServers() ?? []
+
+            guard let self else { return }
+            self.agents = inspected
+            self.outboundServers = outbound
+            for agent in inspected where self.selectedTransports[agent.id] == nil {
+                self.selectedTransports[agent.id] = agent.installedTransport ?? .stdio
             }
+            self.isLoading = false
         }
     }
 
     public func install(agentId: String) {
         let transport = selectedTransports[agentId] ?? .stdio
-        do {
-            let updated = try installer.install(agentId: agentId, transport: transport)
-            bannerIsError = false
-            bannerMessage = "Installed Wingsuit MCP in \(updated.name) (\(updated.configURL.path))."
-            refresh()
-        } catch {
-            bannerIsError = true
-            bannerMessage = error.localizedDescription
+        let inst = installer
+        Task { @MainActor [weak self] in
+            do {
+                let updated = try await Task.detached(priority: .userInitiated) {
+                    try inst.install(agentId: agentId, transport: transport)
+                }.value
+                self?.bannerIsError = false
+                self?.bannerMessage = "Installed Wingsuit MCP in \(updated.name) (\(updated.configURL.path))."
+                self?.refresh()
+            } catch {
+                self?.bannerIsError = true
+                self?.bannerMessage = error.localizedDescription
+            }
         }
     }
 
     public func uninstall(agentId: String) {
+        let inst = installer
+        Task { @MainActor [weak self] in
+            do {
+                let updated = try await Task.detached(priority: .userInitiated) {
+                    try inst.uninstall(agentId: agentId)
+                }.value
+                self?.bannerIsError = false
+                self?.bannerMessage = "Removed Wingsuit MCP from \(updated.name)."
+                self?.refresh()
+            } catch {
+                self?.bannerIsError = true
+                self?.bannerMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func installAllDetected() {
+        let inst = installer
+        Task { @MainActor [weak self] in
+            do {
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try inst.installAllDetected(transport: .stdio)
+                }.value
+                self?.bannerIsError = false
+                self?.bannerMessage = "Installed Wingsuit MCP for all locally detected agents."
+                self?.refresh()
+            } catch {
+                self?.bannerIsError = true
+                self?.bannerMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func importFromLocalAgents() {
+        guard let mgr = mcpClientManager else { return }
+        Task { @MainActor [weak self] in
+            do {
+                let count = try await Task.detached(priority: .userInitiated) {
+                    try mgr.importFromLocalAgents()
+                }.value
+                self?.outboundServers = mgr.allServers()
+                self?.bannerIsError = false
+                self?.bannerMessage = count > 0
+                    ? "Imported \(count) external MCP server(s) from Claude Desktop / OpenCode."
+                    : "No new external MCP servers found in Claude Desktop or OpenCode configs."
+            } catch {
+                self?.bannerIsError = true
+                self?.bannerMessage = "Import failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    public func addOutboundServer() {
+        guard let mgr = mcpClientManager else { return }
+        let name = newServerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        let id = name.lowercased().replacingOccurrences(of: " ", with: "-")
+        let args = newServerArgsCSV.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let server = OutboundMCPServerConfig(
+            id: id,
+            name: name,
+            transport: newServerTransport,
+            command: newServerTransport == .stdio ? newServerCommand : nil,
+            args: newServerTransport == .stdio ? args : [],
+            url: newServerTransport == .http ? newServerURL : nil,
+            enabled: true
+        )
         do {
-            let updated = try installer.uninstall(agentId: agentId)
+            try mgr.upsertServer(server)
+            outboundServers = mgr.allServers()
+            newServerName = ""
             bannerIsError = false
-            bannerMessage = "Removed Wingsuit MCP from \(updated.name)."
-            refresh()
+            bannerMessage = "Added outbound MCP server '\(server.name)'."
         } catch {
             bannerIsError = true
             bannerMessage = error.localizedDescription
         }
     }
 
-    public func installAllDetected() {
+    public func refreshOutboundTools(serverId: String) {
+        guard let mgr = mcpClientManager else { return }
+        Task { @MainActor [weak self] in
+            do {
+                let tools = try await mgr.refreshTools(serverId: serverId)
+                self?.outboundServers = mgr.allServers()
+                self?.bannerIsError = false
+                self?.bannerMessage = "Discovered \(tools.count) tool(s) from '\(serverId)'."
+            } catch {
+                self?.bannerIsError = true
+                self?.bannerMessage = "Probe failed for '\(serverId)': \(error.localizedDescription)"
+            }
+        }
+    }
+
+    public func removeOutboundServer(id: String) {
+        guard let mgr = mcpClientManager else { return }
         do {
-            _ = try installer.installAllDetected(transport: .stdio)
+            try mgr.removeServer(id: id)
+            outboundServers = mgr.allServers()
             bannerIsError = false
-            bannerMessage = "Installed Wingsuit MCP for all locally detected agents."
-            refresh()
+            bannerMessage = "Removed outbound MCP server '\(id)'."
         } catch {
             bannerIsError = true
             bannerMessage = error.localizedDescription
@@ -92,137 +208,271 @@ public struct MCPSettingsView: View {
 
     public var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Picker("MCP Direction", selection: $viewModel.subPane) {
+                        ForEach(MCPSettingsViewModel.SubPane.allCases) { pane in
+                            Text(pane.rawValue).tag(pane)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 420)
+
+                    Spacer()
+
+                    if viewModel.isLoading {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+
                 if let msg = viewModel.bannerMessage {
                     HStack(spacing: 8) {
                         Image(systemName: viewModel.bannerIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                             .foregroundStyle(viewModel.bannerIsError ? .red : .green)
                         Text(msg).font(.system(size: 12))
                         Spacer()
+                        Button("Dismiss") { viewModel.bannerMessage = nil }
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 11))
                     }
                     .padding(10)
                     .background((viewModel.bannerIsError ? Color.red : Color.green).opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                 }
 
-                // Live MCP Server Banner
-                GroupBox("Wingsuit MCP Server Endpoints") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Streamable HTTP Endpoint")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                Text(viewModel.installer.httpEndpointURL)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .textSelection(.enabled)
-                            }
-                            Spacer()
-                            Button("Copy URL") {
-                                viewModel.copyToClipboard(viewModel.installer.httpEndpointURL, label: "HTTP MCP URL")
-                            }
-                        }
-
-                        Divider()
-
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Stdio Bridge Command")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                Text("\(viewModel.installer.executablePath) --mcp")
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .textSelection(.enabled)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            Spacer()
-                            Button("Copy Command") {
-                                viewModel.copyToClipboard("\(viewModel.installer.executablePath) --mcp", label: "stdio command")
-                            }
-                            Button("Copy JSON Snippet") {
-                                viewModel.copyToClipboard(viewModel.installer.snippetJSON(), label: "MCP JSON snippet")
-                            }
-                        }
-
-                        DisclosureGroup("Exposed MCP Tools (\(MCPServer.catalogTools.count)) & Resources (\(MCPServer.catalogResources.count))", isExpanded: $viewModel.showCatalog) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                ForEach(MCPServer.catalogTools) { tool in
-                                    HStack(alignment: .top, spacing: 8) {
-                                        Text(tool.name)
-                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(.cyan)
-                                            .frame(width: 175, alignment: .leading)
-                                        Text(tool.description)
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                Divider()
-                                ForEach(MCPServer.catalogResources) { res in
-                                    HStack(alignment: .top, spacing: 8) {
-                                        Text(res.uri)
-                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(.purple)
-                                            .frame(width: 175, alignment: .leading)
-                                        Text(res.description)
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                            .padding(.top, 6)
-                        }
-                        .font(.system(size: 12, weight: .medium))
-                    }
-                    .padding(8)
-                }
-
-                // Detected Local Agents
-                let detected = viewModel.agents.filter(\.isDetected)
-                let undetected = viewModel.agents.filter { !$0.isDetected }
-
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Locally Detected Agents (\(detected.count))")
-                            .font(.headline)
-                        Text("Existing agent configs are updated non-destructively with a `.wingsuit.bak` backup.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button {
-                        viewModel.refresh()
-                    } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise")
-                    }
-                    Button {
-                        viewModel.installAllDetected()
-                    } label: {
-                        Label("Install All Detected", systemImage: "square.and.arrow.down.on.square")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(detected.isEmpty)
-                }
-
-                VStack(spacing: 10) {
-                    ForEach(detected) { agent in
-                        agentCard(agent)
-                    }
-                }
-
-                if !undetected.isEmpty {
-                    DisclosureGroup("Other Supported Agents (\(undetected.count) not detected on this Mac)", isExpanded: $viewModel.showUndetected) {
-                        VStack(spacing: 10) {
-                            ForEach(undetected) { agent in
-                                agentCard(agent)
-                            }
-                        }
-                        .padding(.top, 8)
-                    }
-                    .font(.system(size: 12, weight: .semibold))
+                if viewModel.subPane == .inbound {
+                    inboundView
+                } else {
+                    outboundView
                 }
             }
             .padding(18)
+        }
+        .onAppear {
+            if viewModel.agents.isEmpty && !viewModel.isLoading {
+                viewModel.refresh()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var inboundView: some View {
+        GroupBox("Wingsuit Inbound MCP Server Endpoints") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Streamable HTTP Endpoint")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Text(viewModel.installer.httpEndpointURL)
+                            .font(.system(size: 12, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                    Spacer()
+                    Button("Copy URL") {
+                        viewModel.copyToClipboard(viewModel.installer.httpEndpointURL, label: "HTTP MCP URL")
+                    }
+                }
+
+                Divider()
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Stdio Bridge Command")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Text("\(viewModel.installer.executablePath) --mcp")
+                            .font(.system(size: 12, design: .monospaced))
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                    Button("Copy Command") {
+                        viewModel.copyToClipboard("\(viewModel.installer.executablePath) --mcp", label: "stdio command")
+                    }
+                    Button("Copy JSON Snippet") {
+                        viewModel.copyToClipboard(viewModel.installer.snippetJSON(), label: "MCP JSON snippet")
+                    }
+                }
+
+                DisclosureGroup("Exposed MCP Tools (\(MCPServer.catalogTools.count)) & Resources (\(MCPServer.catalogResources.count))", isExpanded: $viewModel.showCatalog) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(MCPServer.catalogTools) { tool in
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(tool.name)
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.cyan)
+                                    .frame(width: 175, alignment: .leading)
+                                Text(tool.description)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Divider()
+                        ForEach(MCPServer.catalogResources) { res in
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(res.uri)
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.purple)
+                                    .frame(width: 175, alignment: .leading)
+                                Text(res.description)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+                .font(.system(size: 12, weight: .medium))
+            }
+            .padding(8)
+        }
+
+        let detected = viewModel.agents.filter(\.isDetected)
+        let undetected = viewModel.agents.filter { !$0.isDetected }
+
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Locally Detected Agents (\(detected.count))")
+                    .font(.headline)
+                Text("Existing agent configs are updated non-destructively with a `.wingsuit.bak` backup.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                viewModel.refresh()
+            } label: {
+                Label("Refresh", systemImage: "arrow.clockwise")
+            }
+            Button {
+                viewModel.installAllDetected()
+            } label: {
+                Label("Install All Detected", systemImage: "square.and.arrow.down.on.square")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(detected.isEmpty)
+        }
+
+        VStack(spacing: 10) {
+            ForEach(detected) { agent in
+                agentCard(agent)
+            }
+        }
+
+        if !undetected.isEmpty {
+            DisclosureGroup("Other Supported Agents (\(undetected.count) not detected on this Mac)", isExpanded: $viewModel.showUndetected) {
+                VStack(spacing: 10) {
+                    ForEach(undetected) { agent in
+                        agentCard(agent)
+                    }
+                }
+                .padding(.top, 8)
+            }
+            .font(.system(size: 12, weight: .semibold))
+        }
+    }
+
+    @ViewBuilder
+    private var outboundView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Outbound MCP Servers (\(viewModel.outboundServers.count))")
+                        .font(.headline)
+                    Text("Tools discovered from external MCP servers are indexed into Always-On Auto Router and Routines (`~/.config/wingsuit/mcp.json`).")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Import from Claude / OpenCode") {
+                    viewModel.importFromLocalAgents()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+
+            if viewModel.outboundServers.isEmpty {
+                ContentUnavailableView(
+                    "No Outbound MCP Servers",
+                    systemImage: "cable.connector",
+                    description: Text("Import MCP servers from Claude Desktop or OpenCode, or add a server below.")
+                )
+                .frame(height: 160)
+            } else {
+                ForEach(viewModel.outboundServers) { server in
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                Text(server.name).font(.system(size: 13, weight: .semibold))
+                                Text(server.transport.rawValue.uppercased())
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.cyan)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.cyan.opacity(0.16), in: Capsule())
+                            }
+                            if let cmd = server.command {
+                                Text("\(cmd) \(server.args.joined(separator: " "))")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            } else if let url = server.url {
+                                Text(url)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            if !server.discoveredTools.isEmpty {
+                                Text("Tools: \(server.discoveredTools.joined(separator: ", "))")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                        Spacer()
+                        Button("Discover Tools") {
+                            viewModel.refreshOutboundTools(serverId: server.id)
+                        }
+                        Button("Remove", role: .destructive) {
+                            viewModel.removeOutboundServer(id: server.id)
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+
+            GroupBox("Add Outbound MCP Server") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        TextField("Name (e.g. Linear or Filesystem)", text: $viewModel.newServerName)
+                            .textFieldStyle(.roundedBorder)
+                        Picker("Transport", selection: $viewModel.newServerTransport) {
+                            Text("Stdio").tag(MCPTransportOption.stdio)
+                            Text("HTTP").tag(MCPTransportOption.http)
+                        }
+                        .frame(width: 140)
+                    }
+                    if viewModel.newServerTransport == .stdio {
+                        HStack(spacing: 8) {
+                            TextField("Command (e.g. npx)", text: $viewModel.newServerCommand)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 140)
+                            TextField("Arguments (comma separated)", text: $viewModel.newServerArgsCSV)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    } else {
+                        TextField("Streamable HTTP URL", text: $viewModel.newServerURL)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    HStack {
+                        Spacer()
+                        Button("Add Server") {
+                            viewModel.addOutboundServer()
+                        }
+                        .disabled(viewModel.newServerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .padding(8)
+            }
         }
     }
 

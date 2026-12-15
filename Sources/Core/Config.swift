@@ -21,8 +21,22 @@ public enum WingsuitConfig {
         configRootDirectory.appendingPathComponent("modes", isDirectory: true)
     }
 
+    public static var routinesDirectory: URL {
+        configRootDirectory.appendingPathComponent("routines", isDirectory: true)
+    }
+
     public static var hooksDirectory: URL {
         configRootDirectory.appendingPathComponent("hooks", isDirectory: true)
+    }
+
+    public static var mcpConfigFileURL: URL {
+        configRootDirectory.appendingPathComponent("mcp.json", isDirectory: false)
+    }
+
+    public static var modelsDirectory: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport.appendingPathComponent("Wingsuit/models", isDirectory: true)
     }
 
     public static var transcriptFileURL: URL {
@@ -685,6 +699,8 @@ public struct WingsuitStateSnapshot: Codable, Sendable, Equatable {
     public let hudStatus: HUDStatus
     public let controlOwner: ControlOwner
     public let visibleInScreenshare: Bool
+    public let isListening: Bool
+    public let feedbackMode: FeedbackMode
     public let semanticMap: SemanticMap?
     public let recentUtterances: [UtteranceRecord]
     public let registeredTools: [RegisteredTool]
@@ -695,6 +711,8 @@ public struct WingsuitStateSnapshot: Codable, Sendable, Equatable {
         hudStatus: HUDStatus,
         controlOwner: ControlOwner,
         visibleInScreenshare: Bool,
+        isListening: Bool = true,
+        feedbackMode: FeedbackMode = .silentHUD,
         semanticMap: SemanticMap?,
         recentUtterances: [UtteranceRecord],
         registeredTools: [RegisteredTool]
@@ -704,6 +722,8 @@ public struct WingsuitStateSnapshot: Codable, Sendable, Equatable {
         self.hudStatus = hudStatus
         self.controlOwner = controlOwner
         self.visibleInScreenshare = visibleInScreenshare
+        self.isListening = isListening
+        self.feedbackMode = feedbackMode
         self.semanticMap = semanticMap
         self.recentUtterances = recentUtterances
         self.registeredTools = registeredTools
@@ -716,6 +736,8 @@ public final class RuntimeStateStore: @unchecked Sendable {
         var hudStatus: HUDStatus = .idle
         var controlOwner: ControlOwner = .idle
         var visibleInScreenshare: Bool = false
+        var isListening: Bool = true
+        var feedbackMode: FeedbackMode = .silentHUD
         var recentUtterances: [UtteranceRecord] = []
     }
 
@@ -736,6 +758,22 @@ public final class RuntimeStateStore: @unchecked Sendable {
 
     public func updateScreenshareVisibility(_ visible: Bool) {
         lock.withLock { $0.visibleInScreenshare = visible }
+    }
+
+    public func updateListening(_ listening: Bool) {
+        lock.withLock { $0.isListening = listening }
+    }
+
+    public func updateFeedbackMode(_ mode: FeedbackMode) {
+        lock.withLock { $0.feedbackMode = mode }
+    }
+
+    public func currentFeedbackMode() -> FeedbackMode {
+        lock.withLock { $0.feedbackMode }
+    }
+
+    public func isListening() -> Bool {
+        lock.withLock { $0.isListening }
     }
 
     public func appendUtterance(_ record: UtteranceRecord) {
@@ -760,6 +798,8 @@ public final class RuntimeStateStore: @unchecked Sendable {
                 hudStatus: state.hudStatus,
                 controlOwner: state.controlOwner,
                 visibleInScreenshare: state.visibleInScreenshare,
+                isListening: state.isListening,
+                feedbackMode: state.feedbackMode,
                 semanticMap: semanticMap,
                 recentUtterances: state.recentUtterances,
                 registeredTools: registeredTools

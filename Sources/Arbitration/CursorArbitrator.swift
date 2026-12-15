@@ -349,6 +349,18 @@ public final class CursorArbitrator: @unchecked Sendable {
                 return
             }
 
+            // Global Cmd+Shift+L toggles microphone listening on/off.
+            if keyCode == kVK_ANSI_L && flags.contains([.maskCommand, .maskShift]) && !flags.contains(.maskControl) {
+                publish(async: true) { $0.publish(.toggleListeningRequested) }
+                return
+            }
+
+            // Global Cmd+Shift+V cycles feedback mode (Silent HUD / Spoken Summary / Conversational Voice).
+            if keyCode == kVK_ANSI_V && flags.contains([.maskCommand, .maskShift]) && !flags.contains(.maskControl) {
+                publish(async: true) { $0.publish(.cycleFeedbackModeRequested) }
+                return
+            }
+
             let kind: HIDEventKind = (keyCode == kVK_Escape) ? .escapeKeyDown : .keyDown
             handleIncomingEvent(kind: kind, userData: userData, timestamp: Date(), asyncPublish: true)
             return

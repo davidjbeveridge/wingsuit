@@ -545,6 +545,9 @@ public final class ModeManager: @unchecked Sendable {
 
             if let currentId = state.activeModeId, let updated = loadedSnapshot[currentId] {
                 changedMode = updated
+            } else if let autoMode = loadedSnapshot["auto"] {
+                state.activeModeId = autoMode.id
+                changedMode = autoMode
             } else if let pilot = loadedSnapshot["pilot"] {
                 state.activeModeId = pilot.id
                 changedMode = pilot

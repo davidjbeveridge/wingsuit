@@ -8,20 +8,28 @@ public final class DiagnosticsViewModel: ObservableObject {
     @Published public var selectedCategory: String = "all"
     @Published public var minLevel: LogSeverity = .info
     @Published public var statusMessage: String?
+    @Published public var isLoading: Bool = false
 
     public static let categories = ["all", "app", "ui", "sensors", "arbitration", "actuators", "routing", "watchdog"]
 
-    public init() {
-        refresh()
-    }
+    public init() {}
 
     public func refresh() {
-        let all = WingsuitDiagnostics.fetchRecentEntries(sinceSeconds: 3600, maxCount: 500)
-        entries = all.filter { entry in
-            let matchesCategory = (selectedCategory == "all") || (entry.category == selectedCategory)
-            let matchesLevel = entry.level.rank >= minLevel.rank
-            return matchesCategory && matchesLevel
-        }.reversed()
+        let cat = selectedCategory
+        let levelRank = minLevel.rank
+        isLoading = true
+        Task { @MainActor [weak self] in
+            let filtered = await Task.detached(priority: .utility) {
+                let all = WingsuitDiagnostics.fetchRecentEntries(sinceSeconds: 3600, maxCount: 500)
+                return all.filter { entry in
+                    let matchesCategory = (cat == "all") || (entry.category == cat)
+                    let matchesLevel = entry.level.rank >= levelRank
+                    return matchesCategory && matchesLevel
+                }.reversed() as [LogEntry]
+            }.value
+            self?.entries = filtered
+            self?.isLoading = false
+        }
     }
 
     public func copyLogStreamCommand() {
@@ -36,12 +44,17 @@ public final class DiagnosticsViewModel: ObservableObject {
     }
 
     public func exportLog() {
-        do {
-            let url = try WingsuitDiagnostics.exportLogsToFile()
-            statusMessage = "Exported to \(url.path)"
-            NSWorkspace.shared.activateFileViewerSelecting([url])
-        } catch {
-            statusMessage = "Export failed: \(error.localizedDescription)"
+        statusMessage = "Exporting logs…"
+        Task { @MainActor [weak self] in
+            do {
+                let url = try await Task.detached(priority: .utility) {
+                    try WingsuitDiagnostics.exportLogsToFile()
+                }.value
+                self?.statusMessage = "Exported to \(url.path)"
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } catch {
+                self?.statusMessage = "Export failed: \(error.localizedDescription)"
+            }
         }
     }
 }
@@ -102,6 +115,10 @@ public struct DiagnosticsSettingsView: View {
 
                 Spacer()
 
+                if viewModel.isLoading {
+                    ProgressView().controlSize(.small)
+                }
+
                 Button {
                     viewModel.refresh()
                 } label: {
@@ -119,7 +136,7 @@ public struct DiagnosticsSettingsView: View {
 
             if viewModel.entries.isEmpty {
                 ContentUnavailableView(
-                    "No Matching Log Entries",
+                    viewModel.isLoading ? "Loading Unified Logs…" : "No Matching Log Entries",
                     systemImage: "doc.text.magnifyingglass",
                     description: Text("Unified log entries for subsystem `com.wingsuit.app` will appear here once emitted.")
                 )
@@ -154,6 +171,11 @@ public struct DiagnosticsSettingsView: View {
             }
         }
         .padding(18)
+        .onAppear {
+            if viewModel.entries.isEmpty && !viewModel.isLoading {
+                viewModel.refresh()
+            }
+        }
     }
 
     private func color(for level: LogSeverity) -> Color {

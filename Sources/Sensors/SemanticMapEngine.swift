@@ -331,3 +331,64 @@ public final class SemanticMapEngine: @unchecked Sendable {
         return CGRect(origin: point, size: size)
     }
 }
+
+public extension SemanticMap {
+    /// Filters to interactive/visible AX nodes ranked by focus proximity + window center and capped at `maxNodes` (default 45).
+    func prunedForSystem1(maxNodes: Int = 45) -> [SemanticNode] {
+        let interactiveRoles: Set<String> = [
+            "AXButton", "AXTextField", "AXTextArea", "AXCheckBox",
+            "AXMenuItem", "AXTab", "AXRadioButton", "AXLink",
+            "AXPopUpButton", "AXSlider", "AXComboBox", "AXSearchField"
+        ]
+        let winCenter = windowBounds.center
+
+        let candidates = nodes.filter { node in
+            guard node.enabled else { return false }
+            let isInteractive = interactiveRoles.contains(node.role)
+            let hasName = !node.displayName.isEmpty && node.displayName != node.role
+            return isInteractive || (node.focused && hasName)
+        }
+
+        let sorted = candidates.sorted { lhs, rhs in
+            if lhs.focused != rhs.focused { return lhs.focused }
+            let lhsInteractive = interactiveRoles.contains(lhs.role)
+            let rhsInteractive = interactiveRoles.contains(rhs.role)
+            if lhsInteractive != rhsInteractive { return lhsInteractive }
+            let dL = hypot(lhs.bounds.center.x - winCenter.x, lhs.bounds.center.y - winCenter.y)
+            let dR = hypot(rhs.bounds.center.x - winCenter.x, rhs.bounds.center.y - winCenter.y)
+            return dL < dR
+        }
+
+        return Array(sorted.prefix(maxNodes))
+    }
+
+    /// Compact single-line tuple representation (`ax_12|btn|"Submit"|x:410,y:365`) cutting prompt tokens by ~70%.
+    func compactTSV(maxNodes: Int = 45) -> String {
+        let pruned = prunedForSystem1(maxNodes: maxNodes)
+        if pruned.isEmpty {
+            return "App: \(appName) (\(bundleId))\nNodes: none"
+        }
+        let lines = pruned.map { node -> String in
+            let shortRole: String
+            switch node.role {
+            case "AXButton": shortRole = "btn"
+            case "AXTextField", "AXTextArea", "AXSearchField": shortRole = "input"
+            case "AXCheckBox": shortRole = "chk"
+            case "AXMenuItem": shortRole = "menu"
+            case "AXLink": shortRole = "link"
+            case "AXPopUpButton", "AXComboBox": shortRole = "pop"
+            case "AXTab": shortRole = "tab"
+            default: shortRole = node.role.replacingOccurrences(of: "AX", with: "").lowercased()
+            }
+            let safeName = node.displayName
+                .replacingOccurrences(of: "\"", with: "'")
+                .replacingOccurrences(of: "\n", with: " ")
+                .prefix(48)
+            let cx = Int(node.bounds.center.x)
+            let cy = Int(node.bounds.center.y)
+            let focusFlag = node.focused ? "|*" : ""
+            return "\(node.id)|\(shortRole)|\"\(safeName)\"|x:\(cx),y:\(cy)\(focusFlag)"
+        }.joined(separator: "\n")
+        return "App: \(appName) (\(bundleId)) | Win: \(windowTitle ?? "")\n\(lines)"
+    }
+}

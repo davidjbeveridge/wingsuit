@@ -16,13 +16,13 @@ struct ProviderManagerTests {
         let manager = ProviderManager(fileURL: fileURL, secretStore: secretStore)
 
         let presets = manager.allProfiles()
-        #expect(presets.count >= 6)
-        #expect(manager.defaultProfile(for: .system1)?.id == "local-mlx")
-        #expect(manager.defaultProfile(for: .system2)?.id == "local-opencode")
+        #expect(presets.count >= 10)
+        #expect(manager.defaultProfile(for: .system1)?.id == "wingsuit-local-mlx")
+        #expect(manager.defaultProfile(for: .system2)?.id == "apple-intelligence")
 
-        try manager.setAPIKey("sk-super-secret-value", for: "openai")
-        #expect(manager.hasSecret(for: "openai") == true)
-        #expect(manager.authorizationHeaders(for: "openai")["Authorization"] == "Bearer sk-super-secret-value")
+        try manager.setAPIKey("sk-super-secret-value", for: "openai-api")
+        #expect(manager.hasSecret(for: "openai-api") == true)
+        #expect(manager.authorizationHeaders(for: "openai-api")["Authorization"] == "Bearer sk-super-secret-value")
 
         // Ensure secret is never written into providers.json
         let jsonText = try String(contentsOf: fileURL, encoding: .utf8)
@@ -30,8 +30,8 @@ struct ProviderManagerTests {
 
         // Reload from disk using same store
         let reloaded = ProviderManager(fileURL: fileURL, secretStore: secretStore)
-        #expect(reloaded.profile(id: "openai")?.defaultModel == "gpt-4.1-mini")
-        #expect(reloaded.authorizationHeaders(for: "openai")["Authorization"] == "Bearer sk-super-secret-value")
+        #expect(reloaded.profile(id: "openai-api")?.defaultModel == "gpt-4.1-mini")
+        #expect(reloaded.authorizationHeaders(for: "openai-api")["Authorization"] == "Bearer sk-super-secret-value")
     }
 
     @Test("Resolves Anthropic, OAuth2, Basic, and Custom Header auth headers")

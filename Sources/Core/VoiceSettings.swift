@@ -1,0 +1,190 @@
+import Foundation
+import os
+
+public enum FeedbackMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case silentHUD = "silent_hud"
+    case spokenSummary = "spoken_summary"
+    case conversationalVoice = "conversational_voice"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .silentHUD: return "Silent HUD"
+        case .spokenSummary: return "Spoken Summary"
+        case .conversationalVoice: return "Conversational Voice"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .silentHUD: return "Silent"
+        case .spokenSummary: return "Speak"
+        case .conversationalVoice: return "Live Voice"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .silentHUD: return "eye.fill"
+        case .spokenSummary: return "speaker.wave.2.fill"
+        case .conversationalVoice: return "waveform.circle.fill"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .silentHUD:
+            return "Visual-only status pill, highlight rings, and cards. Zero audio output."
+        case .spokenSummary:
+            return "Speaks a concise 1-sentence confirmation after executing an action or routine."
+        case .conversationalVoice:
+            return "Continuous interruptible voice loop with barge-in AEC; auto-reverts after idle timeout."
+        }
+    }
+
+    public func next() -> FeedbackMode {
+        switch self {
+        case .silentHUD: return .spokenSummary
+        case .spokenSummary: return .conversationalVoice
+        case .conversationalVoice: return .silentHUD
+        }
+    }
+}
+
+public enum STTEngineChoice: String, Codable, Sendable, CaseIterable, Identifiable {
+    case hexWithAppleFallback = "hex_with_apple_fallback"
+    case appleSpeech = "apple_speech"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .hexWithAppleFallback: return "Hex Stream (Apple Speech fallback)"
+        case .appleSpeech: return "Apple On-Device Speech"
+        }
+    }
+}
+
+public enum TTSEngineChoice: String, Codable, Sendable, CaseIterable, Identifiable {
+    case kokoroWithAVSpeechFallback = "kokoro_with_avspeech_fallback"
+    case appleAVSpeech = "apple_avspeech"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .kokoroWithAVSpeechFallback: return "Kokoro Local TTS (AVSpeech fallback)"
+        case .appleAVSpeech: return "Apple Enhanced System Voice"
+        }
+    }
+}
+
+public struct WingsuitSettings: Codable, Sendable, Equatable {
+    public var defaultFeedbackMode: FeedbackMode
+    public var sttEngine: STTEngineChoice
+    public var ttsEngine: TTSEngineChoice
+    public var preferredVoiceIdentifier: String?
+    public var conversationalIdleTimeoutSec: Int
+    public var launchAtLogin: Bool
+    public var listeningEnabledByDefault: Bool
+    public var hasCompletedOnboarding: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case defaultFeedbackMode = "default_feedback_mode"
+        case sttEngine = "stt_engine"
+        case ttsEngine = "tts_engine"
+        case preferredVoiceIdentifier = "preferred_voice_identifier"
+        case conversationalIdleTimeoutSec = "conversational_idle_timeout_sec"
+        case launchAtLogin = "launch_at_login"
+        case listeningEnabledByDefault = "listening_enabled_by_default"
+        case hasCompletedOnboarding = "has_completed_onboarding"
+    }
+
+    public init(
+        defaultFeedbackMode: FeedbackMode = .silentHUD,
+        sttEngine: STTEngineChoice = .hexWithAppleFallback,
+        ttsEngine: TTSEngineChoice = .kokoroWithAVSpeechFallback,
+        preferredVoiceIdentifier: String? = nil,
+        conversationalIdleTimeoutSec: Int = 30,
+        launchAtLogin: Bool = false,
+        listeningEnabledByDefault: Bool = true,
+        hasCompletedOnboarding: Bool = false
+    ) {
+        self.defaultFeedbackMode = defaultFeedbackMode
+        self.sttEngine = sttEngine
+        self.ttsEngine = ttsEngine
+        self.preferredVoiceIdentifier = preferredVoiceIdentifier
+        self.conversationalIdleTimeoutSec = conversationalIdleTimeoutSec
+        self.launchAtLogin = launchAtLogin
+        self.listeningEnabledByDefault = listeningEnabledByDefault
+        self.hasCompletedOnboarding = hasCompletedOnboarding
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.defaultFeedbackMode = try c.decodeIfPresent(FeedbackMode.self, forKey: .defaultFeedbackMode) ?? .silentHUD
+        self.sttEngine = try c.decodeIfPresent(STTEngineChoice.self, forKey: .sttEngine) ?? .hexWithAppleFallback
+        self.ttsEngine = try c.decodeIfPresent(TTSEngineChoice.self, forKey: .ttsEngine) ?? .kokoroWithAVSpeechFallback
+        self.preferredVoiceIdentifier = try c.decodeIfPresent(String.self, forKey: .preferredVoiceIdentifier)
+        self.conversationalIdleTimeoutSec = try c.decodeIfPresent(Int.self, forKey: .conversationalIdleTimeoutSec) ?? 30
+        self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
+        self.listeningEnabledByDefault = try c.decodeIfPresent(Bool.self, forKey: .listeningEnabledByDefault) ?? true
+        self.hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
+    }
+}
+
+/// Persists global Wingsuit settings (`~/.config/wingsuit/settings.json`).
+public final class SettingsStore: @unchecked Sendable {
+    public let fileURL: URL
+    private let lock = OSAllocatedUnfairLock<WingsuitSettings>(initialState: WingsuitSettings())
+
+    public init(fileURL: URL = WingsuitConfig.configRootDirectory.appendingPathComponent("settings.json")) {
+        self.fileURL = fileURL
+        load()
+    }
+
+    public func load() {
+        if let data = try? Data(contentsOf: fileURL),
+           let decoded = try? JSONDecoder().decode(WingsuitSettings.self, from: data) {
+            lock.withLock { $0 = decoded }
+        }
+    }
+
+    public func current() -> WingsuitSettings {
+        lock.withLock { $0 }
+    }
+
+    public func update(_ transform: (inout WingsuitSettings) -> Void) {
+        var next = current()
+        transform(&next)
+        save(next)
+    }
+
+    public func save(_ settings: WingsuitSettings) {
+        lock.withLock { $0 = settings }
+        let dir = fileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(settings) {
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+
+    /// Resets user config directories and onboarding flag so first-launch setup can be tested cleanly.
+    public static func resetAllUserConfig(
+        configRoot: URL = WingsuitConfig.configRootDirectory,
+        clearDefaults: Bool = true
+    ) {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: configRoot.path) {
+            try? fm.removeItem(at: configRoot)
+        }
+        if clearDefaults {
+            for key in UserDefaults.standard.dictionaryRepresentation().keys where key.hasPrefix("wingsuit.") {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+    }
+}
