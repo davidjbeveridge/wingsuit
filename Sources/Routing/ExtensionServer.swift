@@ -234,7 +234,7 @@ public final class ExtensionServer: @unchecked Sendable {
         let snapshot = stateStore.snapshot(
             activeModeId: active?.id,
             availableModes: modeManager.allModes().map(\.id),
-            semanticMap: semanticMapEngine.latestMap(),
+            semanticMap: semanticMapEngine.latestEffectiveMap(),
             registeredTools: toolRegistry.allTools()
         )
         let encoder = JSONEncoder()

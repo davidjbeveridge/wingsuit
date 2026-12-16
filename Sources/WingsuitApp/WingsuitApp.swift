@@ -56,6 +56,7 @@ final class WingsuitOrchestrator: @unchecked Sendable {
     private struct State: Sendable {
         var orchestratorTask: Task<Void, Never>?
         var dirtyRectRefreshTask: Task<Void, Never>?
+        var periodicPerceptionTask: Task<Void, Never>?
         var pendingDelimiterScreenshotBase64: String?
         var pendingDelimiterMap: SemanticMap?
     }
@@ -110,19 +111,53 @@ final class WingsuitOrchestrator: @unchecked Sendable {
                 await self.handleEvent(event)
             }
         }
-        lock.withLock { $0.orchestratorTask = task }
+        let perceptionTask = Task.detached(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(2500))
+                guard let self, !Task.isCancelled else { break }
+                guard self.hexAudioBridge.isListeningEnabled(),
+                      ScreenStream.hasScreenCapturePermission(),
+                      let mode = self.modeManager.activeMode(),
+                      let axConfig = mode.sensors.vision?.axTree,
+                      axConfig.enabled else {
+                    continue
+                }
+                if let map = await self.semanticMapEngine.captureFrontmostMap(config: axConfig, throttleBackground: true),
+                   self.semanticMapEngine.shouldRefreshBackgroundOCR(for: map) {
+                    let cropRect = (map.windowBounds.width > 50 && map.windowBounds.height > 50) ? map.windowBounds.cgRect : nil
+                    do {
+                        let jpeg = try await self.screenStream.captureJPEGSnapshot(cropRect: cropRect, maxDimension: 1280, quality: 0.70)
+                        _ = await self.semanticMapEngine.augmentWithOCR(
+                            map: map,
+                            pngData: jpeg,
+                            imageBounds: cropRect.map { SemanticRect($0) },
+                            force: true
+                        )
+                    } catch {
+                        WingsuitLog.sensors.error("Periodic OCR snapshot failed: \(error.localizedDescription, privacy: .public)")
+                    }
+                }
+            }
+        }
+        lock.withLock {
+            $0.orchestratorTask = task
+            $0.periodicPerceptionTask = perceptionTask
+        }
     }
 
     func stop() {
-        let (orch, dirty) = lock.withLock { state -> (Task<Void, Never>?, Task<Void, Never>?) in
+        let (orch, dirty, perception) = lock.withLock { state -> (Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
             let o = state.orchestratorTask
             let d = state.dirtyRectRefreshTask
+            let p = state.periodicPerceptionTask
             state.orchestratorTask = nil
             state.dirtyRectRefreshTask = nil
-            return (o, d)
+            state.periodicPerceptionTask = nil
+            return (o, d, p)
         }
         orch?.cancel()
         dirty?.cancel()
+        perception?.cancel()
     }
 
     func applyActiveMode(_ mode: ModeManifest) async {
@@ -296,14 +331,21 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
             let cropRect = (map.windowBounds.width > 50 && map.windowBounds.height > 50) ? map.windowBounds.cgRect : nil
-            guard let png = try? await self.screenStream.capturePNGSnapshot(cropRect: cropRect) else { return }
-            let augmented = await self.semanticMapEngine.augmentWithOCRIfSparse(
+            let jpeg: Data
+            do {
+                jpeg = try await self.screenStream.captureJPEGSnapshot(cropRect: cropRect, maxDimension: 1280, quality: 0.70)
+            } catch {
+                WingsuitLog.sensors.error("Background OCR snapshot failed: \(error.localizedDescription, privacy: .public)")
+                return
+            }
+            let augmented = await self.semanticMapEngine.augmentWithOCR(
                 map: map,
-                pngData: png,
-                imageBounds: cropRect.map { SemanticRect($0) }
+                pngData: jpeg,
+                imageBounds: cropRect.map { SemanticRect($0) },
+                force: true
             )
             let appNames = await DesktopContext.capture(previousApp: self.semanticMapEngine.previousExternalAppInfo()).runningApps.map(\.name)
-            let nodeNames = augmented.prunedForSystem1(maxNodes: 60).map(\.displayName)
+            let nodeNames = augmented.prunedForSystem1(maxNodes: 80).map(\.displayName)
             self.hexAudioBridge.updateContextualVocabulary(appNames + nodeNames)
         }
     }
@@ -374,9 +416,10 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             currentMap = cachedDelimiterMap
         } else if axConfig.enabled {
             let freshAX = await semanticMapEngine.captureFrontmostMap(config: axConfig, throttleBackground: false)
-            if let freshAX, freshAX.prunedForSystem1().count < 3,
+            if let freshAX,
                let augmented = semanticMapEngine.latestEffectiveMap(),
-               augmented.bundleId == freshAX.bundleId {
+               augmented.bundleId == freshAX.bundleId,
+               augmented.windowTitle == freshAX.windowTitle {
                 currentMap = augmented
             } else {
                 currentMap = freshAX
@@ -491,17 +534,63 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         axConfig: AXTreeConfig,
         enrichedContext: [String: JSONValue]
     ) async {
+        let clauses = System1Router.splitCompoundClauses(utterance)
+        var loopMap = currentMap
+        var loopDesktopContext = desktopContext
+
+        for (clauseIndex, clause) in clauses.enumerated() {
+            if clauseIndex > 0 {
+                try? await Task.sleep(for: .milliseconds(220))
+                if axConfig.enabled {
+                    loopMap = await semanticMapEngine.captureFrontmostMap(config: axConfig, throttleBackground: false)
+                }
+                loopDesktopContext = await DesktopContext.capture(previousApp: semanticMapEngine.previousExternalAppInfo())
+            }
+
+            let ok = await runSingleUIPilotClause(
+                utterance: clause,
+                kind: kind,
+                mode: mode,
+                currentMap: loopMap,
+                desktopContext: loopDesktopContext,
+                axConfig: axConfig,
+                enrichedContext: enrichedContext,
+                speakCompletion: clauseIndex == clauses.count - 1
+            )
+            if !ok {
+                break
+            }
+        }
+    }
+
+    private func runSingleUIPilotClause(
+        utterance: String,
+        kind: UtteranceKind,
+        mode: ModeManifest,
+        currentMap: SemanticMap?,
+        desktopContext: DesktopContext?,
+        axConfig: AXTreeConfig,
+        enrichedContext: [String: JSONValue],
+        speakCompletion: Bool
+    ) async -> Bool {
         var effectiveMap = semanticMapEngine.latestEffectiveMap() ?? currentMap
+        if let currentMap, effectiveMap?.bundleId != currentMap.bundleId || effectiveMap?.windowTitle != currentMap.windowTitle {
+            effectiveMap = currentMap
+        }
+        let hasOCRNodes = effectiveMap?.nodes.contains(where: { $0.id.hasPrefix("ocr_") }) == true
+        let needsOCRRefresh = !hasOCRNodes || (effectiveMap.map { semanticMapEngine.shouldRefreshBackgroundOCR(for: $0) } ?? true)
+
         var screenshotData: Data?
-        if (effectiveMap?.prunedForSystem1().count ?? 0) < 3, ScreenStream.hasScreenCapturePermission() {
+        if ScreenStream.hasScreenCapturePermission(), needsOCRRefresh {
             let cropRect = (effectiveMap?.windowBounds).flatMap { ($0.width > 50 && $0.height > 50) ? $0.cgRect : nil }
-            if let png = try? await screenStream.capturePNGSnapshot(cropRect: cropRect) {
-                screenshotData = png
+            if let jpeg = try? await screenStream.captureJPEGSnapshot(cropRect: cropRect, maxDimension: 1280, quality: 0.72) {
+                screenshotData = jpeg
                 if let map = effectiveMap {
-                    effectiveMap = await semanticMapEngine.augmentWithOCRIfSparse(
+                    effectiveMap = await semanticMapEngine.augmentWithOCR(
                         map: map,
-                        pngData: png,
-                        imageBounds: cropRect.map { SemanticRect($0) }
+                        pngData: jpeg,
+                        imageBounds: cropRect.map { SemanticRect($0) },
+                        force: true
                     )
                 } else {
                     let screenSize = await MainActor.run {
@@ -510,7 +599,7 @@ final class WingsuitOrchestrator: @unchecked Sendable {
                     let fallbackBounds = cropRect.map { SemanticRect($0) }
                         ?? SemanticRect(x: 0, y: 0, width: screenSize.width, height: screenSize.height)
                     effectiveMap = await semanticMapEngine.buildOCRMapFromScreenshot(
-                        pngData: png,
+                        pngData: jpeg,
                         appName: desktopContext?.frontmostAppName ?? "Screen",
                         bundleId: desktopContext?.frontmostBundleId ?? "screen.ocr",
                         imageBounds: fallbackBounds
@@ -531,32 +620,37 @@ final class WingsuitOrchestrator: @unchecked Sendable {
 
         switch decision {
         case .toolCall(let step, _):
-            await executePilotSteps(
+            return await executePilotSteps(
                 [step],
                 utterance: utterance,
                 kind: kind,
                 effectiveMap: effectiveMap,
                 axConfig: axConfig,
                 enrichedContext: enrichedContext,
-                mode: mode
+                mode: mode,
+                speakCompletion: speakCompletion
             )
 
         case .toolSteps(let steps, _):
-            await executePilotSteps(
+            return await executePilotSteps(
                 steps,
                 utterance: utterance,
                 kind: kind,
                 effectiveMap: effectiveMap,
                 axConfig: axConfig,
                 enrichedContext: enrichedContext,
-                mode: mode
+                mode: mode,
+                speakCompletion: speakCompletion
             )
 
         case .coachCard(let card):
             eventBus.publish(.coachCardPush(card))
             stateStore.updateHUDStatus(.idle)
             eventBus.publish(.hudStatusChanged(.idle))
-            await voiceFeedback.speakIfEnabled(card.bullets.first ?? card.title)
+            if speakCompletion {
+                await voiceFeedback.speakIfEnabled(card.bullets.first ?? card.title)
+            }
+            return true
 
         case .escalate(let reason):
             await escalateToSystem2(
@@ -567,13 +661,16 @@ final class WingsuitOrchestrator: @unchecked Sendable {
                 context: enrichedContext,
                 mode: mode
             )
+            return false
 
         case .noop:
             stateStore.updateHUDStatus(.idle)
             eventBus.publish(.hudStatusChanged(.idle))
+            return true
         }
     }
 
+    @discardableResult
     private func executePilotSteps(
         _ steps: [ActionStep],
         utterance: String,
@@ -581,9 +678,10 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         effectiveMap: SemanticMap?,
         axConfig: AXTreeConfig,
         enrichedContext: [String: JSONValue],
-        mode: ModeManifest
-    ) async {
-        guard let primary = steps.first else { return }
+        mode: ModeManifest,
+        speakCompletion: Bool = true
+    ) async -> Bool {
+        guard let primary = steps.first else { return false }
         WingsuitLog.actuators.notice("Executing \(steps.count) step(s) starting with '\(primary.tool, privacy: .public)' (node=\(primary.nodeId ?? "none", privacy: .public))")
         let execResult = await actionExecutor.execute(steps: steps, mode: mode)
         switch execResult {
@@ -596,14 +694,18 @@ final class WingsuitOrchestrator: @unchecked Sendable {
                 context: enrichedContext,
                 mode: mode
             )
+            return false
         case .executed:
-            if steps.count > 1 {
-                await voiceFeedback.speakIfEnabled("Done.")
-            } else if let targetDesc = primary.nodeId ?? primary.arguments["text"]?.stringValue ?? primary.arguments["app"]?.stringValue {
-                await voiceFeedback.speakIfEnabled("Done: \(primary.tool) on \(targetDesc).")
-            } else {
-                await voiceFeedback.speakIfEnabled("Executed \(primary.tool).")
+            if speakCompletion {
+                if steps.count > 1 {
+                    await voiceFeedback.speakIfEnabled("Done.")
+                } else if let targetDesc = primary.nodeId ?? primary.arguments["text"]?.stringValue ?? primary.arguments["app"]?.stringValue {
+                    await voiceFeedback.speakIfEnabled("Done: \(primary.tool) on \(targetDesc).")
+                } else {
+                    await voiceFeedback.speakIfEnabled("Executed \(primary.tool).")
+                }
             }
+            return true
         case .blocked(let reason), .failed(let reason):
             WingsuitLog.actuators.error("ActionExecutor \(primary.tool, privacy: .public) did not complete: \(reason, privacy: .public)")
             eventBus.publish(.coachCardPush(CoachCard(
@@ -614,13 +716,16 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             )))
             stateStore.updateHUDStatus(.idle)
             eventBus.publish(.hudStatusChanged(.idle))
+            return false
         case .yieldedToHuman:
             WingsuitLog.actuators.notice("ActionExecutor yielded to human cursor")
             stateStore.updateHUDStatus(.humanYield)
             eventBus.publish(.hudStatusChanged(.humanYield))
+            return false
         case .aborted:
             stateStore.updateHUDStatus(.idle)
             eventBus.publish(.hudStatusChanged(.idle))
+            return false
         }
     }
 
@@ -651,7 +756,7 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         case .shellScript:
             let cmd = RoutineManager.renderTemplate(
                 routine.shellCommand ?? renderedPrompt,
-                variables: buildContextVariables(utterance: renderedPrompt, map: semanticMapEngine.latestMap(), base: [:])
+                variables: buildContextVariables(utterance: renderedPrompt, map: semanticMapEngine.latestEffectiveMap(), base: [:])
             )
             let output = await runShellCommand(cmd)
             let snippet = output.isEmpty ? "Completed with no output." : String(output.prefix(240))
@@ -678,7 +783,7 @@ final class WingsuitOrchestrator: @unchecked Sendable {
 
         case .uiPrompt:
             if let active = mode ?? modeManager.activeMode() {
-                let map = semanticMapEngine.latestMap()
+                let map = semanticMapEngine.latestEffectiveMap()
                 await runUIPilotPath(
                     utterance: renderedPrompt,
                     kind: .command,

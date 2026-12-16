@@ -302,7 +302,7 @@ public final class MCPServer: @unchecked Sendable {
             let snapshot = stateStore.snapshot(
                 activeModeId: modeManager.activeMode()?.id,
                 availableModes: modeManager.allModes().map(\.id),
-                semanticMap: semanticMapEngine.latestMap(),
+                semanticMap: semanticMapEngine.latestEffectiveMap(),
                 registeredTools: toolRegistry.allTools()
             )
             return textResult(encodeJSON(snapshot))
@@ -313,7 +313,7 @@ public final class MCPServer: @unchecked Sendable {
             if refresh {
                 map = await semanticMapEngine.captureFrontmostMap(config: AXTreeConfig())
             } else {
-                map = semanticMapEngine.latestMap()
+                map = semanticMapEngine.latestEffectiveMap()
             }
             if let map {
                 return textResult(encodeJSON(map))
@@ -444,14 +444,14 @@ public final class MCPServer: @unchecked Sendable {
             let snapshot = stateStore.snapshot(
                 activeModeId: modeManager.activeMode()?.id,
                 availableModes: modeManager.allModes().map(\.id),
-                semanticMap: semanticMapEngine.latestMap(),
+                semanticMap: semanticMapEngine.latestEffectiveMap(),
                 registeredTools: toolRegistry.allTools()
             )
             text = encodeJSON(snapshot)
         case "wingsuit://modes":
             text = encodeJSON(modeManager.allModes())
         case "wingsuit://semantic-map":
-            if let map = semanticMapEngine.latestMap() {
+            if let map = semanticMapEngine.latestEffectiveMap() {
                 text = encodeJSON(map)
             } else {
                 text = "null"

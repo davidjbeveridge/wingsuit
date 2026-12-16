@@ -32,6 +32,7 @@ public final class SemanticMapEngine: @unchecked Sendable {
         var previousExternalApp: RunningAppInfo?
         var enhancedAXPids: Set<pid_t> = []
         var isCapturing: Bool = false
+        var isPerformingOCR: Bool = false
         var lastCaptureStartedAt: Date?
     }
 
@@ -39,6 +40,7 @@ public final class SemanticMapEngine: @unchecked Sendable {
     private let cacheDirectory: URL
     private let lock = OSAllocatedUnfairLock(initialState: State())
     private let axQueue = DispatchQueue(label: "com.wingsuit.ax-walker", qos: .utility)
+    private let ocrQueue = DispatchQueue(label: "com.wingsuit.vision-ocr", qos: .utility)
     private let maxNodes = 400
     private let axMessagingTimeoutSec: Float = 0.25
     private let walkDeadlineSeconds: TimeInterval = 0.18
@@ -67,8 +69,7 @@ public final class SemanticMapEngine: @unchecked Sendable {
             if let visual = state.latestVisualAugmentedMap,
                let base = state.latestMap,
                visual.bundleId == base.bundleId,
-               now.timeIntervalSince(state.lastOCRAt) < 4.0,
-               base.prunedForSystem1().count < 3 {
+               now.timeIntervalSince(state.lastOCRAt) < 6.0 {
                 return visual
             }
             return state.latestMap
@@ -76,10 +77,12 @@ public final class SemanticMapEngine: @unchecked Sendable {
     }
 
     public func shouldRefreshBackgroundOCR(for map: SemanticMap) -> Bool {
-        guard map.prunedForSystem1().count < 3 else { return false }
         let now = Date()
         return lock.withLock { state in
-            now.timeIntervalSince(state.lastOCRAt) >= 1.5
+            if state.isPerformingOCR { return false }
+            if state.latestVisualAugmentedMap?.bundleId != map.bundleId { return true }
+            if state.latestVisualAugmentedMap?.windowTitle != map.windowTitle { return true }
+            return now.timeIntervalSince(state.lastOCRAt) >= 2.0
         }
     }
 
@@ -234,20 +237,36 @@ public final class SemanticMapEngine: @unchecked Sendable {
         }
     }
 
-    /// Region-prioritized Vision OCR fallback when an app (e.g. Chromium canvas, Vivaldi tabs, Electron) exposes < 3 interactive AX nodes.
+    /// Backwards-compatible sparse OCR wrapper forwarding to continuous fused `augmentWithOCR`.
     public func augmentWithOCRIfSparse(
         map: SemanticMap,
         pngData: Data,
         imageBounds: SemanticRect? = nil
     ) async -> SemanticMap {
-        guard map.prunedForSystem1().count < 3 else { return map }
+        await augmentWithOCR(map: map, pngData: pngData, imageBounds: imageBounds, force: false)
+    }
+
+    /// Region-prioritized accurate Vision OCR fused onto AX nodes (top chrome/tabs, sidebars, body) with deduplication.
+    public func augmentWithOCR(
+        map: SemanticMap,
+        pngData: Data,
+        imageBounds: SemanticRect? = nil,
+        force: Bool = true
+    ) async -> SemanticMap {
+        if !force && map.prunedForSystem1().count >= 3 {
+            return map
+        }
 
         let existing = map
         let refBounds = imageBounds ?? map.windowBounds
         let win = map.windowBounds
+        let existingAXInteractive = existing.nodes.filter {
+            $0.role != "AXWindow" && $0.role != "AXWebArea" && !$0.displayName.isEmpty
+        }
 
+        lock.withLock { $0.isPerformingOCR = true }
         let combined: SemanticMap = await withCheckedContinuation { continuation in
-            axQueue.async {
+            ocrQueue.async {
                 guard let source = CGImageSourceCreateWithData(pngData as CFData, nil),
                       let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
                     continuation.resume(returning: existing)
@@ -255,14 +274,15 @@ public final class SemanticMapEngine: @unchecked Sendable {
                 }
 
                 let request = VNRecognizeTextRequest()
-                request.recognitionLevel = .fast
-                request.usesLanguageCorrection = false
+                request.recognitionLevel = .accurate
+                request.usesLanguageCorrection = true
+                request.minimumTextHeight = 0.008
 
                 let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
                 do {
                     try handler.perform([request])
                 } catch {
-                    WingsuitLog.sensors.debug("Vision OCR fallback failed: \(error.localizedDescription, privacy: .public)")
+                    WingsuitLog.sensors.debug("Vision OCR fusion failed: \(error.localizedDescription, privacy: .public)")
                     continuation.resume(returning: existing)
                     return
                 }
@@ -283,7 +303,7 @@ public final class SemanticMapEngine: @unchecked Sendable {
                 for obs in observations {
                     guard let top = obs.topCandidates(1).first else { continue }
                     let text = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard text.count >= 2 && text.count <= 80 else { continue }
+                    guard text.count >= 2 && text.count <= 96 else { continue }
                     let box = obs.boundingBox
                     // Vision origin is bottom-left normalized; Quartz origin is top-left.
                     let rect = SemanticRect(
@@ -292,6 +312,21 @@ public final class SemanticMapEngine: @unchecked Sendable {
                         width: max(12, box.size.width * refBounds.width),
                         height: max(12, box.size.height * refBounds.height)
                     )
+
+                    let center = rect.center
+                    let textLower = text.lowercased()
+                    let duplicatesAX = existingAXInteractive.contains { axNode in
+                        let axLower = axNode.displayName.lowercased()
+                        guard axLower == textLower || axLower.contains(textLower) || textLower.contains(axLower) else {
+                            return false
+                        }
+                        return center.x >= axNode.bounds.x - 10
+                            && center.x <= axNode.bounds.x + axNode.bounds.width + 10
+                            && center.y >= axNode.bounds.y - 10
+                            && center.y <= axNode.bounds.y + axNode.bounds.height + 10
+                    }
+                    if duplicatesAX { continue }
+
                     let normRect = SemanticRect(
                         x: box.origin.x,
                         y: 1.0 - box.origin.y - box.size.height,
@@ -300,7 +335,7 @@ public final class SemanticMapEngine: @unchecked Sendable {
                     )
 
                     let priority: Int
-                    if (rect.y - win.y) < 140 {
+                    if (rect.y - win.y) < 150 {
                         priority = 0 // topChrome: horizontal tab strip + address bar + bookmarks
                     } else if (rect.x - win.x) < 280 {
                         priority = 1 // leftBar: vertical tab sidebar
@@ -320,7 +355,7 @@ public final class SemanticMapEngine: @unchecked Sendable {
                 }
 
                 var ocrNodes: [SemanticNode] = []
-                for (index, item) in candidates.prefix(80).enumerated() {
+                for (index, item) in candidates.prefix(120).enumerated() {
                     let isChrome = item.priority < 3
                     ocrNodes.append(SemanticNode(
                         id: "ocr_\(index + 1)",
@@ -340,18 +375,26 @@ public final class SemanticMapEngine: @unchecked Sendable {
                     appName: existing.appName,
                     windowTitle: existing.windowTitle,
                     windowBounds: existing.windowBounds,
-                    nodes: existing.nodes + ocrNodes
+                    nodes: existing.nodes + ocrNodes,
+                    menuItems: existing.menuItems
                 )
                 continuation.resume(returning: result)
             }
         }
 
-        if combined.nodes.count > existing.nodes.count {
-            let now = Date()
-            lock.withLock { state in
+        let now = Date()
+        lock.withLock { state in
+            state.isPerformingOCR = false
+            state.lastOCRAt = now
+            if combined.nodes.count > existing.nodes.count {
                 state.latestVisualAugmentedMap = combined
-                state.lastOCRAt = now
             }
+        }
+        if combined.nodes.count > existing.nodes.count {
+            WingsuitLog.sensors.info("Vision OCR fused \(combined.nodes.count - existing.nodes.count) region(s) for \(existing.bundleId, privacy: .public)")
+            eventBus.publish(.semanticMapUpdated(combined))
+        } else {
+            WingsuitLog.sensors.debug("Vision OCR yielded 0 new regions for \(existing.bundleId, privacy: .public)")
         }
         return combined
     }
@@ -372,7 +415,56 @@ public final class SemanticMapEngine: @unchecked Sendable {
             windowBounds: imageBounds,
             nodes: []
         )
-        return await augmentWithOCRIfSparse(map: seedMap, pngData: pngData, imageBounds: imageBounds)
+        return await augmentWithOCR(map: seedMap, pngData: pngData, imageBounds: imageBounds, force: true)
+    }
+
+    /// Invokes a frontmost application menu bar item by exact path (`"File > New Window"`) or item title (`"Duplicate Tab"`).
+    public func performMenuAction(pathOrTitle: String) async -> Bool {
+        let targetRaw = pathOrTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetRaw.isEmpty, Self.isAccessibilityTrusted(prompt: false) else { return false }
+
+        let targetApp = await resolveTargetFrontApp()
+        guard let targetApp else { return false }
+
+        return await withCheckedContinuation { continuation in
+            axQueue.async {
+                let appElement = AXUIElementCreateApplication(targetApp.pid)
+                AXUIElementSetMessagingTimeout(appElement, self.axMessagingTimeoutSec)
+                guard let menuBar = self.axElementAttribute(appElement, kAXMenuBarAttribute),
+                      let matched = self.findMenuItem(in: menuBar, query: targetRaw) else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                let err = AXUIElementPerformAction(matched, kAXPressAction as CFString)
+                continuation.resume(returning: err == .success)
+            }
+        }
+    }
+
+    private func resolveTargetFrontApp() async -> FrontmostAppInfo? {
+        let (frontApp, hasVisibleOwnNormalWindow): (FrontmostAppInfo?, Bool) = await MainActor.run {
+            let ownNormalVisible = NSApp?.windows.contains { window in
+                window.isVisible && window.styleMask.contains(.titled) && window.level == .normal
+            } ?? false
+            guard let app = NSWorkspace.shared.frontmostApplication else {
+                return (nil, ownNormalVisible)
+            }
+            let info = FrontmostAppInfo(
+                pid: app.processIdentifier,
+                bundleId: app.bundleIdentifier ?? "unknown.bundle",
+                appName: app.localizedName ?? app.bundleIdentifier ?? "Unknown",
+                bundleURLPath: app.bundleURL?.path
+            )
+            return (info, ownNormalVisible)
+        }
+
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        if let frontApp, frontApp.pid != ownPID {
+            return frontApp
+        } else if let frontApp, frontApp.pid == ownPID && hasVisibleOwnNormalWindow {
+            return frontApp
+        }
+        return lock.withLock { $0.lastExternalApp }
     }
 
     private func extractWindowMap(appInfo: FrontmostAppInfo, config: AXTreeConfig) -> SemanticMap? {
@@ -428,9 +520,11 @@ public final class SemanticMapEngine: @unchecked Sendable {
             into: &nodes
         )
 
+        let menuItems = extractMenuBarItems(appElement: appElement, budgetSeconds: 0.04, limit: 50)
+
         let elapsedMs = Int(Date().timeIntervalSince(start) * 1000.0)
         if elapsedMs > 120 {
-            WingsuitLog.sensors.info("AX walk slow (\(elapsedMs)ms, \(nodes.count) nodes) for \(appInfo.bundleId, privacy: .public)")
+            WingsuitLog.sensors.info("AX walk slow (\(elapsedMs)ms, \(nodes.count) nodes, \(menuItems.count) menus) for \(appInfo.bundleId, privacy: .public)")
         }
 
         return SemanticMap(
@@ -439,8 +533,78 @@ public final class SemanticMapEngine: @unchecked Sendable {
             appName: appInfo.appName,
             windowTitle: windowTitle,
             windowBounds: SemanticRect(windowBounds),
-            nodes: nodes
+            nodes: nodes,
+            menuItems: menuItems
         )
+    }
+
+    private func extractMenuBarItems(appElement: AXUIElement, budgetSeconds: TimeInterval, limit: Int) -> [MenuBarItemInfo] {
+        guard let menuBar = axElementAttribute(appElement, kAXMenuBarAttribute),
+              let topItems = axArrayAttribute(menuBar, kAXChildrenAttribute) else {
+            return []
+        }
+        let deadline = Date().addingTimeInterval(budgetSeconds)
+        var results: [MenuBarItemInfo] = []
+
+        for (index, topMenu) in topItems.enumerated() {
+            guard Date() < deadline, results.count < limit else { break }
+            if index == 0 { continue } // skip Apple logo menu
+            guard let topTitle = axStringAttribute(topMenu, kAXTitleAttribute),
+                  !topTitle.isEmpty,
+                  let submenus = axArrayAttribute(topMenu, kAXChildrenAttribute),
+                  let submenu = submenus.first,
+                  let entries = axArrayAttribute(submenu, kAXChildrenAttribute) else {
+                continue
+            }
+            for entry in entries {
+                guard Date() < deadline, results.count < limit else { break }
+                guard axBoolAttribute(entry, kAXEnabledAttribute) ?? true,
+                      let title = axStringAttribute(entry, kAXTitleAttribute),
+                      !title.isEmpty,
+                      title != "-" else {
+                    continue
+                }
+                let cmdChar = axStringAttribute(entry, kAXMenuItemCmdCharAttribute)
+                let shortcut = cmdChar.flatMap { $0.isEmpty ? nil : "⌘\($0)" }
+                results.append(MenuBarItemInfo(title: title, path: "\(topTitle) > \(title)", shortcut: shortcut))
+            }
+        }
+        return results
+    }
+
+    private func findMenuItem(in menuBar: AXUIElement, query: String) -> AXUIElement? {
+        guard let topItems = axArrayAttribute(menuBar, kAXChildrenAttribute) else { return nil }
+        let queryLower = query.lowercased()
+        let pathParts = queryLower.split(separator: ">").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+        var fuzzyCandidate: AXUIElement?
+        for (index, topMenu) in topItems.enumerated() {
+            if index == 0 { continue }
+            let topTitle = (axStringAttribute(topMenu, kAXTitleAttribute) ?? "").lowercased()
+            if pathParts.count >= 2 && topTitle != pathParts[0] { continue }
+
+            guard let submenus = axArrayAttribute(topMenu, kAXChildrenAttribute),
+                  let submenu = submenus.first,
+                  let entries = axArrayAttribute(submenu, kAXChildrenAttribute) else {
+                continue
+            }
+            for entry in entries {
+                guard axBoolAttribute(entry, kAXEnabledAttribute) ?? true,
+                      let title = axStringAttribute(entry, kAXTitleAttribute),
+                      !title.isEmpty else {
+                    continue
+                }
+                let entryLower = title.lowercased()
+                let fullPath = "\(topTitle) > \(entryLower)"
+                if fullPath == queryLower || (pathParts.count == 1 && entryLower == queryLower) {
+                    return entry
+                }
+                if fuzzyCandidate == nil && (entryLower.contains(pathParts.last ?? queryLower)) {
+                    fuzzyCandidate = entry
+                }
+            }
+        }
+        return fuzzyCandidate
     }
 
     private func walkElement(
@@ -609,9 +773,9 @@ public final class SemanticMapEngine: @unchecked Sendable {
 }
 
 public extension SemanticMap {
-    /// Filters to interactive/visible AX nodes ranked by focus proximity + tabs + window center and capped at `maxNodes` (default 45).
+    /// Filters to interactive/visible AX & OCR nodes ranked by focus proximity + tabs + window center and capped at `maxNodes` (default 80).
     /// Excludes raw `AXWindow` and giant container `AXGroup` nodes so System 1 never blindly clicks a whole window.
-    func prunedForSystem1(maxNodes: Int = 45) -> [SemanticNode] {
+    func prunedForSystem1(maxNodes: Int = 80) -> [SemanticNode] {
         let interactiveRoles: Set<String> = [
             "AXButton", "AXTextField", "AXTextArea", "AXCheckBox",
             "AXMenuItem", "AXTab", "AXRadioButton", "AXLink",
@@ -649,11 +813,18 @@ public extension SemanticMap {
         return Array(sorted.prefix(maxNodes))
     }
 
-    /// Compact single-line tuple representation (`ax_12|btn|"Submit"|x:410,y:365`) cutting prompt tokens by ~70%.
-    func compactTSV(maxNodes: Int = 45) -> String {
+    /// Compact single-line tuple representation (`ax_12|btn|"Submit"|x:410,y:365`) plus window bounds & menu bar items.
+    func compactTSV(maxNodes: Int = 80) -> String {
+        let winLine = "App: \(appName) (\(bundleId)) | Win: \(windowTitle ?? "") | WinRect: x:\(Int(windowBounds.x)),y:\(Int(windowBounds.y)),w:\(Int(windowBounds.width)),h:\(Int(windowBounds.height))"
+        let menuLine: String = menuItems.isEmpty
+            ? ""
+            : "\nMenus: " + menuItems.prefix(28).map { m in
+                m.shortcut.map { "\(m.path)[\($0)]" } ?? m.path
+            }.joined(separator: " | ")
+
         let pruned = prunedForSystem1(maxNodes: maxNodes)
         if pruned.isEmpty {
-            return "App: \(appName) (\(bundleId))\nNodes: none"
+            return "\(winLine)\(menuLine)\nNodes: none"
         }
         let lines = pruned.map { node -> String in
             let shortRole: String
@@ -684,6 +855,6 @@ public extension SemanticMap {
             let focusFlag = node.focused ? "|*" : ""
             return "\(node.id)|\(shortRole)|\"\(safeName)\"|x:\(cx),y:\(cy)\(focusFlag)"
         }.joined(separator: "\n")
-        return "App: \(appName) (\(bundleId)) | Win: \(windowTitle ?? "")\n\(lines)"
+        return "\(winLine)\(menuLine)\n\(lines)"
     }
 }

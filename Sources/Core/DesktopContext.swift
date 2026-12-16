@@ -138,8 +138,14 @@ public struct DesktopContext: Codable, Sendable, Equatable {
             return "Vivaldi"
         case "excode", "xcode":
             return "Xcode"
-        case "vscode", "beecode":
+        case "vscode", "vs code", "beecode":
             return "Visual Studio Code"
+        case "chrome", "googlechrome":
+            return "Google Chrome"
+        case "systempreferences", "preferences", "systemsettings", "settingsapp":
+            return "System Settings"
+        case "activitymonitor":
+            return "Activity Monitor"
         case "cursor", "curser":
             return "Cursor"
         default:
@@ -151,6 +157,10 @@ public struct DesktopContext: Codable, Sendable, Equatable {
         switch normalizedLower {
         case "browser", "web browser", "default browser":
             return ["Vivaldi", "Arc", "Safari", "Google Chrome", "Brave Browser", "Firefox", "Orion", "Zen", "Microsoft Edge"]
+        case "system settings", "system preferences", "preferences":
+            return ["System Settings", "System Preferences"]
+        case "chrome":
+            return ["Google Chrome"]
         case "terminal", "shell", "console":
             return ["iTerm2", "Ghostty", "Warp", "Kitty", "Alacritty", "WezTerm", "Terminal"]
         case "editor", "code", "ide", "code editor":

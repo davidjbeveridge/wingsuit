@@ -257,6 +257,22 @@ public final class ScreenStream: @unchecked Sendable {
     }
 
     public func capturePNGSnapshot(cropRect: CGRect? = nil) async throws -> Data {
+        let image = try await captureCGImage(cropRect: cropRect)
+        return try encodeImage(image, type: .png, properties: nil)
+    }
+
+    public func captureJPEGSnapshot(
+        cropRect: CGRect? = nil,
+        maxDimension: Int = 1280,
+        quality: CGFloat = 0.72
+    ) async throws -> Data {
+        let raw = try await captureCGImage(cropRect: cropRect)
+        let scaled = downscaleCGImage(raw, maxDimension: maxDimension)
+        let opts: NSDictionary = [kCGImageDestinationLossyCompressionQuality: quality]
+        return try encodeImage(scaled, type: .jpeg, properties: opts)
+    }
+
+    private func captureCGImage(cropRect: CGRect? = nil) async throws -> CGImage {
         guard Self.hasScreenCapturePermission() else {
             throw ScreenStreamError.permissionDenied
         }
@@ -277,25 +293,55 @@ public final class ScreenStream: @unchecked Sendable {
 
         let config = SCStreamConfiguration()
         if let cropRect, !cropRect.isEmpty {
-            config.sourceRect = cropRect
-            config.width = max(1, Int(cropRect.width))
-            config.height = max(1, Int(cropRect.height))
+            let clipped = cropRect.intersection(display.frame)
+            if !clipped.isNull && clipped.width >= 10 && clipped.height >= 10 {
+                config.sourceRect = clipped
+                config.width = max(1, Int(clipped.width))
+                config.height = max(1, Int(clipped.height))
+            } else {
+                config.width = display.width
+                config.height = display.height
+            }
         } else {
             config.width = display.width
             config.height = display.height
         }
         config.showsCursor = true
 
-        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        return try encodePNG(image)
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
 
-    private func encodePNG(_ image: CGImage) throws -> Data {
+    private func downscaleCGImage(_ image: CGImage, maxDimension: Int) -> CGImage {
+        let w = image.width
+        let h = image.height
+        let longest = max(w, h)
+        guard maxDimension > 0, longest > maxDimension else { return image }
+        let ratio = Double(maxDimension) / Double(longest)
+        let newW = max(1, Int((Double(w) * ratio).rounded()))
+        let newH = max(1, Int((Double(h) * ratio).rounded()))
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: newW,
+            height: newH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) else {
+            return image
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: newW, height: newH))
+        return ctx.makeImage() ?? image
+    }
+
+    private func encodeImage(_ image: CGImage, type: UTType, properties: NSDictionary?) throws -> Data {
         let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+        guard let destination = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil) else {
             throw ScreenStreamError.pngEncodingFailed
         }
-        CGImageDestinationAddImage(destination, image, nil)
+        CGImageDestinationAddImage(destination, image, properties)
         guard CGImageDestinationFinalize(destination) else {
             throw ScreenStreamError.pngEncodingFailed
         }

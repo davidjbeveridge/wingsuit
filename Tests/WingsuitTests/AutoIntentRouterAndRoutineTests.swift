@@ -881,4 +881,203 @@ struct AutoIntentRouterAndRoutineTests {
         #expect(!pm.hasTTSSecret(for: .openAI))
         #expect(pm.resolvedOpenAITTSKey() == "sk-provider-openai")
     }
+
+    @Test("Deep computer use: quit System Preferences, compound clauses, named/Quick-Search browser tabs, visual OCR & VLM recovery")
+    func deepComputerUseAndVisualGrounding() async throws {
+        let bus = EventBus()
+        let store = RuntimeStateStore()
+        let router = System1Router(eventBus: bus, stateStore: store, toolRegistry: ExternalToolRegistry())
+        let mode = ModeManifest(
+            id: "auto",
+            name: "Auto",
+            description: "Test",
+            icon: "paperplane",
+            accentColor: "#06B6D4",
+            trigger: TriggerConfig(type: .hybridVadOrDelimiter),
+            sensors: SensorsConfig(),
+            arbitration: ArbitrationConfig(),
+            hud: HUDConfig(visibleInScreenshare: false, pillStyle: "expanded_hybrid", renderTargets: ["floating_pill"]),
+            routing: RoutingConfig(),
+            tools: ["ui.click", "ui.key_chord", "ui.type_text", "app.focus", "app.launch", "hud.highlight_node"]
+        )
+
+        let sysSettingsRect = SemanticRect(x: 300, y: 300, width: 140, height: 32)
+        let settingsMap = SemanticMap(
+            timestamp: Date(),
+            bundleId: "com.apple.systempreferences",
+            appName: "System Settings",
+            windowTitle: "System Settings",
+            windowBounds: SemanticRect(x: 100, y: 100, width: 800, height: 600),
+            nodes: [
+                SemanticNode(id: "ax_27", role: "AXButton", title: "System Settings", bounds: sysSettingsRect, normalizedBounds: sysSettingsRect)
+            ],
+            menuItems: [MenuBarItemInfo(title: "Quit System Settings", path: "System Settings > Quit System Settings", shortcut: "⌘Q")]
+        )
+        #expect(settingsMap.compactTSV().contains("Menus: System Settings > Quit System Settings[⌘Q]"))
+
+        let sysCtx = DesktopContext(
+            frontmostAppName: "System Settings",
+            frontmostBundleId: "com.apple.systempreferences",
+            runningApps: [
+                RunningAppInfo(name: "System Settings", bundleId: "com.apple.systempreferences", pid: 500),
+                RunningAppInfo(name: "Vivaldi", bundleId: "com.vivaldi.Vivaldi", pid: 501)
+            ],
+            defaultBrowserName: "Vivaldi",
+            defaultBrowserBundleId: "com.vivaldi.Vivaldi"
+        )
+
+        for phrase in ["Close the system preferences app.", "I want you to quit system settings"] {
+            if case .toolCall(let step, _) = router.deterministicAction(for: phrase, semanticMap: settingsMap, mode: mode, desktopContext: sysCtx) {
+                #expect(step.tool == "app.quit")
+                #expect(step.arguments["app"] == .string("System Settings"))
+            } else {
+                Issue.record("Expected deterministic app.quit for '\(phrase)'")
+            }
+        }
+
+        // Compound clause splitting
+        #expect(System1Router.splitCompoundClauses("Go to my browser, find the Gemini tab") == ["Go to my browser", "find the Gemini tab"])
+        #expect(System1Router.splitCompoundClauses("In the browser, click on Christmas Gift Ideas") == ["Switch to the browser", "click on Christmas Gift Ideas"])
+        #expect(System1Router.splitCompoundClauses("Click Save and Continue") == ["Click Save and Continue"])
+
+        // Off-screen browser tab fallback (Vivaldi F2, Chrome Cmd+Shift+A)
+        let vivaldiSparseMap = SemanticMap(
+            timestamp: Date(),
+            bundleId: "com.vivaldi.Vivaldi",
+            appName: "Vivaldi",
+            windowTitle: "Work",
+            windowBounds: SemanticRect(x: 0, y: 39, width: 1800, height: 1089),
+            nodes: []
+        )
+        let vivaldiCtx = DesktopContext(
+            frontmostAppName: "Vivaldi",
+            frontmostBundleId: "com.vivaldi.Vivaldi",
+            runningApps: [RunningAppInfo(name: "Vivaldi", bundleId: "com.vivaldi.Vivaldi", pid: 501)],
+            defaultBrowserName: "Vivaldi"
+        )
+        if case .toolSteps(let steps, _) = router.deterministicAction(for: "find the Gemini tab", semanticMap: vivaldiSparseMap, mode: mode, desktopContext: vivaldiCtx) {
+            #expect(steps.count == 3)
+            #expect(steps[0].arguments["key"] == .string("f2"))
+            #expect(steps[1].arguments["text"] == .string("gemini"))
+            #expect(steps[2].arguments["key"] == .string("return"))
+        } else {
+            Issue.record("Expected Vivaldi F2 tab search steps when Gemini tab isn't visible")
+        }
+
+        let chromeCtx = DesktopContext(
+            frontmostAppName: "Google Chrome",
+            frontmostBundleId: "com.google.Chrome",
+            runningApps: [RunningAppInfo(name: "Google Chrome", bundleId: "com.google.Chrome", pid: 502)]
+        )
+        if case .toolSteps(let steps, _) = router.deterministicAction(for: "switch to the Gemini tab", semanticMap: nil, mode: mode, desktopContext: chromeCtx) {
+            #expect(steps.count == 3)
+            #expect(steps[0].arguments["key"] == .string("a"))
+            #expect(steps[0].arguments["modifiers"] == .array([.string("cmd"), .string("shift")]))
+        } else {
+            Issue.record("Expected Chrome Cmd+Shift+A tab search steps")
+        }
+
+        // Visual body & tab OCR matching + AutoIntentRouter "Locate ..."
+        let geminiTabRect = SemanticRect(x: 100, y: 50, width: 160, height: 28)
+        let christmasRect = SemanticRect(x: 60, y: 340, width: 190, height: 26)
+        let vivaldiOCRMap = SemanticMap(
+            timestamp: Date(),
+            bundleId: "com.vivaldi.Vivaldi",
+            appName: "Vivaldi",
+            windowTitle: "Gemini",
+            windowBounds: SemanticRect(x: 0, y: 39, width: 1800, height: 1089),
+            nodes: [
+                SemanticNode(id: "ocr_5", role: "AXButton", subrole: "ocr_chrome", title: "Google Gemini", bounds: geminiTabRect, normalizedBounds: geminiTabRect),
+                SemanticNode(id: "ocr_20", role: "AXButton", subrole: "ocr_text", title: "Christmas Gift Ideas", bounds: christmasRect, normalizedBounds: christmasRect)
+            ]
+        )
+
+        if case .toolCall(let tabStep, _) = router.deterministicAction(for: "find the Gemini tab", semanticMap: vivaldiOCRMap, mode: mode, desktopContext: vivaldiCtx) {
+            #expect(tabStep.tool == "ui.click")
+            #expect(tabStep.nodeId == "ocr_5")
+        } else {
+            Issue.record("Expected OCR tab click on ocr_5")
+        }
+
+        if case .toolCall(let bodyStep, _) = router.deterministicAction(for: "Locate conversation Christmas gift ideas", semanticMap: vivaldiOCRMap, mode: mode, desktopContext: vivaldiCtx) {
+            #expect(bodyStep.tool == "ui.click")
+            #expect(bodyStep.nodeId == "ocr_20")
+        } else {
+            Issue.record("Expected OCR body click on ocr_20")
+        }
+
+        // System capabilities: tiling, volume, media, folder, menu
+        if case .toolCall(let tileStep, _) = router.deterministicAction(for: "Tile left", semanticMap: vivaldiOCRMap, mode: mode) {
+            #expect(tileStep.tool == "system.window_tile")
+            #expect(tileStep.arguments["layout"] == .string("left_half"))
+        } else {
+            Issue.record("Expected system.window_tile left_half")
+        }
+        if case .toolCall(let volStep, _) = router.deterministicAction(for: "Volume up", semanticMap: vivaldiOCRMap, mode: mode) {
+            #expect(volStep.tool == "system.volume")
+            #expect(volStep.arguments["action"] == .string("up"))
+        } else {
+            Issue.record("Expected system.volume up")
+        }
+        if case .toolCall(let mediaStep, _) = router.deterministicAction(for: "Next track", semanticMap: vivaldiOCRMap, mode: mode) {
+            #expect(mediaStep.tool == "system.media")
+            #expect(mediaStep.arguments["action"] == .string("next"))
+        } else {
+            Issue.record("Expected system.media next")
+        }
+        if case .toolCall(let dirStep, _) = router.deterministicAction(for: "Open downloads", semanticMap: vivaldiOCRMap, mode: mode) {
+            #expect(dirStep.tool == "system.open_path")
+            #expect(dirStep.arguments["path"] == .string("~/Downloads"))
+        } else {
+            Issue.record("Expected system.open_path ~/Downloads")
+        }
+        if case .toolCall(let menuStep, _) = router.deterministicAction(for: "Menu Duplicate Tab", semanticMap: vivaldiOCRMap, mode: mode) {
+            #expect(menuStep.tool == "menu.click")
+            #expect(menuStep.arguments["path"] == .string("Duplicate Tab"))
+        } else {
+            Issue.record("Expected menu.click Duplicate Tab")
+        }
+
+        // VLM ax_20 -> ocr_20 remapping, normalized coord click, multi-step VLM JSON, and true hallucination rejection
+        let axForOcrJSON = #"{"tool":"ui.click","node_id":"ax_20","arguments":{},"confidence":0.93,"reason":"click Christmas Gift Ideas"}"#
+        if case .toolCall(let remapped, _) = router.parseModelDecision(axForOcrJSON, semanticMap: vivaldiOCRMap, isSpeculative: false) {
+            #expect(remapped.nodeId == "ocr_20")
+            #expect(remapped.expectedBounds == christmasRect)
+        } else {
+            Issue.record("Expected ax_20 to remap cleanly to ocr_20")
+        }
+
+        let coordJSON = #"{"tool":"ui.click","arguments":{"nx":0.25,"ny":0.5},"confidence":0.88,"reason":"click icon"}"#
+        if case .toolCall(let coordStep, _) = router.parseModelDecision(coordJSON, semanticMap: vivaldiOCRMap, isSpeculative: false) {
+            #expect(coordStep.tool == "ui.click")
+            #expect(coordStep.nodeId == nil)
+            #expect(coordStep.arguments["nx"] == .number(0.25))
+        } else {
+            Issue.record("Expected normalized coordinate click")
+        }
+
+        let multiStepJSON = #"{"steps":[{"tool":"ui.key_chord","arguments":{"key":"f2","modifiers":[]}},{"tool":"ui.type_text","arguments":{"text":"Gemini"}}],"confidence":0.91}"#
+        if case .toolSteps(let modelSteps, _) = router.parseModelDecision(multiStepJSON, semanticMap: vivaldiOCRMap, isSpeculative: false) {
+            #expect(modelSteps.count == 2)
+        } else {
+            Issue.record("Expected multi-step System 1 VLM response")
+        }
+
+        let fakeMissingJSON = #"{"tool":"ui.click","node_id":"ax_99","arguments":{},"confidence":0.90,"reason":"click nonexistent widget"}"#
+        #expect(router.parseModelDecision(fakeMissingJSON, semanticMap: vivaldiOCRMap, isSpeculative: false) == .escalate(reason: "hallucinated_node_id_ax_99"))
+
+        // AutoIntentRouter keeps "Locate ..." and "In the browser, click ..." on .uiPilot
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wingsuit-deep-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let intentRouter = AutoIntentRouter(
+            routineManager: RoutineManager(routinesDirectory: tempDir.appendingPathComponent("routines")),
+            modeManager: ModeManager(modesDirectory: tempDir.appendingPathComponent("modes"), eventBus: bus),
+            providerManager: ProviderManager(fileURL: tempDir.appendingPathComponent("providers.json"), secretStore: InMemorySecretStore()),
+            appleIntelligence: AppleIntelligenceClient()
+        )
+        #expect(await intentRouter.classify(utterance: "Locate conversation Christmas gift ideas", activeAppName: "Vivaldi", contextVariables: [:], desktopContext: vivaldiCtx) == .uiPilot(utterance: "Locate conversation Christmas gift ideas"))
+        #expect(await intentRouter.classify(utterance: "In the browser, click on Christmas Gift Ideas", activeAppName: "Vivaldi", contextVariables: [:], desktopContext: vivaldiCtx) == .uiPilot(utterance: "In the browser, click on Christmas Gift Ideas"))
+    }
 }

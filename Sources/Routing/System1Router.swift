@@ -27,10 +27,11 @@ private struct ChatCompletionRequest: Encodable {
                     "type": .string("text"),
                     "text": .string(text)
                 ]
+                let mime = jpegBase64.hasPrefix("iVBORw0KGgo") ? "image/png" : "image/jpeg"
                 let imagePart: [String: JSONValue] = [
                     "type": .string("image_url"),
                     "image_url": .object([
-                        "url": .string("data:image/png;base64,\(jpegBase64)")
+                        "url": .string("data:\(mime);base64,\(jpegBase64)")
                     ])
                 ]
                 try container.encode(textPart)
@@ -69,6 +70,18 @@ private struct ChatCompletionResponse: Decodable {
     let choices: [Choice]
 }
 
+private struct System1StepPayload: Decodable {
+    let tool: String
+    let nodeId: String?
+    let arguments: [String: JSONValue]?
+
+    enum CodingKeys: String, CodingKey {
+        case tool
+        case nodeId = "node_id"
+        case arguments
+    }
+}
+
 private struct System1ModelPayload: Decodable {
     let escalate: Bool?
     let reason: String?
@@ -76,6 +89,7 @@ private struct System1ModelPayload: Decodable {
     let tool: String?
     let nodeId: String?
     let arguments: [String: JSONValue]?
+    let steps: [System1StepPayload]?
     let cardTitle: String?
     let cardBullets: [String]?
 
@@ -86,6 +100,7 @@ private struct System1ModelPayload: Decodable {
         case tool
         case nodeId = "node_id"
         case arguments
+        case steps
         case cardTitle = "card_title"
         case cardBullets = "card_bullets"
     }
@@ -354,7 +369,15 @@ public final class System1Router: @unchecked Sendable {
             ? Self.system1ResponseSchema
             : nil
 
-        let supportsVision = (resolvedProfile?.capabilities.supportsVision ?? false) || modelName.lowercased().contains("-vl") || modelName.lowercased().contains("ui-tars")
+        let supportsVision = (resolvedProfile?.capabilities.supportsVision ?? false)
+            || modelName.lowercased().contains("-vl")
+            || modelName.lowercased().contains("vlm")
+            || modelName.lowercased().contains("vision")
+            || modelName.lowercased().contains("qwen3.5")
+            || modelName.lowercased().contains("inkling")
+            || modelName.lowercased().contains("llava")
+            || modelName.lowercased().contains("pixtral")
+            || modelName.lowercased().contains("ui-tars")
         let userMessage: ChatCompletionRequest.Message
         if supportsVision, let screenshotJPEGData {
             userMessage = .init(role: "user", content: .multimodal(text: userPrompt, jpegBase64: screenshotJPEGData.base64EncodedString()))
@@ -369,7 +392,7 @@ public final class System1Router: @unchecked Sendable {
                 userMessage
             ],
             temperature: 0.0,
-            maxTokens: 110,
+            maxTokens: 260,
             responseFormat: schemaFormat
         )
 
@@ -399,7 +422,7 @@ public final class System1Router: @unchecked Sendable {
                     model: modelName,
                     messages: bodyObj.messages,
                     temperature: 0.0,
-                    maxTokens: 110,
+                    maxTokens: 260,
                     responseFormat: nil
                 )
                 if let fallbackData = try? JSONEncoder().encode(fallbackBody) {
@@ -430,7 +453,9 @@ public final class System1Router: @unchecked Sendable {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let leadingFillers = [
             "all right ", "alright ", "okay ", "ok ", "hey wingsuit ", "wingsuit ", "hey ",
+            "i want you to ", "i need you to ", "please go ahead and ", "go ahead and ", "can you please ",
             "please ", "can you ", "could you ", "would you ", "will you ",
+            "on the screen ", "on screen ",
             "let's go look at ", "lets go look at ", "let's look at ", "lets look at ",
             "go look at ", "look at ", "let's switch to ", "lets switch to ", "let's open ", "lets open ",
             "take me to ", "pull up "
@@ -505,7 +530,14 @@ public final class System1Router: @unchecked Sendable {
         let trimmed = stripped.isEmpty ? utterance.trimmingCharacters(in: .whitespacesAndNewlines) : stripped
         guard !trimmed.isEmpty else { return nil }
         let lower = trimmed.lowercased()
-        let allowed = Set(mode.tools)
+        var allowed = Set(mode.tools)
+        if allowed.contains("ui.click") && allowed.contains("app.focus") {
+            allowed.formUnion([
+                "app.quit", "app.hide", "ui.drag", "menu.click",
+                "system.open_url", "system.open_path", "system.window_tile",
+                "system.volume", "system.media", "clipboard.read"
+            ])
+        }
 
         // Priority 1: Tab switching ("Focus tab three", "next tab", "previous tab", named tab)
         if lower == "next tab" || lower.hasSuffix(" next tab"), allowed.contains("ui.key_chord") {
@@ -528,26 +560,81 @@ public final class System1Router: @unchecked Sendable {
                 return .toolCall(step, confidence: 0.94)
             }
         }
-        if lower.contains("tab"), allowed.contains("ui.click"), let semanticMap {
+        if allowed.contains("menu.click"), lower.hasPrefix("menu ") {
+            let menuQuery = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !menuQuery.isEmpty {
+                return .toolCall(ActionStep(tool: "menu.click", arguments: ["path": .string(menuQuery)]), confidence: 0.92)
+            }
+        }
+
+        if lower.contains("tab"), !lower.hasPrefix("menu "), allowed.contains("ui.click"), let semanticMap {
             let tabPool = semanticMap.nodes.filter { $0.tabIndex != nil || $0.subrole == "ocr_chrome" }
-            let searchPool = tabPool.isEmpty ? semanticMap.prunedForSystem1(maxNodes: 60) : tabPool
-            if !searchPool.isEmpty {
-                let rawWords = lower
-                    .replacingOccurrences(of: ".com", with: "")
-                    .replacingOccurrences(of: ".org", with: "")
-                    .replacingOccurrences(of: ".io", with: "")
-                    .replacingOccurrences(of: ".net", with: "")
-                    .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-                    .map(String.init)
-                let stop: Set<String> = ["switch", "to", "focus", "on", "tab", "open", "the", "go", "look", "at", "my", "please"]
-                let queryTokens = Set(rawWords).subtracting(stop)
-                if !queryTokens.isEmpty,
-                   let namedTab = searchPool.first(where: { node in
-                       let nameLower = node.displayName.lowercased()
-                       return queryTokens.contains(where: { $0.count >= 3 && nameLower.contains($0) })
-                   }) {
-                    let step = ActionStep(tool: "ui.click", nodeId: namedTab.id, expectedBounds: namedTab.bounds)
-                    return .toolCall(step, confidence: 0.94)
+            let searchPool = tabPool.isEmpty ? semanticMap.prunedForSystem1(maxNodes: 80) : tabPool
+            let rawWords = lower
+                .replacingOccurrences(of: ".com", with: "")
+                .replacingOccurrences(of: ".org", with: "")
+                .replacingOccurrences(of: ".io", with: "")
+                .replacingOccurrences(of: ".net", with: "")
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .map(String.init)
+            let stop: Set<String> = ["switch", "to", "focus", "on", "tab", "open", "the", "go", "look", "at", "my", "please", "find", "locate", "show"]
+            let queryTokens = rawWords.filter { !stop.contains($0) }
+            if !queryTokens.isEmpty,
+               !searchPool.isEmpty,
+               let namedTab = searchPool.first(where: { node in
+                   let nameLower = node.displayName.lowercased()
+                   return queryTokens.contains(where: { $0.count >= 3 && nameLower.contains($0) })
+               }) {
+                let step = ActionStep(tool: "ui.click", nodeId: namedTab.id, expectedBounds: namedTab.bounds)
+                return .toolCall(step, confidence: 0.94)
+            }
+        }
+
+        // Named browser tab search fallback when tab isn't visible in current OCR strip
+        if lower.contains("tab"),
+           !lower.hasPrefix("menu "),
+           !lower.contains("new tab"),
+           !lower.contains("close tab"),
+           !lower.contains("next tab"),
+           !lower.contains("previous tab"),
+           allowed.contains("ui.key_chord") && allowed.contains("ui.type_text") {
+            let rawWords = lower
+                .replacingOccurrences(of: ".com", with: "")
+                .replacingOccurrences(of: ".org", with: "")
+                .replacingOccurrences(of: ".io", with: "")
+                .replacingOccurrences(of: ".net", with: "")
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .map(String.init)
+            let stop: Set<String> = ["switch", "to", "focus", "on", "tab", "open", "the", "go", "look", "at", "my", "please", "find", "locate", "show"]
+            let queryTokens = rawWords.filter { !stop.contains($0) && $0.count >= 2 }
+            let browserBids = [
+                "com.vivaldi.vivaldi", "com.google.chrome", "com.brave.browser",
+                "company.thebrowser.browser", "com.apple.safari", "com.microsoft.edgemac"
+            ]
+            let activeBid = (desktopContext?.frontmostBundleId ?? semanticMap?.bundleId ?? "").lowercased()
+            let activeName = (desktopContext?.frontmostAppName ?? semanticMap?.appName ?? "").lowercased()
+            let isBrowserFront = browserBids.contains(activeBid) || ["vivaldi", "chrome", "arc", "safari", "brave", "edge"].contains(where: { activeName.contains($0) })
+            if !queryTokens.isEmpty, isBrowserFront {
+                let queryText = queryTokens.joined(separator: " ")
+                if activeBid == "com.vivaldi.vivaldi" || activeName.contains("vivaldi") {
+                    let steps = [
+                        ActionStep(tool: "ui.key_chord", arguments: ["key": .string("f2"), "modifiers": .array([])]),
+                        ActionStep(tool: "ui.type_text", arguments: ["text": .string(queryText)]),
+                        ActionStep(tool: "ui.key_chord", arguments: ["key": .string("return"), "modifiers": .array([])])
+                    ]
+                    return .toolSteps(steps, confidence: 0.90)
+                } else if activeBid == "com.apple.safari" || activeName.contains("safari") {
+                    let steps = [
+                        ActionStep(tool: "ui.key_chord", arguments: ["key": .string("\\"), "modifiers": .array([.string("cmd"), .string("shift")])])
+                    ]
+                    return .toolSteps(steps, confidence: 0.85)
+                } else {
+                    let steps = [
+                        ActionStep(tool: "ui.key_chord", arguments: ["key": .string("a"), "modifiers": .array([.string("cmd"), .string("shift")])]),
+                        ActionStep(tool: "ui.type_text", arguments: ["text": .string(queryText)]),
+                        ActionStep(tool: "ui.key_chord", arguments: ["key": .string("return"), "modifiers": .array([])])
+                    ]
+                    return .toolSteps(steps, confidence: 0.90)
                 }
             }
         }
@@ -618,7 +705,7 @@ public final class System1Router: @unchecked Sendable {
             (["close window", "close this window", "close current window", "close setup", "close wingsuit setup", "close settings", "close panel"], "w", ["cmd"]),
             (["minimize window", "minimize this window", "minimize"], "m", ["cmd"]),
             (["hide window", "hide this app", "hide app", "hide this"], "h", ["cmd"]),
-            (["quit this app", "quit app", "quit"], "q", ["cmd"]),
+            (["quit this app", "quit current app"], "q", ["cmd"]),
             (["full screen", "fullscreen", "toggle full screen", "enter full screen", "exit full screen"], "f", ["cmd", "ctrl"]),
             (["refresh page", "refresh", "reload page", "reload"], "r", ["cmd"]),
             (["open settings", "open preferences", "settings", "preferences"], ",", ["cmd"]),
@@ -634,6 +721,13 @@ public final class System1Router: @unchecked Sendable {
             (["play pause", "toggle play", "play", "pause"], "space", [])
         ]
         if allowed.contains("ui.key_chord") {
+            if ["quit", "quit app", "quit this app"].contains(lower) {
+                let step = ActionStep(
+                    tool: "ui.key_chord",
+                    arguments: ["key": .string("q"), "modifiers": .array([.string("cmd")])]
+                )
+                return .toolCall(step, confidence: 0.95)
+            }
             for mapping in keyMappings where mapping.phrases.contains(where: { lower == $0 || lower.hasPrefix($0 + " ") }) {
                 let step = ActionStep(
                     tool: "ui.key_chord",
@@ -687,6 +781,93 @@ public final class System1Router: @unchecked Sendable {
             }
         }
 
+        // 3.6 Quit / Close / Hide Application by name (before UI fuzzy matching!)
+        let quitPrefixes = ["quit app ", "quit ", "close app ", "close ", "exit ", "terminate "]
+        if allowed.contains("app.quit") {
+            for prefix in quitPrefixes where lower.hasPrefix(prefix) {
+                let rawTarget = String(trimmed.dropFirst(prefix.count))
+                let normalized = DesktopContext.phoneticNormalizeAppQuery(rawTarget)
+                let normLower = normalized.lowercased()
+                let isWindowPhrase = ["tab", "window", "this window", "current window", "setup", "wingsuit setup", "panel", "settings"]
+                    .contains(normLower)
+                if !normalized.isEmpty, !isWindowPhrase {
+                    if let running = desktopContext?.resolveRunningApp(matching: rawTarget) {
+                        var args: [String: JSONValue] = ["app": .string(running.name)]
+                        if let bid = running.bundleId { args["bundle_id"] = .string(bid) }
+                        return .toolCall(ActionStep(tool: "app.quit", arguments: args), confidence: 0.95)
+                    }
+                    if ["system settings", "system preferences", "activity monitor"].contains(normLower)
+                        || lower.hasSuffix(" app") || lower.hasSuffix(" application") {
+                        return .toolCall(ActionStep(tool: "app.quit", arguments: ["app": .string(normalized)]), confidence: 0.93)
+                    }
+                }
+            }
+        }
+        if allowed.contains("app.hide"), lower.hasPrefix("hide ") {
+            let rawTarget = String(trimmed.dropFirst(5))
+            if let running = desktopContext?.resolveRunningApp(matching: rawTarget) {
+                var args: [String: JSONValue] = ["app": .string(running.name)]
+                if let bid = running.bundleId { args["bundle_id"] = .string(bid) }
+                return .toolCall(ActionStep(tool: "app.hide", arguments: args), confidence: 0.94)
+            }
+        }
+
+        // 3.7 Window tiling, Volume / Media, Folders, Menu Bar & Clipboard
+        if allowed.contains("system.window_tile") {
+            let tileMappings: [(phrases: [String], layout: String)] = [
+                (["tile left", "snap left", "left half", "move window left", "snap window left"], "left_half"),
+                (["tile right", "snap right", "right half", "move window right", "snap window right"], "right_half"),
+                (["tile top", "snap top", "top half"], "top_half"),
+                (["tile bottom", "snap bottom", "bottom half"], "bottom_half"),
+                (["maximize window", "maximize", "full screen window"], "maximize"),
+                (["center window", "center this window"], "center")
+            ]
+            for mapping in tileMappings where mapping.phrases.contains(where: { lower == $0 || lower.hasPrefix($0 + " ") }) {
+                return .toolCall(ActionStep(tool: "system.window_tile", arguments: ["layout": .string(mapping.layout)]), confidence: 0.95)
+            }
+        }
+        if allowed.contains("system.volume") {
+            if ["volume up", "turn up volume", "turn up the volume", "louder", "increase volume"].contains(lower) {
+                return .toolCall(ActionStep(tool: "system.volume", arguments: ["action": .string("up")]), confidence: 0.95)
+            }
+            if ["volume down", "turn down volume", "turn down the volume", "quieter", "lower volume", "decrease volume"].contains(lower) {
+                return .toolCall(ActionStep(tool: "system.volume", arguments: ["action": .string("down")]), confidence: 0.95)
+            }
+            if ["mute audio", "mute volume", "mute sound"].contains(lower) {
+                return .toolCall(ActionStep(tool: "system.volume", arguments: ["action": .string("mute")]), confidence: 0.95)
+            }
+            if ["unmute", "unmute audio", "unmute volume"].contains(lower) {
+                return .toolCall(ActionStep(tool: "system.volume", arguments: ["action": .string("unmute")]), confidence: 0.95)
+            }
+        }
+        if allowed.contains("system.media") {
+            if ["next track", "next song", "skip track", "skip song"].contains(lower) {
+                return .toolCall(ActionStep(tool: "system.media", arguments: ["action": .string("next")]), confidence: 0.95)
+            }
+            if ["previous track", "previous song", "prev track"].contains(lower) {
+                return .toolCall(ActionStep(tool: "system.media", arguments: ["action": .string("previous")]), confidence: 0.95)
+            }
+        }
+        if allowed.contains("system.open_path") {
+            let folderMap: [(phrases: [String], path: String)] = [
+                (["open downloads", "open downloads folder", "show downloads"], "~/Downloads"),
+                (["open desktop", "open desktop folder"], "~/Desktop"),
+                (["open documents", "open documents folder"], "~/Documents"),
+                (["open home folder"], "~")
+            ]
+            for item in folderMap where item.phrases.contains(lower) {
+                return .toolCall(ActionStep(tool: "system.open_path", arguments: ["path": .string(item.path)]), confidence: 0.94)
+            }
+        }
+        if allowed.contains("clipboard.read"), ["read clipboard", "what's in clipboard", "show clipboard"].contains(lower) {
+            return .toolCall(ActionStep(tool: "clipboard.read", arguments: [:]), confidence: 0.94)
+        }
+        if allowed.contains("menu.click"), lower.hasPrefix("menu ") {
+            let menuQuery = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !menuQuery.isEmpty {
+                return .toolCall(ActionStep(tool: "menu.click", arguments: ["path": .string(menuQuery)]), confidence: 0.92)
+            }
+        }
         // 4. App focus / launch ("bring Vivaldi into focus", "switch focus to vivaldi.app", "open the browser", "launch Terminal")
         let focusPrefixes = [
             "switch focus to ", "switched focus to ",
@@ -793,7 +974,7 @@ public final class System1Router: @unchecked Sendable {
             (["right click ", "right-click ", "context click "], "ui.right_click", 0.62),
             (["hover over ", "hover ", "move to ", "point at "], "ui.hover", 0.62),
             (["run ", "execute ", "trigger "], "ui.click", 0.72),
-            (["click on ", "click ", "tap on ", "tap ", "press ", "select "], "ui.click", 0.62)
+            (["locate ", "find button ", "click on ", "click ", "tap on ", "tap ", "press ", "select "], "ui.click", 0.60)
         ]
         for entry in targetTools {
             if entry.prefixes.contains(where: { lower.hasPrefix($0) }), allowed.contains(entry.tool) {
@@ -834,9 +1015,57 @@ public final class System1Router: @unchecked Sendable {
         ) != nil
     }
 
+    /// Splits multi-clause utterances (e.g. `"Go to my browser, find the Gemini tab"`,
+    /// `"In the browser, click on Christmas Gift Ideas"`, `"Switch to Vivaldi and refresh"`)
+    /// sequentially while preserving single-clause targets like `"Click Save and Continue"`.
+    public static func splitCompoundClauses(_ utterance: String) -> [String] {
+        let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let lower = trimmed.lowercased()
+
+        // Context prefix conversion: "In the browser, click X" -> ["Switch to the browser", "click X"]
+        if lower.hasPrefix("in ") || lower.hasPrefix("on ") {
+            if let commaIdx = trimmed.firstIndex(of: ",") {
+                let rawAppPart = String(trimmed[..<commaIdx])
+                    .replacingOccurrences(of: #"^(?:in|on)\s+"#, with: "", options: [.regularExpression, .caseInsensitive])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let afterComma = String(trimmed[trimmed.index(after: commaIdx)...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rawAppPart.isEmpty,
+                   rawAppPart.split(whereSeparator: \.isWhitespace).count <= 4,
+                   startsWithActionVerb(afterComma) {
+                    return ["Switch to \(rawAppPart)"] + splitCompoundClauses(afterComma)
+                }
+            }
+        }
+
+        let delimiters = [", then ", "; ", " and then ", " then ", ", ", " and "]
+        for delim in delimiters {
+            if let range = lower.range(of: delim) {
+                let left = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let right = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !left.isEmpty, !right.isEmpty, startsWithActionVerb(right) {
+                    return [left] + splitCompoundClauses(right)
+                }
+            }
+        }
+        return [trimmed]
+    }
+
+    private static func startsWithActionVerb(_ clause: String) -> Bool {
+        let l = stripConversationalLeadIn(clause).lowercased()
+        let actionPrefixes = [
+            "click ", "tap ", "press ", "hit ", "hover ", "highlight ", "locate ",
+            "find ", "open ", "launch ", "switch ", "focus ", "go to ", "navigate to ",
+            "type ", "write ", "scroll ", "close ", "quit ", "minimize", "maximize",
+            "tile ", "snap ", "refresh", "reload", "select ", "google ", "search ", "menu "
+        ]
+        return actionPrefixes.contains(where: { l.hasPrefix($0) || l == $0.trimmingCharacters(in: .whitespaces) })
+    }
+
     public func fuzzyMatchNode(utterance: String, semanticMap: SemanticMap?) -> (node: SemanticNode, score: Double)? {
         guard let map = semanticMap else { return nil }
-        let candidates = map.prunedForSystem1(maxNodes: 60)
+        let candidates = map.prunedForSystem1(maxNodes: 120)
         let uttLower = utterance.lowercased()
             .replacingOccurrences(of: ".com", with: "")
             .replacingOccurrences(of: ".org", with: "")
@@ -844,8 +1073,9 @@ public final class System1Router: @unchecked Sendable {
             .replacingOccurrences(of: ".net", with: "")
         let uttTokens = Set(uttLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
         let stopWords: Set<String> = [
-            "the", "a", "an", "click", "tap", "press", "hover", "highlight",
-            "on", "button", "tab", "switch", "look", "at", "open", "focus",
+            "the", "a", "an", "click", "tap", "press", "hover", "highlight", "locate",
+            "on", "button", "tab", "switch", "look", "at", "open", "focus", "find",
+            "conversation", "chat", "item", "link", "option", "entry",
             "please", "let's", "lets", "go", "to", "com", "org", "io", "net"
         ]
         let queryTokens = uttTokens.subtracting(stopWords)
@@ -895,14 +1125,21 @@ public final class System1Router: @unchecked Sendable {
 
     private func buildSystemPrompt(mode: ModeManifest, allowedTools: [String], isSpeculative: Bool) -> String {
         """
-        Wingsuit System 1 (\(mode.id)). Return ONLY one compact JSON object.
-        Allowed tools: \(allowedTools.joined(separator: ", ")).
+        Wingsuit macOS System 1 (\(mode.id)). Return ONLY one compact JSON object.
+        Built-in tools: ui.click, ui.double_click, ui.right_click, ui.hover, ui.scroll, ui.drag, ui.type_text, ui.key_chord, app.focus, app.launch, app.quit, app.hide, menu.click, system.open_url, system.open_path, system.window_tile, system.volume, system.media, hud.highlight_node, clipboard.read, clipboard.write, hud.render_card.
+        Extra mode/MCP tools: \(allowedTools.joined(separator: ", ")).
         Speculative: \(isSpeculative).
         Examples:
-        - App focus/open: {"tool":"app.focus","arguments":{"app":"Vivaldi"},"confidence":0.95,"reason":"focus app"}
-        - Click element: {"tool":"ui.click","node_id":"ax_4","arguments":{},"confidence":0.95,"reason":"click button"}
+        - Click element from list: {"tool":"ui.click","node_id":"ocr_12","arguments":{},"confidence":0.95,"reason":"click target text"}
+        - Click visual icon by normalized coords (0..1): {"tool":"ui.click","arguments":{"nx":0.18,"ny":0.42},"confidence":0.85,"reason":"click icon"}
+        - Focus/quit app: {"tool":"app.quit","arguments":{"app":"System Settings"},"confidence":0.95,"reason":"quit app"}
+        - Menu item: {"tool":"menu.click","arguments":{"path":"File > New Tab"},"confidence":0.94,"reason":"menu item"}
+        - Multi-step sequence: {"steps":[{"tool":"app.focus","arguments":{"app":"Vivaldi"}},{"tool":"ui.key_chord","arguments":{"key":"f2","modifiers":[]}},{"tool":"ui.type_text","arguments":{"text":"Gemini"}}],"confidence":0.9,"reason":"find browser tab"}
         - Multi-step/unclear: {"escalate":true,"reason":"multi_step_goal","confidence":0.3}
-        Rules: Put ax_N ONLY in top-level node_id (never inside arguments). Put app names ONLY in arguments.app (never in node_id). Keep reason <= 8 words.
+        CRITICAL RULES:
+        1) Copy node_id EXACTLY as printed (`ax_N` OR `ocr_N`) — NEVER convert `ocr_N` into `ax_N`.
+        2) NEVER invent a node_id not listed in the semantic table; use `arguments.nx`/`ny` (0..1 normalized within window) for unlabeled icons visible in the screenshot.
+        3) Put app names in `arguments.app`, never in `node_id`.
         """
     }
 
@@ -913,7 +1150,7 @@ public final class System1Router: @unchecked Sendable {
         desktopContext: DesktopContext?
     ) -> String {
         let contextHeader = desktopContext?.promptSummary() ?? ""
-        let mapTSV = semanticMap?.compactTSV(maxNodes: 45) ?? "SemanticMap: unavailable"
+        let mapTSV = semanticMap?.compactTSV(maxNodes: 80) ?? "SemanticMap: unavailable"
         if contextHeader.isEmpty {
             return "Utterance (\(kind.rawValue)): \(utterance)\n\n\(mapTSV)"
         }
@@ -944,16 +1181,65 @@ public final class System1Router: @unchecked Sendable {
             return .coachCard(card)
         }
 
+        if let rawSteps = payload.steps, !rawSteps.isEmpty {
+            var resolvedSteps: [ActionStep] = []
+            for rawStep in rawSteps {
+                switch resolveModelStep(
+                    tool: rawStep.tool,
+                    rawNodeId: rawStep.nodeId,
+                    rawArgs: rawStep.arguments ?? [:],
+                    reason: payload.reason,
+                    semanticMap: semanticMap,
+                    isSpeculative: isSpeculative
+                ) {
+                case .success(let step):
+                    resolvedSteps.append(step)
+                case .failure(let err):
+                    return .escalate(reason: err.reason)
+                }
+            }
+            return resolvedSteps.count == 1
+                ? .toolCall(resolvedSteps[0], confidence: confidence)
+                : .toolSteps(resolvedSteps, confidence: confidence)
+        }
+
         guard let tool = payload.tool, !tool.isEmpty else {
             return .escalate(reason: "missing_tool")
         }
 
-        var args = payload.arguments ?? [:]
-        var resolvedNodeId = payload.nodeId ?? args["node_id"]?.stringValue
+        switch resolveModelStep(
+            tool: tool,
+            rawNodeId: payload.nodeId,
+            rawArgs: payload.arguments ?? [:],
+            reason: payload.reason,
+            semanticMap: semanticMap,
+            isSpeculative: isSpeculative
+        ) {
+        case .success(let step):
+            return .toolCall(step, confidence: confidence)
+        case .failure(let err):
+            return .escalate(reason: err.reason)
+        }
+    }
+
+    private struct EscalationReasonError: Error {
+        let reason: String
+    }
+
+    private func resolveModelStep(
+        tool: String,
+        rawNodeId: String?,
+        rawArgs: [String: JSONValue],
+        reason: String?,
+        semanticMap: SemanticMap?,
+        isSpeculative: Bool
+    ) -> Result<ActionStep, EscalationReasonError> {
+        var args = rawArgs
+        var resolvedNodeId = rawNodeId ?? args["node_id"]?.stringValue
         args.removeValue(forKey: "node_id")
 
-        if tool == "app.focus" || tool == "app.launch" {
-            if let nid = resolvedNodeId, !nid.hasPrefix("ax_") {
+        if tool == "app.focus" || tool == "app.launch" || tool == "app.quit" || tool == "app.hide" {
+            if let nid = resolvedNodeId, !nid.hasPrefix("ax_") && !nid.hasPrefix("ocr_") {
                 if args["app"] == nil && args["app_name"] == nil && args["name"] == nil && args["bundle_id"] == nil {
                     args["app"] = .string(nid)
                 }
@@ -962,18 +1248,37 @@ public final class System1Router: @unchecked Sendable {
         }
 
         if let nid = resolvedNodeId, semanticMap?.node(id: nid) == nil {
-            return .escalate(reason: "hallucinated_node_id_\(nid)")
+            // 1. Recover if the VLM emitted "ax_N" for an existing "ocr_N" entry
+            if nid.hasPrefix("ax_") {
+                let candidateOCR = "ocr_" + String(nid.dropFirst(3))
+                if semanticMap?.node(id: candidateOCR) != nil {
+                    resolvedNodeId = candidateOCR
+                }
+            }
+            // 2. Keep pure coordinate targeting if valid x/y or nx/ny was supplied
+            if let stillMissing = resolvedNodeId, semanticMap?.node(id: stillMissing) == nil {
+                let hasCoords = (args["x"]?.doubleValue != nil && args["y"]?.doubleValue != nil)
+                    || (args["nx"]?.doubleValue != nil && args["ny"]?.doubleValue != nil)
+                if hasCoords {
+                    resolvedNodeId = nil
+                } else if let reason, !reason.isEmpty,
+                          let matched = fuzzyMatchNode(utterance: reason, semanticMap: semanticMap),
+                          matched.score >= 0.78 {
+                    resolvedNodeId = matched.node.id
+                } else {
+                    return .failure(EscalationReasonError(reason: "hallucinated_node_id_\(stillMissing)"))
+                }
+            }
         }
 
         let expectedBounds = resolvedNodeId.flatMap { id in semanticMap?.node(id: id)?.bounds }
-        let step = ActionStep(
+        return .success(ActionStep(
             tool: tool,
             nodeId: resolvedNodeId,
             expectedBounds: expectedBounds,
             arguments: args,
             isSpeculative: isSpeculative
-        )
-        return .toolCall(step, confidence: confidence)
+        ))
     }
 
     private func extractFirstJSONObject(from text: String) -> String {
@@ -1008,7 +1313,18 @@ public final class System1Router: @unchecked Sendable {
                     "confidence": .object(["type": .string("number")]),
                     "tool": .object(["type": .string("string")]),
                     "node_id": .object(["type": .string("string")]),
-                    "arguments": .object(["type": .string("object")])
+                    "arguments": .object(["type": .string("object")]),
+                    "steps": .object([
+                        "type": .string("array"),
+                        "items": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "tool": .object(["type": .string("string")]),
+                                "node_id": .object(["type": .string("string")]),
+                                "arguments": .object(["type": .string("object")])
+                            ])
+                        ])
+                    ])
                 ])
             ])
         ])

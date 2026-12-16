@@ -99,9 +99,18 @@ public final class ActionExecutor: @unchecked Sendable {
         return .executed
     }
 
+    private static let extendedComputerUseTools: Set<String> = [
+        "app.quit", "app.hide", "ui.drag", "menu.click",
+        "system.open_url", "system.open_path", "system.window_tile",
+        "system.volume", "system.media", "clipboard.read"
+    ]
+
     private func isToolAllowed(_ step: ActionStep, in mode: ModeManifest) -> Bool {
         let isRegisteredExternal = toolRegistry.tool(named: step.tool) != nil
-        let allowedInMode = mode.tools.contains(step.tool) || isRegisteredExternal
+        let hasCorePilotAccess = mode.tools.contains("ui.click") && mode.tools.contains("app.focus")
+        let allowedInMode = mode.tools.contains(step.tool)
+            || isRegisteredExternal
+            || (hasCorePilotAccess && Self.extendedComputerUseTools.contains(step.tool))
         guard allowedInMode else { return false }
 
         if step.isSpeculative {
@@ -227,6 +236,65 @@ public final class ActionExecutor: @unchecked Sendable {
         case "app.launch":
             return await activateOrLaunchApp(arguments: step.arguments, fallbackNodeId: step.nodeId)
 
+        case "app.quit":
+            return await quitApp(arguments: step.arguments, fallbackQuery: step.nodeId)
+
+        case "app.hide":
+            return await hideApp(arguments: step.arguments, fallbackQuery: step.nodeId)
+
+        case "ui.drag":
+            return await performDrag(arguments: step.arguments, speedPxPerSec: cursorSpeed)
+
+        case "menu.click":
+            guard let query = step.arguments["path"]?.stringValue ?? step.arguments["title"]?.stringValue, !query.isEmpty else {
+                return .failed(reason: "Missing 'path' or 'title' argument for menu.click")
+            }
+            let ok = await semanticMapEngine.performMenuAction(pathOrTitle: query)
+            return ok ? .executed : .failed(reason: "Could not find enabled menu item '\(query)'")
+
+        case "system.open_url":
+            guard let rawURL = step.arguments["url"]?.stringValue, !rawURL.isEmpty else {
+                return .failed(reason: "Missing 'url' argument for system.open_url")
+            }
+            let normalizedURL = (rawURL.contains("://") ? rawURL : "https://\(rawURL)")
+            guard let url = URL(string: normalizedURL) else {
+                return .failed(reason: "Invalid URL '\(rawURL)'")
+            }
+            let opened = await MainActor.run { NSWorkspace.shared.open(url) }
+            return opened ? .executed : .failed(reason: "Failed opening URL '\(normalizedURL)'")
+
+        case "system.open_path":
+            guard let rawPath = step.arguments["path"]?.stringValue, !rawPath.isEmpty else {
+                return .failed(reason: "Missing 'path' argument for system.open_path")
+            }
+            let expanded = WingsuitConfig.expandTilde(rawPath)
+            let url = URL(fileURLWithPath: expanded)
+            let opened = await MainActor.run { NSWorkspace.shared.open(url) }
+            return opened ? .executed : .failed(reason: "Failed opening path '\(expanded)'")
+
+        case "system.window_tile":
+            let layout = step.arguments["layout"]?.stringValue ?? "maximize"
+            return await tileFrontmostWindow(layout: layout)
+
+        case "system.volume":
+            let action = (step.arguments["action"]?.stringValue ?? "up").lowercased()
+            return await performVolumeAction(action: action, level: step.arguments["level"]?.intValue)
+
+        case "system.media":
+            let action = (step.arguments["action"]?.stringValue ?? "play_pause").lowercased()
+            return await performMediaAction(action: action)
+
+        case "clipboard.read":
+            let content = await MainActor.run { NSPasteboard.general.string(forType: .string) ?? "" }
+            let preview = content.trimmingCharacters(in: .whitespacesAndNewlines)
+            eventBus.publish(.coachCardPush(CoachCard(
+                title: "Clipboard",
+                bullets: [preview.isEmpty ? "Clipboard is empty." : String(preview.prefix(240))],
+                accentHex: mode.accentColor,
+                ttlSeconds: 5.0
+            )))
+            return .executed
+
         case "hud.highlight_node":
             let bounds = resolvedNode?.bounds ?? step.expectedBounds ?? extractRect(from: step.arguments) ?? SemanticRect(x: 100, y: 100, width: 120, height: 44)
             let label = step.arguments["label"]?.stringValue ?? resolvedNode.map { "\($0.id) · \($0.displayName)" }
@@ -328,6 +396,16 @@ public final class ActionExecutor: @unchecked Sendable {
         }
         if let x = step.arguments["x"]?.doubleValue, let y = step.arguments["y"]?.doubleValue {
             return CGPoint(x: x, y: y)
+        }
+        if let nx = step.arguments["nx"]?.doubleValue, let ny = step.arguments["ny"]?.doubleValue {
+            let clampedX = min(1.0, max(0.0, nx))
+            let clampedY = min(1.0, max(0.0, ny))
+            let ref = semanticMapEngine.latestEffectiveMap()?.windowBounds
+                ?? SemanticRect(x: 0, y: 0, width: 1440, height: 900)
+            return CGPoint(
+                x: ref.x + clampedX * ref.width,
+                y: ref.y + clampedY * ref.height
+            )
         }
         if let bounds = step.expectedBounds {
             return bounds.center
@@ -568,6 +646,222 @@ public final class ActionExecutor: @unchecked Sendable {
         return .failed(reason: "Could not locate or open application '\(targetName)'.")
     }
 
+    private func quitApp(arguments: [String: JSONValue], fallbackQuery: String?) async -> ActionExecutionResult {
+        let rawQuery = arguments["app"]?.stringValue
+            ?? arguments["bundle_id"]?.stringValue
+            ?? arguments["name"]?.stringValue
+            ?? fallbackQuery
+        let context = await DesktopContext.capture()
+        let match: RunningAppInfo?
+        if let rawQuery, !rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            match = context.resolveRunningApp(matching: rawQuery)
+        } else if let frontName = context.frontmostAppName {
+            match = context.resolveRunningApp(matching: frontName)
+        } else {
+            match = nil
+        }
+        guard let target = match else {
+            return .failed(reason: "Could not find running app '\(rawQuery ?? "frontmost")' to quit.")
+        }
+        let terminated: Bool = await MainActor.run {
+            let app = NSRunningApplication(processIdentifier: target.pid)
+                ?? target.bundleId.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0).first }
+            return app?.terminate() ?? false
+        }
+        return terminated ? .executed : .failed(reason: "Failed quitting '\(target.name)'.")
+    }
+
+    private func hideApp(arguments: [String: JSONValue], fallbackQuery: String?) async -> ActionExecutionResult {
+        let rawQuery = arguments["app"]?.stringValue
+            ?? arguments["bundle_id"]?.stringValue
+            ?? arguments["name"]?.stringValue
+            ?? fallbackQuery
+        let context = await DesktopContext.capture()
+        let match: RunningAppInfo?
+        if let rawQuery, !rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            match = context.resolveRunningApp(matching: rawQuery)
+        } else if let frontName = context.frontmostAppName {
+            match = context.resolveRunningApp(matching: frontName)
+        } else {
+            match = nil
+        }
+        guard let target = match else {
+            return .failed(reason: "Could not find running app '\(rawQuery ?? "frontmost")' to hide.")
+        }
+        let hid: Bool = await MainActor.run {
+            let app = NSRunningApplication(processIdentifier: target.pid)
+                ?? target.bundleId.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0).first }
+            return app?.hide() ?? false
+        }
+        return hid ? .executed : .failed(reason: "Failed hiding '\(target.name)'.")
+    }
+
+    private func performDrag(arguments: [String: JSONValue], speedPxPerSec: Double) async -> ActionExecutionResult {
+        guard let fromX = arguments["from_x"]?.doubleValue ?? arguments["x"]?.doubleValue,
+              let fromY = arguments["from_y"]?.doubleValue ?? arguments["y"]?.doubleValue,
+              let toX = arguments["to_x"]?.doubleValue,
+              let toY = arguments["to_y"]?.doubleValue else {
+            return .failed(reason: "Missing from_x/from_y/to_x/to_y coordinates for ui.drag")
+        }
+        let start = CGPoint(x: fromX, y: fromY)
+        let end = CGPoint(x: toX, y: toY)
+        let moveRes = await performPointerMove(to: start, speedPxPerSec: speedPxPerSec)
+        if moveRes != .executed { return moveRes }
+
+        let motionToken = arbitrator.beginAgentControl()
+        postMouseEvent(type: .leftMouseDown, point: start, button: .left)
+        let steps = 18
+        for idx in 1...steps {
+            if arbitrator.isHumanTakeoverActive() || arbitrator.currentMotionToken() != motionToken {
+                postMouseEvent(type: .leftMouseUp, point: start, button: .left)
+                return arbitrator.isAborted() ? .aborted : .yieldedToHuman
+            }
+            let t = Double(idx) / Double(steps)
+            let pt = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+            postMouseEvent(type: .leftMouseDragged, point: pt, button: .left)
+            try? await Task.sleep(for: .milliseconds(12))
+        }
+        postMouseEvent(type: .leftMouseUp, point: end, button: .left)
+        return .executed
+    }
+
+    private func tileFrontmostWindow(layout: String) async -> ActionExecutionResult {
+        guard SemanticMapEngine.isAccessibilityTrusted(prompt: false) else {
+            return .failed(reason: "Accessibility permission required for window tiling.")
+        }
+        let pid: pid_t? = await MainActor.run {
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {
+                return front.processIdentifier
+            }
+            return nil
+        }
+        guard let targetPID = pid else {
+            return .failed(reason: "No external frontmost window to tile.")
+        }
+        let screenRectQuartz: CGRect = await MainActor.run {
+            let primaryH = NSScreen.screens.first?.frame.height ?? 900
+            let vf = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 875)
+            return CGRect(x: vf.minX, y: primaryH - vf.maxY, width: vf.width, height: vf.height)
+        }
+        var targetRect = screenRectQuartz
+        switch layout.lowercased() {
+        case "left_half", "left":
+            targetRect.size.width = floor(screenRectQuartz.width / 2.0)
+        case "right_half", "right":
+            let half = floor(screenRectQuartz.width / 2.0)
+            targetRect.origin.x += screenRectQuartz.width - half
+            targetRect.size.width = half
+        case "top_half", "top":
+            targetRect.size.height = floor(screenRectQuartz.height / 2.0)
+        case "bottom_half", "bottom":
+            let half = floor(screenRectQuartz.height / 2.0)
+            targetRect.origin.y += screenRectQuartz.height - half
+            targetRect.size.height = half
+        case "center":
+            let w = floor(screenRectQuartz.width * 0.78)
+            let h = floor(screenRectQuartz.height * 0.84)
+            targetRect = CGRect(
+                x: screenRectQuartz.minX + (screenRectQuartz.width - w) / 2.0,
+                y: screenRectQuartz.minY + (screenRectQuartz.height - h) / 2.0,
+                width: w,
+                height: h
+            )
+        default: // maximize
+            break
+        }
+
+        let appEl = AXUIElementCreateApplication(targetPID)
+        var winRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+              let winRef else {
+            return .failed(reason: "Unable to read frontmost window AX element.")
+        }
+        let windowEl = unsafeDowncast(winRef, to: AXUIElement.self)
+        var pos = targetRect.origin
+        var size = targetRect.size
+        if let posVal = AXValueCreate(.cgPoint, &pos),
+           let sizeVal = AXValueCreate(.cgSize, &size) {
+            AXUIElementSetAttributeValue(windowEl, kAXPositionAttribute as CFString, posVal)
+            AXUIElementSetAttributeValue(windowEl, kAXSizeAttribute as CFString, sizeVal)
+            return .executed
+        }
+        return .failed(reason: "Failed creating AX geometry values for window tile.")
+    }
+
+    private func performVolumeAction(action: String, level: Int?) async -> ActionExecutionResult {
+        let nxSoundUp = 0
+        let nxSoundDown = 1
+        let nxMute = 7
+        switch action {
+        case "mute", "unmute":
+            await postHIDSystemKey(nxKeyType: nxMute)
+            return .executed
+        case "down":
+            let steps = level.map { max(1, min(16, $0)) } ?? 2
+            for _ in 0..<steps {
+                await postHIDSystemKey(nxKeyType: nxSoundDown)
+            }
+            return .executed
+        default: // "up"
+            let steps = level.map { max(1, min(16, $0)) } ?? 2
+            for _ in 0..<steps {
+                await postHIDSystemKey(nxKeyType: nxSoundUp)
+            }
+            return .executed
+        }
+    }
+
+    private func performMediaAction(action: String) async -> ActionExecutionResult {
+        let nxPlay = 16
+        let nxNext = 17
+        let nxPrevious = 18
+        switch action {
+        case "next":
+            await postHIDSystemKey(nxKeyType: nxNext)
+        case "previous", "prev":
+            await postHIDSystemKey(nxKeyType: nxPrevious)
+        default:
+            await postHIDSystemKey(nxKeyType: nxPlay)
+        }
+        return .executed
+    }
+
+    private func postHIDSystemKey(nxKeyType: Int) async {
+        await MainActor.run {
+            let downData = (nxKeyType << 16) | (0xa << 8)
+            let upData = (nxKeyType << 16) | (0xb << 8)
+            if let downEv = NSEvent.otherEvent(
+                with: .systemDefined,
+                location: .zero,
+                modifierFlags: NSEvent.ModifierFlags(rawValue: 0xa00),
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                subtype: 8,
+                data1: downData,
+                data2: -1
+            )?.cgEvent {
+                downEv.setIntegerValueField(.eventSourceUserData, value: CursorArbitrator.syntheticEventTag)
+                downEv.post(tap: .cghidEventTap)
+            }
+            if let upEv = NSEvent.otherEvent(
+                with: .systemDefined,
+                location: .zero,
+                modifierFlags: NSEvent.ModifierFlags(rawValue: 0xb00),
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                subtype: 8,
+                data1: upData,
+                data2: -1
+            )?.cgEvent {
+                upEv.setIntegerValueField(.eventSourceUserData, value: CursorArbitrator.syntheticEventTag)
+                upEv.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
     private func openApplicationViaCLI(name: String) async -> Bool {
         await withCheckedContinuation { continuation in
             let proc = Process()
@@ -632,7 +926,10 @@ public final class ActionExecutor: @unchecked Sendable {
             ";": kVK_ANSI_Semicolon, "'": kVK_ANSI_Quote, "\\": kVK_ANSI_Backslash, "`": kVK_ANSI_Grave,
             "pageup": kVK_PageUp, "page_up": kVK_PageUp,
             "pagedown": kVK_PageDown, "page_down": kVK_PageDown,
-            "home": kVK_Home, "end": kVK_End
+            "home": kVK_Home, "end": kVK_End,
+            "f1": kVK_F1, "f2": kVK_F2, "f3": kVK_F3, "f4": kVK_F4,
+            "f5": kVK_F5, "f6": kVK_F6, "f7": kVK_F7, "f8": kVK_F8,
+            "f9": kVK_F9, "f10": kVK_F10, "f11": kVK_F11, "f12": kVK_F12
         ]
         return map[name.lowercased()].map { CGKeyCode($0) }
     }

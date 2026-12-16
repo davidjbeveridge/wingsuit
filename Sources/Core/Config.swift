@@ -505,6 +505,18 @@ public struct SemanticNode: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public struct MenuBarItemInfo: Codable, Sendable, Equatable {
+    public let title: String
+    public let path: String
+    public let shortcut: String?
+
+    public init(title: String, path: String, shortcut: String? = nil) {
+        self.title = title
+        self.path = path
+        self.shortcut = shortcut
+    }
+}
+
 public struct SemanticMap: Codable, Sendable, Equatable {
     public let timestamp: Date
     public let bundleId: String
@@ -512,6 +524,7 @@ public struct SemanticMap: Codable, Sendable, Equatable {
     public let windowTitle: String?
     public let windowBounds: SemanticRect
     public let nodes: [SemanticNode]
+    public let menuItems: [MenuBarItemInfo]
 
     public init(
         timestamp: Date = Date(),
@@ -519,7 +532,8 @@ public struct SemanticMap: Codable, Sendable, Equatable {
         appName: String,
         windowTitle: String? = nil,
         windowBounds: SemanticRect,
-        nodes: [SemanticNode]
+        nodes: [SemanticNode],
+        menuItems: [MenuBarItemInfo] = []
     ) {
         self.timestamp = timestamp
         self.bundleId = bundleId
@@ -527,6 +541,28 @@ public struct SemanticMap: Codable, Sendable, Equatable {
         self.windowTitle = windowTitle
         self.windowBounds = windowBounds
         self.nodes = nodes
+        self.menuItems = menuItems
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case timestamp
+        case bundleId
+        case appName
+        case windowTitle
+        case windowBounds
+        case nodes
+        case menuItems
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
+        self.bundleId = try c.decode(String.self, forKey: .bundleId)
+        self.appName = try c.decode(String.self, forKey: .appName)
+        self.windowTitle = try c.decodeIfPresent(String.self, forKey: .windowTitle)
+        self.windowBounds = try c.decode(SemanticRect.self, forKey: .windowBounds)
+        self.nodes = try c.decodeIfPresent([SemanticNode].self, forKey: .nodes) ?? []
+        self.menuItems = try c.decodeIfPresent([MenuBarItemInfo].self, forKey: .menuItems) ?? []
     }
 
     public func node(id: String) -> SemanticNode? {
