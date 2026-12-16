@@ -36,5 +36,9 @@
     <string>Wingsuit monitors ScreenCaptureKit dirty-rect deltas and captures snapshots on explicit delimiters or System 2 escalation.</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>Wingsuit inspects frontmost app context and automates UI interactions when authorized by the active Mode.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Wingsuit reads upcoming calendar events locally when you ask to find or join your next appointment.</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>Wingsuit reads upcoming calendar events locally when you ask to find or join your next appointment.</string>
 </dict>
 </plist>

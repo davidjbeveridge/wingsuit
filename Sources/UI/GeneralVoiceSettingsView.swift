@@ -220,6 +220,70 @@ public struct GeneralVoiceSettingsView: View {
 
                 // Audio & Speech Engines
                 sectionCard(
+                    title: "Cognitive Kernel & Engine Architecture (v3)",
+                    subtitle: "Switch between all 4 inference engines on the frozen 5-layer shell (or toggle v2 Legacy)."
+                ) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 14) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Runtime Kernel")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                Picker("Runtime Kernel", selection: $viewModel.settings.kernelArchitecture) {
+                                    ForEach(KernelArchitectureChoice.allCases) { opt in
+                                        Text(opt.displayName).tag(opt)
+                                    }
+                                }
+                                .labelsHidden()
+                                .onChange(of: viewModel.settings.kernelArchitecture) { _, _ in viewModel.save() }
+                            }
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Active Cognitive Engine (Layer 3)")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                Picker("Cognitive Engine", selection: $viewModel.settings.cognitiveEngine) {
+                                    ForEach(CognitiveEngineChoice.allCases) { opt in
+                                        Text(opt.displayName).tag(opt)
+                                    }
+                                }
+                                .labelsHidden()
+                                .onChange(of: viewModel.settings.cognitiveEngine) { _, _ in viewModel.save() }
+                            }
+                        }
+
+                        HStack(spacing: 14) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Workspace Profile (Layer 6)")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                Picker("Workspace Profile", selection: $viewModel.settings.workspaceProfile) {
+                                    ForEach(WorkspaceProfileChoice.allCases) { opt in
+                                        Text(opt.displayName).tag(opt)
+                                    }
+                                }
+                                .labelsHidden()
+                                .onChange(of: viewModel.settings.workspaceProfile) { _, _ in viewModel.save() }
+                            }
+
+                            Spacer()
+                        }
+
+                        Stepper(
+                            "Predictive Paint Grace Window: \(viewModel.settings.predictivePaintGraceMs) ms",
+                            value: $viewModel.settings.predictivePaintGraceMs,
+                            in: 0...1000,
+                            step: 50
+                        )
+                        .font(.system(size: 12))
+                        .onChange(of: viewModel.settings.predictivePaintGraceMs) { _, _ in viewModel.save() }
+
+                        Toggle("Record Scrubbed Replay Traces (~/.config/wingsuit/traces/)", isOn: $viewModel.settings.traceRecordingEnabled)
+                            .onChange(of: viewModel.settings.traceRecordingEnabled) { _, _ in viewModel.save() }
+                    }
+                }
+
+                sectionCard(
                     title: "Audio Pipeline & Speech Engines",
                     subtitle: "Hardware Acoustic Echo Cancellation (AEC) keeps Wingsuit's talk-back from triggering your mic."
                 ) {

@@ -48,6 +48,10 @@ public enum WingsuitConfig {
             .appendingPathComponent(".cache/wingsuit/semantic-maps", isDirectory: true)
     }
 
+    public static var tracesDirectory: URL {
+        configRootDirectory.appendingPathComponent("traces", isDirectory: true)
+    }
+
     public static func expandTilde(_ path: String) -> String {
         (path as NSString).expandingTildeInPath
     }

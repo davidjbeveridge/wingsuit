@@ -6,6 +6,8 @@ import os
 import WingsuitActuators
 import WingsuitArbitration
 import WingsuitCore
+import WingsuitEngines
+import WingsuitKernel
 import WingsuitRouting
 import WingsuitSensors
 import WingsuitUI
@@ -52,6 +54,8 @@ final class WingsuitOrchestrator: @unchecked Sendable {
     private let autoIntentRouter: AutoIntentRouter
     private let system1Router: System1Router
     private let system2Client: System2Client
+    private let engineRegistry: EngineRegistry
+    private let kernelRuntime: KernelRuntime
 
     private struct State: Sendable {
         var orchestratorTask: Task<Void, Never>?
@@ -81,7 +85,9 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         appleIntelligence: AppleIntelligenceClient,
         autoIntentRouter: AutoIntentRouter,
         system1Router: System1Router,
-        system2Client: System2Client
+        system2Client: System2Client,
+        engineRegistry: EngineRegistry,
+        kernelRuntime: KernelRuntime
     ) {
         self.eventBus = eventBus
         self.stateStore = stateStore
@@ -101,6 +107,24 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         self.autoIntentRouter = autoIntentRouter
         self.system1Router = system1Router
         self.system2Client = system2Client
+        self.engineRegistry = engineRegistry
+        self.kernelRuntime = kernelRuntime
+    }
+
+    func reloadKernelSettings(_ settings: WingsuitSettings) {
+        let engine = engineRegistry.engine(for: settings.cognitiveEngine)
+        let profile = WorkspaceProfile.preset(for: settings.workspaceProfile)
+        kernelRuntime.configure(
+            engine: engine,
+            profile: profile,
+            predictivePaintGraceMs: settings.predictivePaintGraceMs,
+            traceRecordingEnabled: settings.traceRecordingEnabled
+        )
+        stateStore.updateScreenshareVisibility(profile.visibleInScreenshare)
+        eventBus.publish(.screenshareVisibilityChanged(profile.visibleInScreenshare))
+        WingsuitLog.app.info(
+            "Kernel v3 configured (arch=\(settings.kernelArchitecture.rawValue, privacy: .public), engine=\(engine.id, privacy: .public), profile=\(profile.id.rawValue, privacy: .public), grace=\(settings.predictivePaintGraceMs)ms)"
+        )
     }
 
     func start() {
@@ -162,7 +186,12 @@ final class WingsuitOrchestrator: @unchecked Sendable {
 
     func applyActiveMode(_ mode: ModeManifest) async {
         WingsuitLog.app.info("Applying active mode '\(mode.id, privacy: .public)'")
-        stateStore.updateScreenshareVisibility(mode.hud.visibleInScreenshare)
+        let s = settingsStore.current()
+        let screenshareVisible = (s.kernelArchitecture == .v3Kernel)
+            ? WorkspaceProfile.preset(for: s.workspaceProfile).visibleInScreenshare
+            : mode.hud.visibleInScreenshare
+        stateStore.updateScreenshareVisibility(screenshareVisible)
+        eventBus.publish(.screenshareVisibilityChanged(screenshareVisible))
         hexAudioBridge.configure(for: mode)
         arbitrator.configure(sharedCursor: mode.arbitration.sharedCursor ?? SharedCursorConfig())
 
@@ -211,6 +240,11 @@ final class WingsuitOrchestrator: @unchecked Sendable {
 
         case .transcriptPartial(let text, _):
             guard let mode = modeManager.activeMode() else { return }
+            if settingsStore.current().kernelArchitecture == .v3Kernel {
+                let packet = InputPipeline.normalize(source: .voicePartial, transcript: text)
+                await kernelRuntime.handlePartial(packet: packet)
+                return
+            }
             let map = semanticMapEngine.latestEffectiveMap()
             if let map, semanticMapEngine.shouldRefreshBackgroundOCR(for: map) {
                 preloadBackgroundOCR(for: map)
@@ -240,6 +274,17 @@ final class WingsuitOrchestrator: @unchecked Sendable {
 
         case .transcriptCommitted(let text, let kind, let channel, let initialContext):
             guard let mode = modeManager.activeMode() else { return }
+            if settingsStore.current().kernelArchitecture == .v3Kernel {
+                await runV3Kernel(
+                    source: .voiceFinal,
+                    text: text,
+                    kind: kind,
+                    channel: channel,
+                    context: initialContext,
+                    mode: mode
+                )
+                return
+            }
             await processCommittedUtterance(
                 text: text,
                 kind: kind,
@@ -252,6 +297,17 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             guard let mode = modeManager.activeMode() else { return }
             let record = UtteranceRecord(channel: .mic, text: text, kind: .command, isFinal: true)
             stateStore.appendUtterance(record)
+            if settingsStore.current().kernelArchitecture == .v3Kernel {
+                await runV3Kernel(
+                    source: .inlineText,
+                    text: text,
+                    kind: .command,
+                    channel: .mic,
+                    context: ["source": .string("inline_pill")],
+                    mode: mode
+                )
+                return
+            }
             await processCommittedUtterance(
                 text: text,
                 kind: .command,
@@ -369,6 +425,39 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             state.pendingDelimiterMap = finalMap
             state.pendingDelimiterScreenshotBase64 = finalScreenshot
         }
+    }
+
+    private func runV3Kernel(
+        source: InputSource,
+        text: String,
+        kind: UtteranceKind,
+        channel: AudioChannel,
+        context: [String: JSONValue],
+        mode: ModeManifest
+    ) async {
+        let lower = text.lowercased()
+        if !settingsStore.current().hasCompletedOnboarding && lower.contains("highlight") && lower.contains("done") {
+            eventBus.publish(.liveTestHighlightRequested)
+            await voiceFeedback.speakIfEnabled("Highlighted the Done button.")
+            return
+        }
+
+        let history = stateStore.snapshot(
+            activeModeId: mode.id,
+            availableModes: [],
+            semanticMap: nil,
+            registeredTools: []
+        ).recentUtterances
+        let packet = InputPipeline.normalize(
+            source: source,
+            channel: channel,
+            transcript: text,
+            delimiterKind: kind,
+            conversationHistory: history,
+            metadata: context
+        )
+        WingsuitLog.routing.notice("Kernel v3 processing [\(self.kernelRuntime.currentEngineId(), privacy: .public)]: \(text, privacy: .public)")
+        _ = await kernelRuntime.handleCommitted(packet: packet, mode: mode, conversationHistory: history)
     }
 
     private func processCommittedUtterance(
@@ -1034,6 +1123,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toolRegistry: toolRegistry,
         mcpServer: mcpServer
     )
+    private lazy var engineRegistry = EngineRegistry(
+        providerManager: providerManager,
+        appleIntelligence: appleIntelligence
+    )
+    private lazy var capabilityRegistry = CapabilityRegistry(
+        routineManager: routineManager,
+        providerManager: providerManager,
+        toolRegistry: toolRegistry
+    )
+    private lazy var liveKernelScreen = LiveKernelScreenDriver(
+        semanticMapEngine: semanticMapEngine,
+        screenStream: screenStream,
+        modeManager: modeManager
+    )
+    private lazy var liveKernelInput = LiveKernelInputDriver(
+        arbitrator: arbitrator,
+        semanticMapEngine: semanticMapEngine,
+        actionExecutor: actionExecutor,
+        system2Client: system2Client
+    )
+    private lazy var liveKernelHUD = LiveKernelHUDSink(
+        eventBus: eventBus,
+        stateStore: stateStore,
+        voiceFeedback: voiceFeedback,
+        appleIntelligence: appleIntelligence
+    )
+    private lazy var kernelRuntime = KernelRuntime(
+        engine: engineRegistry.engine(for: settingsStore.current().cognitiveEngine),
+        profile: WorkspaceProfile.preset(for: settingsStore.current().workspaceProfile),
+        screenDriver: liveKernelScreen,
+        inputDriver: liveKernelInput,
+        hudSink: liveKernelHUD,
+        capabilityRegistry: capabilityRegistry,
+        traceRecorder: TraceRecorder(enabled: settingsStore.current().traceRecordingEnabled),
+        predictivePaintGraceMs: settingsStore.current().predictivePaintGraceMs
+    )
     private lazy var orchestrator = WingsuitOrchestrator(
         eventBus: eventBus,
         stateStore: stateStore,
@@ -1052,7 +1177,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appleIntelligence: appleIntelligence,
         autoIntentRouter: autoIntentRouter,
         system1Router: system1Router,
-        system2Client: system2Client
+        system2Client: system2Client,
+        engineRegistry: engineRegistry,
+        kernelRuntime: kernelRuntime
     )
 
     private var statusBarController: StatusBarController?
@@ -1154,6 +1281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await orchestrator.applyActiveMode(initialMode)
             }
         }
+        orchestrator.reloadKernelSettings(launchSettings)
 
         Task.detached(priority: .utility) { [appleIntelligence, providerManager] in
             await providerManager.syncLocalServerModels()
@@ -1260,6 +1388,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard let self else { return }
                     self.hexAudioBridge.setSystemAudioSuppressionEnabled(saved.suppressMicDuringSystemAudio)
                     self.hexAudioBridge.setSTTEngine(saved.sttEngine)
+                    self.orchestrator.reloadKernelSettings(saved)
                 },
                 onTestVoice: { [weak self] text in
                     guard let self else { return "Unavailable" }

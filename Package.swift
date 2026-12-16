@@ -13,6 +13,8 @@ let package = Package(
         .library(name: "WingsuitArbitration", targets: ["WingsuitArbitration"]),
         .library(name: "WingsuitActuators", targets: ["WingsuitActuators"]),
         .library(name: "WingsuitRouting", targets: ["WingsuitRouting"]),
+        .library(name: "WingsuitKernel", targets: ["WingsuitKernel"]),
+        .library(name: "WingsuitEngines", targets: ["WingsuitEngines"]),
         .library(name: "WingsuitUI", targets: ["WingsuitUI"])
     ],
     dependencies: [
@@ -47,6 +49,16 @@ let package = Package(
             path: "Sources/Routing"
         ),
         .target(
+            name: "WingsuitKernel",
+            dependencies: ["WingsuitCore", "WingsuitSensors", "WingsuitArbitration", "WingsuitActuators"],
+            path: "Sources/Kernel"
+        ),
+        .target(
+            name: "WingsuitEngines",
+            dependencies: ["WingsuitCore", "WingsuitKernel", "WingsuitRouting"],
+            path: "Sources/Engines"
+        ),
+        .target(
             name: "WingsuitUI",
             dependencies: ["WingsuitCore", "WingsuitSensors", "WingsuitArbitration", "WingsuitActuators", "WingsuitRouting"],
             path: "Sources/UI"
@@ -59,6 +71,8 @@ let package = Package(
                 "WingsuitArbitration",
                 "WingsuitActuators",
                 "WingsuitRouting",
+                "WingsuitKernel",
+                "WingsuitEngines",
                 "WingsuitUI"
             ],
             path: "Sources/WingsuitApp"
@@ -70,7 +84,9 @@ let package = Package(
                 "WingsuitSensors",
                 "WingsuitArbitration",
                 "WingsuitActuators",
-                "WingsuitRouting"
+                "WingsuitRouting",
+                "WingsuitKernel",
+                "WingsuitEngines"
             ],
             path: "Tests/WingsuitTests"
         )

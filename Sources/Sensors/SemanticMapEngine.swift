@@ -441,6 +441,46 @@ public final class SemanticMapEngine: @unchecked Sendable {
         }
     }
 
+    /// Triggers native `kAXPressAction` directly at a screen point (checking element and immediate parent for inner text children) without moving the pointer.
+    public func performAXPress(at screenPoint: CGPoint, expectedRole: String? = "AXButton") async -> Bool {
+        guard Self.isAccessibilityTrusted(prompt: false) else { return false }
+        let targetApp = await resolveTargetFrontApp()
+
+        return await withCheckedContinuation { continuation in
+            axQueue.async {
+                let root: AXUIElement
+                if let targetApp {
+                    root = AXUIElementCreateApplication(targetApp.pid)
+                } else {
+                    root = AXUIElementCreateSystemWide()
+                }
+                AXUIElementSetMessagingTimeout(root, self.axMessagingTimeoutSec)
+
+                var hitElement: AXUIElement?
+                let err = AXUIElementCopyElementAtPosition(root, Float(screenPoint.x), Float(screenPoint.y), &hitElement)
+                guard err == .success, let element = hitElement else {
+                    continuation.resume(returning: false)
+                    return
+                }
+
+                var candidate: AXUIElement = element
+                let role = self.axStringAttribute(element, kAXRoleAttribute)
+                if let expectedRole, role != expectedRole,
+                   let parent = self.axElementAttribute(element, kAXParentAttribute),
+                   self.axStringAttribute(parent, kAXRoleAttribute) == expectedRole {
+                    candidate = parent
+                } else if let expectedRole, role != expectedRole {
+                    continuation.resume(returning: false)
+                    return
+                }
+
+                AXUIElementSetMessagingTimeout(candidate, self.axMessagingTimeoutSec)
+                let pressErr = AXUIElementPerformAction(candidate, kAXPressAction as CFString)
+                continuation.resume(returning: pressErr == .success)
+            }
+        }
+    }
+
     private func resolveTargetFrontApp() async -> FrontmostAppInfo? {
         let (frontApp, hasVisibleOwnNormalWindow): (FrontmostAppInfo?, Bool) = await MainActor.run {
             let ownNormalVisible = NSApp?.windows.contains { window in

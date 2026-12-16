@@ -90,6 +90,56 @@ public enum TTSEngineChoice: String, Codable, Sendable, CaseIterable, Identifiab
     }
 }
 
+public enum KernelArchitectureChoice: String, Codable, Sendable, CaseIterable, Identifiable {
+    case v3Kernel = "v3_kernel"
+    case v2Legacy = "v2_legacy"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .v3Kernel: return "v3 Layered Kernel (Closed-Loop + Verifier)"
+        case .v2Legacy: return "v2 Legacy Pipeline"
+        }
+    }
+}
+
+public enum CognitiveEngineChoice: String, Codable, Sendable, CaseIterable, Identifiable {
+    case hybrid = "hybrid"
+    case omniVLM = "omni_vlm"
+    case decisionFirst = "decision_first"
+    case localCascade = "local_cascade"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .hybrid: return "Hybrid (Decision Reflex + Adaptive Planner)"
+        case .omniVLM: return "Omni VLM (End-to-End Multimodal)"
+        case .decisionFirst: return "Decision-First (Jev / Decision Model + Truth Tables)"
+        case .localCascade: return "Local Cascade (Offline Apple Silicon Stack)"
+        }
+    }
+}
+
+public enum WorkspaceProfileChoice: String, Codable, Sendable, CaseIterable, Identifiable {
+    case desktopPilot = "desktop_pilot"
+    case devAnnotation = "dev_annotation"
+    case liveCallCoach = "live_call_coach"
+    case meetingTranscription = "meeting_transcription"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .desktopPilot: return "Desktop Pilot (Full Control)"
+        case .devAnnotation: return "Dev Annotation (Bug / Screen Bundles)"
+        case .liveCallCoach: return "Live Call Coach (Read-Only + Hidden)"
+        case .meetingTranscription: return "Meeting Transcription (Read-Only)"
+        }
+    }
+}
+
 public struct WingsuitSettings: Codable, Sendable, Equatable {
     public var defaultFeedbackMode: FeedbackMode
     public var sttEngine: STTEngineChoice
@@ -104,6 +154,11 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
     public var listeningEnabledByDefault: Bool
     public var suppressMicDuringSystemAudio: Bool
     public var hasCompletedOnboarding: Bool
+    public var kernelArchitecture: KernelArchitectureChoice
+    public var cognitiveEngine: CognitiveEngineChoice
+    public var workspaceProfile: WorkspaceProfileChoice
+    public var predictivePaintGraceMs: Int
+    public var traceRecordingEnabled: Bool
 
     enum CodingKeys: String, CodingKey {
         case defaultFeedbackMode = "default_feedback_mode"
@@ -119,6 +174,11 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         case listeningEnabledByDefault = "listening_enabled_by_default"
         case suppressMicDuringSystemAudio = "suppress_mic_during_system_audio"
         case hasCompletedOnboarding = "has_completed_onboarding"
+        case kernelArchitecture = "kernel_architecture"
+        case cognitiveEngine = "cognitive_engine"
+        case workspaceProfile = "workspace_profile"
+        case predictivePaintGraceMs = "predictive_paint_grace_ms"
+        case traceRecordingEnabled = "trace_recording_enabled"
     }
 
     public init(
@@ -134,7 +194,12 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         launchAtLogin: Bool = false,
         listeningEnabledByDefault: Bool = true,
         suppressMicDuringSystemAudio: Bool = true,
-        hasCompletedOnboarding: Bool = false
+        hasCompletedOnboarding: Bool = false,
+        kernelArchitecture: KernelArchitectureChoice = .v3Kernel,
+        cognitiveEngine: CognitiveEngineChoice = .hybrid,
+        workspaceProfile: WorkspaceProfileChoice = .desktopPilot,
+        predictivePaintGraceMs: Int = 300,
+        traceRecordingEnabled: Bool = false
     ) {
         self.defaultFeedbackMode = defaultFeedbackMode
         self.sttEngine = sttEngine
@@ -149,6 +214,11 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         self.listeningEnabledByDefault = listeningEnabledByDefault
         self.suppressMicDuringSystemAudio = suppressMicDuringSystemAudio
         self.hasCompletedOnboarding = hasCompletedOnboarding
+        self.kernelArchitecture = kernelArchitecture
+        self.cognitiveEngine = cognitiveEngine
+        self.workspaceProfile = workspaceProfile
+        self.predictivePaintGraceMs = predictivePaintGraceMs
+        self.traceRecordingEnabled = traceRecordingEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -166,6 +236,11 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         self.listeningEnabledByDefault = try c.decodeIfPresent(Bool.self, forKey: .listeningEnabledByDefault) ?? true
         self.suppressMicDuringSystemAudio = try c.decodeIfPresent(Bool.self, forKey: .suppressMicDuringSystemAudio) ?? true
         self.hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
+        self.kernelArchitecture = try c.decodeIfPresent(KernelArchitectureChoice.self, forKey: .kernelArchitecture) ?? .v3Kernel
+        self.cognitiveEngine = try c.decodeIfPresent(CognitiveEngineChoice.self, forKey: .cognitiveEngine) ?? .hybrid
+        self.workspaceProfile = try c.decodeIfPresent(WorkspaceProfileChoice.self, forKey: .workspaceProfile) ?? .desktopPilot
+        self.predictivePaintGraceMs = try c.decodeIfPresent(Int.self, forKey: .predictivePaintGraceMs) ?? 300
+        self.traceRecordingEnabled = try c.decodeIfPresent(Bool.self, forKey: .traceRecordingEnabled) ?? false
     }
 }
 
