@@ -70,6 +70,7 @@ public enum STTEngineChoice: String, Codable, Sendable, CaseIterable, Identifiab
 
 public enum TTSEngineChoice: String, Codable, Sendable, CaseIterable, Identifiable {
     case appleAVSpeech = "apple_avspeech"
+    case providerDefault = "provider_default"
     case openAI = "openai_tts"
     case gemini = "gemini_tts"
     case elevenLabs = "elevenlabs_tts"
@@ -80,6 +81,7 @@ public enum TTSEngineChoice: String, Codable, Sendable, CaseIterable, Identifiab
     public var displayName: String {
         switch self {
         case .appleAVSpeech: return "macOS Built-in (Lightweight Default)"
+        case .providerDefault: return "Active Voice Provider (Providers & Models)"
         case .openAI: return "OpenAI Neural Voice (gpt-4o-mini-tts)"
         case .gemini: return "Google Gemini Neural Voice"
         case .elevenLabs: return "ElevenLabs (Flash v2.5)"

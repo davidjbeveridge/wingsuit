@@ -1080,4 +1080,185 @@ struct AutoIntentRouterAndRoutineTests {
         #expect(await intentRouter.classify(utterance: "Locate conversation Christmas gift ideas", activeAppName: "Vivaldi", contextVariables: [:], desktopContext: vivaldiCtx) == .uiPilot(utterance: "Locate conversation Christmas gift ideas"))
         #expect(await intentRouter.classify(utterance: "In the browser, click on Christmas Gift Ideas", activeAppName: "Vivaldi", contextVariables: [:], desktopContext: vivaldiCtx) == .uiPilot(utterance: "In the browser, click on Christmas Gift Ideas"))
     }
+
+    @Test("Codex model family discovery (Astra/Terra/Sol/Luna), per-role selection, backward decode & legacy preset migration")
+    func codexModelFamilyDiscoveryAndMigration() throws {
+        let codexPayload = Data(#"""
+        {
+          "client_version": "0.178.0",
+          "models": [
+            {"slug": "gpt-6-luna", "display_name": "GPT-6-Luna", "description": "Fast affordable model", "visibility": "list", "supported_in_api": true, "priority": 9},
+            {"slug": "gpt-6.3-astra", "display_name": "GPT-6.3-Astra", "description": "Deep planner", "visibility": "list", "supported_in_api": true, "priority": 1},
+            {"slug": "gpt-6.1-terra", "display_name": "GPT-6.1 Terra", "description": "Vision & computer use", "visibility": "list", "supported_in_api": true, "priority": 5},
+            {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "description": "Fast balanced coding", "visibility": "list", "supported_in_api": true, "priority": 3},
+            {"slug": "gpt-reserve", "display_name": "GPT-Reserve", "description": "Hidden", "visibility": "hide", "supported_in_api": true, "priority": 4},
+            {"slug": "caveman-auto", "display_name": "Auto", "description": "Auto", "visibility": "list", "supported_in_api": true, "priority": 14}
+          ]
+        }
+        """#.utf8)
+
+        let parsed = ProviderManager.parseCodexModelsPayload(from: codexPayload)
+        #expect(parsed.map(\.id) == ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"])
+        #expect(parsed.map(\.family) == ["Astra", "Sol", "Terra", "Luna"])
+        #expect(parsed[2].roleHint == "Vision & Computer Use")
+
+        // Per-role model resolution
+        let profileWithRoles = ProviderProfile(
+            id: "openai-oauth",
+            name: "ChatGPT",
+            kind: .openai,
+            baseURL: "https://chatgpt.com/backend-api/codex",
+            defaultModel: "gpt-6.3-astra",
+            system1Model: "gpt-6.1-terra"
+        )
+        #expect(profileWithRoles.effectiveModel(for: .system2) == "gpt-6.3-astra")
+        #expect(profileWithRoles.effectiveModel(for: .system1) == "gpt-6.1-terra")
+
+        // Backward decode without new keys + legacy migration
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wingsuit-codex-mig-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let legacyProvidersJSON = Data(#"""
+        [
+          {
+            "id": "openai-oauth",
+            "name": "OpenAI ChatGPT / Codex",
+            "kind": "openai",
+            "category": "oauth_sign_in",
+            "protocol": "openai_chat",
+            "role": "both",
+            "base_url": "https://chatgpt.com/backend-api/codex",
+            "default_model": "gpt-5.3-codex",
+            "available_models": ["gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.1-codex-mini"],
+            "auth_method": "oauth2",
+            "timeout_ms": 25000,
+            "enabled": true
+          }
+        ]
+        """#.utf8)
+        let providersURL = tempDir.appendingPathComponent("providers.json")
+        try legacyProvidersJSON.write(to: providersURL)
+
+        let pm = ProviderManager(fileURL: providersURL, secretStore: InMemorySecretStore())
+        let migrated = try #require(pm.profile(id: "openai-oauth"))
+        #expect(!migrated.availableModelCatalog.isEmpty)
+        let families = Set(migrated.availableModelCatalog.map(\.family))
+        #expect(families.contains("Astra"))
+        #expect(families.contains("Terra"))
+        #expect(families.contains("Sol"))
+        #expect(families.contains("Luna"))
+        #expect(migrated.defaultModel != "gpt-5.3-codex")
+    }
+
+    @Test("Universal model autodetection (OpenRouter modalities, Google AI Studio, oMLX VLM) & independent Voice role selection")
+    func universalModelAutodetectionAndVoiceRole() throws {
+        let openRouterPayload = Data(#"""
+        {
+          "data": [
+            {
+              "id": "openai/gpt-4o-audio-preview",
+              "name": "OpenAI: GPT-4o Audio Preview",
+              "description": "Multimodal audio input and spoken audio output",
+              "architecture": {
+                "input_modalities": ["text", "audio"],
+                "output_modalities": ["text", "audio"]
+              }
+            },
+            {
+              "id": "qwen/qwen2.5-vl-7b-instruct",
+              "name": "Qwen 2.5 VL 7B",
+              "description": "Fast visual language model",
+              "architecture": {
+                "input_modalities": ["text", "image"],
+                "output_modalities": ["text"]
+              }
+            }
+          ]
+        }
+        """#.utf8)
+
+        let openRouterParsed = ProviderManager.parseRichModelsPayload(from: openRouterPayload)
+        #expect(openRouterParsed.count == 2)
+        let audioModel = try #require(openRouterParsed.first(where: { $0.id == "openai/gpt-4o-audio-preview" }))
+        #expect(audioModel.supportsVoice)
+        #expect(audioModel.capabilities.contains(.voice))
+        let qwenVL = try #require(openRouterParsed.first(where: { $0.id == "qwen/qwen2.5-vl-7b-instruct" }))
+        #expect(qwenVL.supportsVision)
+        #expect(qwenVL.supportsSystem1)
+
+        let geminiPayload = Data(#"""
+        {
+          "models": [
+            {
+              "name": "models/gemini-2.5-flash",
+              "displayName": "Gemini 2.5 Flash",
+              "description": "Fast multimodal model",
+              "supportedGenerationMethods": ["generateContent", "countTokens"]
+            },
+            {
+              "name": "models/gemini-2.5-flash-preview-tts",
+              "displayName": "Gemini 2.5 Flash Preview TTS",
+              "description": "Native text-to-speech voice model",
+              "supportedGenerationMethods": ["generateContent"]
+            },
+            {
+              "name": "models/text-embedding-004",
+              "displayName": "Text Embedding 004",
+              "supportedGenerationMethods": ["embedContent"]
+            }
+          ]
+        }
+        """#.utf8)
+
+        let geminiParsed = ProviderManager.parseRichModelsPayload(from: geminiPayload)
+        #expect(geminiParsed.map(\.id) == ["gemini-2.5-flash", "gemini-2.5-flash-preview-tts"])
+        #expect(geminiParsed[0].supportsSystem1)
+        #expect(geminiParsed[0].supportsVision)
+        #expect(geminiParsed[1].supportsVoice)
+
+        let omlxPayload = Data(#"""
+        {
+          "data": [
+            {"id": "mlx-community/Qwen2.5-VL-3B-Instruct-4bit", "model_type": "vlm"}
+          ]
+        }
+        """#.utf8)
+        let omlxParsed = ProviderManager.parseRichModelsPayload(from: omlxPayload)
+        #expect(omlxParsed.count == 1)
+        #expect(omlxParsed[0].supportsVision)
+        #expect(omlxParsed[0].supportsSystem1)
+
+        // Independent System 1, System 2, Voice selection & single-active isDefaultVoice exclusivity
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wingsuit-voice-role-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pm = ProviderManager(
+            fileURL: tempDir.appendingPathComponent("providers.json"),
+            secretStore: InMemorySecretStore()
+        )
+        var gemini = try #require(pm.profile(id: "google-gemini"))
+        gemini.system1Model = "gemini-2.5-flash"
+        gemini.defaultModel = "gemini-2.5-pro"
+        gemini.voiceModel = "gemini-2.5-flash-preview-tts"
+        gemini.isDefaultVoice = true
+        try pm.upsertProfile(gemini)
+
+        #expect(gemini.effectiveModel(for: .system1) == "gemini-2.5-flash")
+        #expect(gemini.effectiveModel(for: .system2) == "gemini-2.5-pro")
+        #expect(gemini.effectiveModel(for: .voice) == "gemini-2.5-flash-preview-tts")
+        #expect(pm.defaultProfile(for: .voice)?.id == "google-gemini")
+
+        // Enabling isDefaultVoice on OpenRouter clears it on Google Gemini
+        var openRouter = try #require(pm.profile(id: "openrouter"))
+        openRouter.voiceModel = "openai/gpt-4o-audio-preview"
+        openRouter.isDefaultVoice = true
+        try pm.upsertProfile(openRouter)
+
+        #expect(pm.defaultProfile(for: .voice)?.id == "openrouter")
+        #expect(pm.profile(id: "google-gemini")?.isDefaultVoice == false)
+    }
 }

@@ -369,7 +369,7 @@ public final class System2Client: @unchecked Sendable {
         }
 
         let reqBody: [String: JSONValue] = [
-            "model": .string(profile.defaultModel),
+            "model": .string(profile.effectiveModel(for: .system2)),
             "temperature": .number(0.1),
             "messages": .array([
                 .object(["role": .string("system"), "content": .string(systemPrompt)]),
@@ -413,7 +413,7 @@ public final class System2Client: @unchecked Sendable {
             throw System2Error.invalidEndpoint(baseURL)
         }
         let body: [String: Any] = [
-            "model": profile.defaultModel,
+            "model": profile.effectiveModel(for: .system2),
             "instructions": systemPrompt,
             "input": [["role": "user", "content": userText]],
             "store": false,
@@ -484,7 +484,7 @@ public final class System2Client: @unchecked Sendable {
         }
 
         let reqBody: [String: JSONValue] = [
-            "model": .string(profile.defaultModel),
+            "model": .string(profile.effectiveModel(for: .system2)),
             "max_tokens": .number(1024),
             "system": .array([
                 .object([

@@ -349,12 +349,8 @@ public final class System1Router: @unchecked Sendable {
 
         let baseUrlString = (resolvedProfile?.baseURL ?? sys1.baseUrl ?? WingsuitConfig.defaultSystem1BaseURL)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(baseUrlString)/chat/completions") else {
-            return .escalate(reason: "invalid_system1_url")
-        }
-
         let timeoutSec = Double(resolvedProfile?.timeoutMs ?? sys1.timeoutMs ?? 600) / 1000.0
-        let modelName = resolvedProfile?.defaultModel ?? sys1.model ?? "qwen2.5-3b-instruct-4bit"
+        let modelName = resolvedProfile?.effectiveModel(for: .system1) ?? sys1.model ?? "qwen2.5-3b-instruct-4bit"
         let allowedTools: [String]
         if isSpeculative {
             allowedTools = mode.trigger.speculativeExecution?.allowedSpeculativeTools ?? []
@@ -369,15 +365,42 @@ public final class System1Router: @unchecked Sendable {
             ? Self.system1ResponseSchema
             : nil
 
+        let lowerModel = modelName.lowercased()
         let supportsVision = (resolvedProfile?.capabilities.supportsVision ?? false)
-            || modelName.lowercased().contains("-vl")
-            || modelName.lowercased().contains("vlm")
-            || modelName.lowercased().contains("vision")
-            || modelName.lowercased().contains("qwen3.5")
-            || modelName.lowercased().contains("inkling")
-            || modelName.lowercased().contains("llava")
-            || modelName.lowercased().contains("pixtral")
-            || modelName.lowercased().contains("ui-tars")
+            || lowerModel.contains("-vl")
+            || lowerModel.contains("vlm")
+            || lowerModel.contains("vision")
+            || lowerModel.contains("qwen3.5")
+            || lowerModel.contains("inkling")
+            || lowerModel.contains("llava")
+            || lowerModel.contains("pixtral")
+            || lowerModel.contains("ui-tars")
+            || lowerModel.contains("terra")
+            || lowerModel.contains("astra")
+            || lowerModel.contains("sol")
+            || lowerModel.contains("luna")
+            || lowerModel.contains("gpt-6")
+            || lowerModel.contains("gpt-5")
+
+        if baseUrlString.contains("chatgpt.com/backend-api/codex") {
+            return await routeViaCodexResponses(
+                baseURL: baseUrlString,
+                modelName: modelName,
+                systemPrompt: systemPrompt,
+                userPrompt: userPrompt,
+                screenshotJPEGData: screenshotJPEGData,
+                supportsVision: supportsVision,
+                timeoutSec: timeoutSec,
+                profile: resolvedProfile,
+                semanticMap: semanticMap,
+                isSpeculative: isSpeculative
+            )
+        }
+
+        guard let url = URL(string: "\(baseUrlString)/chat/completions") else {
+            return .escalate(reason: "invalid_system1_url")
+        }
+
         let userMessage: ChatCompletionRequest.Message
         if supportsVision, let screenshotJPEGData {
             userMessage = .init(role: "user", content: .multimodal(text: userPrompt, jpegBase64: screenshotJPEGData.base64EncodedString()))
@@ -445,6 +468,102 @@ public final class System1Router: @unchecked Sendable {
             return parseModelDecision(rawContent, semanticMap: semanticMap, isSpeculative: isSpeculative)
         } catch {
             WingsuitLog.routing.error("System 1 request error (\(modelName, privacy: .public)): \(error.localizedDescription, privacy: .public)")
+            return .escalate(reason: "system1_unreachable")
+        }
+    }
+
+    private func routeViaCodexResponses(
+        baseURL: String,
+        modelName: String,
+        systemPrompt: String,
+        userPrompt: String,
+        screenshotJPEGData: Data?,
+        supportsVision: Bool,
+        timeoutSec: Double,
+        profile: ProviderProfile?,
+        semanticMap: SemanticMap?,
+        isSpeculative: Bool
+    ) async -> System1Decision {
+        guard let url = URL(string: "\(baseURL)/responses") else {
+            return .escalate(reason: "invalid_system1_url")
+        }
+
+        func buildRequestBody(includeImage: Bool) -> Data? {
+            var contentItems: [[String: Any]] = [
+                ["type": "input_text", "text": userPrompt]
+            ]
+            if includeImage, let screenshotJPEGData {
+                let b64 = screenshotJPEGData.base64EncodedString()
+                let mime = b64.hasPrefix("iVBORw0KGgo") ? "image/png" : "image/jpeg"
+                contentItems.append([
+                    "type": "input_image",
+                    "image_url": "data:\(mime);base64,\(b64)"
+                ])
+            }
+            let payload: [String: Any] = [
+                "model": modelName,
+                "instructions": systemPrompt,
+                "input": [["role": "user", "content": contentItems]],
+                "store": false,
+                "stream": true
+            ]
+            return try? JSONSerialization.data(withJSONObject: payload)
+        }
+
+        func makeRequest(body: Data) -> URLRequest {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = max(6.0, timeoutSec)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            if let profile, let headers = providerManager?.authorizationHeaders(for: profile.id) {
+                for (h, v) in headers {
+                    req.setValue(v, forHTTPHeaderField: h)
+                }
+            }
+            req.httpBody = body
+            return req
+        }
+
+        guard let initialBody = buildRequestBody(includeImage: supportsVision && screenshotJPEGData != nil) else {
+            return .escalate(reason: "encode_failed")
+        }
+
+        do {
+            var (data, response) = try await urlSession.data(for: makeRequest(body: initialBody))
+            var status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if status == 400 && supportsVision && screenshotJPEGData != nil,
+               let textOnlyBody = buildRequestBody(includeImage: false) {
+                (data, response) = try await urlSession.data(for: makeRequest(body: textOnlyBody))
+                status = (response as? HTTPURLResponse)?.statusCode ?? status
+            }
+            guard (200...299).contains(status) else {
+                WingsuitLog.routing.error("System 1 Codex HTTP \(status) from \(modelName, privacy: .public)")
+                return .escalate(reason: "system1_http_\(status)")
+            }
+
+            let rawText = String(data: data, encoding: .utf8) ?? ""
+            var accumulated = ""
+            for line in rawText.split(separator: "\n") {
+                guard line.hasPrefix("data:") else { continue }
+                let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                guard jsonStr != "[DONE]",
+                      let jData = jsonStr.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: jData) as? [String: Any] else {
+                    continue
+                }
+                if let type = obj["type"] as? String, type == "response.output_text.delta",
+                   let delta = obj["delta"] as? String {
+                    accumulated += delta
+                } else if let outputText = obj["output_text"] as? String, accumulated.isEmpty {
+                    accumulated = outputText
+                }
+            }
+            let content = accumulated.isEmpty ? rawText : accumulated
+            WingsuitLog.routing.notice("System 1 Codex (\(modelName, privacy: .public)) -> \(content, privacy: .public)")
+            return parseModelDecision(content, semanticMap: semanticMap, isSpeculative: isSpeculative)
+        } catch {
+            WingsuitLog.routing.error("System 1 Codex request error (\(modelName, privacy: .public)): \(error.localizedDescription, privacy: .public)")
             return .escalate(reason: "system1_unreachable")
         }
     }

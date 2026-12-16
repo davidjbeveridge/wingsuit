@@ -153,6 +153,16 @@ public final class VoiceFeedbackController: NSObject, AVSpeechSynthesizerDelegat
                 return "Played via Local Neural TTS (\(voice))."
             }
             fallbackNote = "Local TTS endpoint unreachable — fell back to"
+
+        case .providerDefault:
+            if let voiceProfile = providerManager?.defaultProfile(for: .voice) {
+                if let playedMessage = await trySpeakWithProvider(voiceProfile, text: trimmed, settings: settings) {
+                    return playedMessage
+                }
+                fallbackNote = "\(voiceProfile.name) voice failed/not voice-capable — fell back to"
+            } else {
+                fallbackNote = "No active Voice / TTS provider — fell back to"
+            }
         }
 
         let avName = speakWithAVSpeech(trimmed, voiceId: settings.preferredVoiceIdentifier)
@@ -288,14 +298,168 @@ public final class VoiceFeedbackController: NSObject, AVSpeechSynthesizerDelegat
         playerBox.player?.play()
     }
 
-    private func trySpeakWithOpenAI(_ text: String, settings: WingsuitSettings) async -> Bool {
-        guard let apiKey = providerManager?.resolvedOpenAITTSKey(), !apiKey.isEmpty else {
-            WingsuitLog.actuators.info("OpenAI TTS skipped: no OpenAI API key in Keychain")
+    private func trySpeakWithProvider(
+        _ profile: ProviderProfile,
+        text: String,
+        settings: WingsuitSettings
+    ) async -> String? {
+        let model = profile.effectiveModel(for: .voice).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else {
+            WingsuitLog.actuators.info("Provider voice skipped: no voice/default model on \(profile.id, privacy: .public)")
+            return nil
+        }
+
+        let lowerModel = model.lowercased()
+        let lowerBase = profile.baseURL.lowercased()
+        let isGemini = profile.id == "google-gemini" || lowerBase.contains("generativelanguage.googleapis.com")
+        if isGemini {
+            let voice = resolvedVoiceName(settings.ttsVoiceName, defaultVoice: "Kore", replacingDefaults: ["coral", "af_heart"])
+            if await trySpeakWithGemini(text, settings: settings, modelOverride: model, providerProfile: profile, voiceOverride: voice) {
+                return "Played via \(profile.name) (\(model) · \(voice))."
+            }
+            return nil
+        }
+
+        if lowerModel.contains("audio") {
+            let voice = resolvedVoiceName(settings.ttsVoiceName, defaultVoice: "coral", replacingDefaults: ["Kore", "af_heart"])
+            if await trySpeakWithChatAudio(profile: profile, model: model, text: text, voice: voice) {
+                return "Played via \(profile.name) (\(model) · \(voice))."
+            }
+            return nil
+        }
+
+        if lowerModel.contains("tts") || lowerModel.contains("speech") || lowerModel.contains("kokoro") {
+            let fallbackVoice = lowerModel.contains("kokoro") ? "af_heart" : "coral"
+            let voice = resolvedVoiceName(settings.ttsVoiceName, defaultVoice: fallbackVoice, replacingDefaults: ["Kore"])
+            if await trySpeakWithOpenAI(text, settings: settings, modelOverride: model, providerProfile: profile, voiceOverride: voice) {
+                return "Played via \(profile.name) (\(model) · \(voice))."
+            }
+            return nil
+        }
+
+        if lowerBase.contains("api.openai.com") {
+            let voice = resolvedVoiceName(settings.ttsVoiceName, defaultVoice: "coral", replacingDefaults: ["Kore", "af_heart"])
+            if await trySpeakWithOpenAI(text, settings: settings, modelOverride: "gpt-4o-mini-tts", providerProfile: profile, voiceOverride: voice) {
+                return "Played via \(profile.name) (gpt-4o-mini-tts · \(voice))."
+            }
+        }
+
+        return nil
+    }
+
+    private func resolvedVoiceName(_ configured: String?, defaultVoice: String, replacingDefaults: Set<String>) -> String {
+        guard let trimmed = configured?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !replacingDefaults.contains(trimmed) else {
+            return defaultVoice
+        }
+        return trimmed
+    }
+
+    private func trySpeakWithChatAudio(
+        profile: ProviderProfile,
+        model: String,
+        text: String,
+        voice: String
+    ) async -> Bool {
+        let base = profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty else { return false }
+        let cleanBase = base.hasSuffix("/") ? String(base.dropLast()) : base
+        let endpoint = cleanBase.hasSuffix("/chat/completions") ? cleanBase : "\(cleanBase)/chat/completions"
+        guard let url = URL(string: endpoint) else { return false }
+
+        let bodyObj: [String: Any] = [
+            "model": model,
+            "modalities": ["text", "audio"],
+            "audio": [
+                "voice": voice,
+                "format": "wav"
+            ],
+            "messages": [
+                [
+                    "role": "system",
+                    "content": "Read the user's confirmation message aloud verbatim, naturally and concisely."
+                ],
+                [
+                    "role": "user",
+                    "content": text
+                ]
+            ]
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: bodyObj) else { return false }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = max(12.0, Double(profile.timeoutMs) / 1000.0)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let headers = providerManager?.authorizationHeaders(for: profile.id) ?? profile.defaultHeaders
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        request.httpBody = body
+
+        do {
+            let (data, response) = try await urlSession.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                WingsuitLog.actuators.error("Chat audio TTS HTTP \(code) on \(profile.id, privacy: .public)")
+                return false
+            }
+            guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let choices = obj["choices"] as? [[String: Any]],
+                  let message = choices.first?["message"] as? [String: Any],
+                  let audioObj = message["audio"] as? [String: Any],
+                  let b64 = audioObj["data"] as? String,
+                  let audioData = Data(base64Encoded: b64) else {
+                WingsuitLog.actuators.error("Chat audio TTS missing message.audio.data on \(profile.id, privacy: .public)")
+                return false
+            }
+            try playAudioData(audioData)
+            return true
+        } catch {
+            WingsuitLog.actuators.error("Chat audio TTS error: \(error.localizedDescription, privacy: .public)")
             return false
         }
-        guard let url = URL(string: "https://api.openai.com/v1/audio/speech") else { return false }
-        let model = (settings.ttsModel?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "gpt-4o-mini-tts"
-        let voice = (settings.ttsVoiceName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "coral"
+    }
+
+    private func trySpeakWithOpenAI(
+        _ text: String,
+        settings: WingsuitSettings,
+        modelOverride: String? = nil,
+        providerProfile: ProviderProfile? = nil,
+        voiceOverride: String? = nil
+    ) async -> Bool {
+        let endpointURL: URL?
+        var authHeaders: [String: String] = [:]
+        if let providerProfile {
+            let trimmedBase = providerProfile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanBase = trimmedBase.hasSuffix("/") ? String(trimmedBase.dropLast()) : trimmedBase
+            let endpoint = cleanBase.isEmpty
+                ? "https://api.openai.com/v1/audio/speech"
+                : (cleanBase.hasSuffix("/audio/speech") ? cleanBase : "\(cleanBase)/audio/speech")
+            endpointURL = URL(string: endpoint)
+            authHeaders = providerManager?.authorizationHeaders(for: providerProfile.id) ?? providerProfile.defaultHeaders
+            if providerProfile.id == "openai-api",
+               !authHeaders.keys.contains(where: { $0.caseInsensitiveCompare("Authorization") == .orderedSame }),
+               let fallbackKey = providerManager?.resolvedOpenAITTSKey() {
+                authHeaders["Authorization"] = "Bearer \(fallbackKey)"
+            }
+        } else {
+            guard let apiKey = providerManager?.resolvedOpenAITTSKey(), !apiKey.isEmpty else {
+                WingsuitLog.actuators.info("OpenAI TTS skipped: no OpenAI API key in Keychain")
+                return false
+            }
+            endpointURL = URL(string: "https://api.openai.com/v1/audio/speech")
+            authHeaders = ["Authorization": "Bearer \(apiKey)"]
+        }
+        guard let url = endpointURL else { return false }
+
+        let model = modelOverride
+            ?? (settings.ttsModel?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "gpt-4o-mini-tts"
+        let voice = voiceOverride
+            ?? (settings.ttsVoiceName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "coral"
 
         var payload: [String: String] = [
             "model": model,
@@ -314,7 +478,9 @@ public final class VoiceFeedbackController: NSObject, AVSpeechSynthesizerDelegat
         request.httpMethod = "POST"
         request.timeoutInterval = 12.0
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        for (key, value) in authHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
         request.httpBody = body
 
         do {
@@ -332,13 +498,38 @@ public final class VoiceFeedbackController: NSObject, AVSpeechSynthesizerDelegat
         }
     }
 
-    private func trySpeakWithGemini(_ text: String, settings: WingsuitSettings) async -> Bool {
-        guard let apiKey = providerManager?.resolvedGeminiTTSKey(), !apiKey.isEmpty else {
-            WingsuitLog.actuators.info("Gemini TTS skipped: no Google Gemini API key in Keychain")
-            return false
+    private func trySpeakWithGemini(
+        _ text: String,
+        settings: WingsuitSettings,
+        modelOverride: String? = nil,
+        providerProfile: ProviderProfile? = nil,
+        voiceOverride: String? = nil
+    ) async -> Bool {
+        var authHeaders: [String: String] = [:]
+        if let providerProfile {
+            authHeaders = providerManager?.authorizationHeaders(for: providerProfile.id) ?? providerProfile.defaultHeaders
         }
-        let model = (settings.ttsModel?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "gemini-2.5-flash-preview-tts"
-        let voice = (settings.ttsVoiceName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "Kore"
+        let hasKeyHeader = authHeaders.keys.contains {
+            $0.caseInsensitiveCompare("x-goog-api-key") == .orderedSame ||
+            $0.caseInsensitiveCompare("Authorization") == .orderedSame
+        }
+        if !hasKeyHeader {
+            guard let apiKey = providerManager?.resolvedGeminiTTSKey(), !apiKey.isEmpty else {
+                WingsuitLog.actuators.info("Gemini TTS skipped: no Google Gemini API key in Keychain")
+                return false
+            }
+            authHeaders["x-goog-api-key"] = apiKey
+        }
+
+        var model = modelOverride
+            ?? (settings.ttsModel?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "gemini-2.5-flash-preview-tts"
+        if model.hasPrefix("models/") {
+            model = String(model.dropFirst("models/".count))
+        }
+        let voice = voiceOverride
+            ?? (settings.ttsVoiceName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "Kore"
         guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent") else { return false }
 
         let promptText: String
@@ -369,7 +560,9 @@ public final class VoiceFeedbackController: NSObject, AVSpeechSynthesizerDelegat
         request.httpMethod = "POST"
         request.timeoutInterval = 15.0
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        for (key, value) in authHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
         request.httpBody = body
 
         do {

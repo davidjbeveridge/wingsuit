@@ -30,7 +30,10 @@ struct ProviderManagerTests {
 
         // Reload from disk using same store
         let reloaded = ProviderManager(fileURL: fileURL, secretStore: secretStore)
-        #expect(reloaded.profile(id: "openai-api")?.defaultModel == "gpt-4.1-mini")
+        let reloadedOpenAI = reloaded.profile(id: "openai-api")
+        #expect(reloadedOpenAI?.defaultModel == "gpt-4.1")
+        #expect(reloadedOpenAI?.effectiveModel(for: .system1) == "gpt-4.1-mini")
+        #expect(reloadedOpenAI?.effectiveModel(for: .voice) == "gpt-4o-mini-tts")
         #expect(reloaded.authorizationHeaders(for: "openai-api")["Authorization"] == "Bearer sk-super-secret-value")
     }
 

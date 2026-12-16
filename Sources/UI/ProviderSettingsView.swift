@@ -35,9 +35,11 @@ public final class ProviderSettingsViewModel: ObservableObject {
     @Published public var showOAuthAdvanced: Bool = false
 
     public let providerManager: ProviderManager
+    public let settingsStore: SettingsStore?
 
-    public init(providerManager: ProviderManager) {
+    public init(providerManager: ProviderManager, settingsStore: SettingsStore? = nil) {
         self.providerManager = providerManager
+        self.settingsStore = settingsStore
     }
 
     public func reload(selectId: String? = nil) {
@@ -67,6 +69,10 @@ public final class ProviderSettingsViewModel: ObservableObject {
         providerManager.defaultProfile(for: .system2)
             ?? profiles.first(where: { $0.id == "agent-opencode" })
             ?? profiles.first(where: { $0.id == "apple-intelligence" })
+    }
+
+    public func voiceSummaryProfile() -> ProviderProfile? {
+        providerManager.defaultProfile(for: .voice)
     }
 
     public func select(profile: ProviderProfile) {
@@ -119,11 +125,17 @@ public final class ProviderSettingsViewModel: ObservableObject {
         if prof.kind == .appleIntelligence {
             return ("Ready", .green)
         }
-        if prof.isDefaultSystem1 {
-            return ("Active S1", .cyan)
-        }
-        if prof.isDefaultSystem2 {
-            return ("Active S2", .purple)
+        let activeRoles = [
+            prof.isDefaultSystem1 ? "S1" : nil,
+            prof.isDefaultSystem2 ? "S2" : nil,
+            prof.isDefaultVoice ? "Voice" : nil
+        ].compactMap { $0 }
+        if !activeRoles.isEmpty {
+            let color: Color = prof.isDefaultSystem1 ? .cyan : (prof.isDefaultSystem2 ? .purple : .orange)
+            let label = activeRoles.count == 1
+                ? "Active \(activeRoles[0])"
+                : "Active \(activeRoles.joined(separator: "+"))"
+            return (label, color)
         }
         if prof.kind == .mlxLocal {
             if let ports = discoveryReport?.activeServerPorts, ports[8000] != nil {
@@ -174,6 +186,13 @@ public final class ProviderSettingsViewModel: ObservableObject {
             }
             if saved.isDefaultSystem2 {
                 try providerManager.assignRoleDefault(profileId: saved.id, role: .system2)
+            }
+            if saved.isDefaultVoice {
+                try providerManager.assignRoleDefault(profileId: saved.id, role: .voice)
+                settingsStore?.update { $0.ttsEngine = .providerDefault }
+            } else if settingsStore?.current().ttsEngine == .providerDefault,
+                      providerManager.defaultProfile(for: .voice) == nil {
+                settingsStore?.update { $0.ttsEngine = .appleAVSpeech }
             }
             if !secretInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 try providerManager.setAPIKey(secretInput.trimmingCharacters(in: .whitespacesAndNewlines), for: saved.id)
@@ -377,13 +396,13 @@ public struct ProviderSettingsView: View {
     }
 
     private var activeSlotCards: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             let s1 = viewModel.system1SummaryProfile()
             slotCard(
-                title: "System 1 (Fast Reflex)",
+                title: "System 1 (Fast / Visual)",
                 dotColor: .cyan,
                 statusText: s1?.kind == .appleIntelligence ? "ZERO-CONFIG" : "ACTIVE",
-                detail: s1.map { "\($0.name) · \($0.defaultModel) (\($0.timeoutMs)ms)" } ?? "Apple Intelligence · Ready Now",
+                detail: s1.map { "\($0.name) · \($0.effectiveModel(for: .system1)) (\($0.timeoutMs)ms)" } ?? "Apple Intelligence · Ready Now",
                 onSelect: {
                     if let s1 { viewModel.select(profile: s1) }
                 }
@@ -391,12 +410,32 @@ public struct ProviderSettingsView: View {
 
             let s2 = viewModel.system2SummaryProfile()
             slotCard(
-                title: "System 2 (Deep Planner & Agents)",
+                title: "System 2 (Deep Planner)",
                 dotColor: .purple,
                 statusText: s2.map { viewModel.isConfigured($0) ? "CONNECTED" : "READY" } ?? "READY",
-                detail: s2.map { "\($0.name) · \($0.baseURL.isEmpty ? $0.defaultModel : $0.baseURL)" } ?? "OpenCode Local · :4096",
+                detail: s2.map {
+                    let target = $0.effectiveModel(for: .system2)
+                    return "\($0.name) · \(target.isEmpty ? $0.baseURL : target)"
+                } ?? "OpenCode Local · :4096",
                 onSelect: {
                     if let s2 { viewModel.select(profile: s2) }
+                }
+            )
+
+            let voice = viewModel.voiceSummaryProfile()
+            slotCard(
+                title: "Voice / TTS",
+                dotColor: .orange,
+                statusText: voice.map { viewModel.isConfigured($0) ? "ACTIVE" : "READY" } ?? "BUILT-IN",
+                detail: voice.map { "\($0.name) · \($0.effectiveModel(for: .voice))" } ?? "macOS Built-in · Lightweight Default",
+                onSelect: {
+                    if let voice {
+                        viewModel.select(profile: voice)
+                    } else if let firstVoiceCapable = viewModel.profiles.first(where: {
+                        $0.id == "google-gemini" || $0.id == "openrouter" || $0.id == "openai-api"
+                    }) {
+                        viewModel.select(profile: firstVoiceCapable)
+                    }
                 }
             )
         }
@@ -560,9 +599,10 @@ public struct ProviderSettingsView: View {
                     }
 
                     labeledRow("Role Assignment") {
-                        HStack(spacing: 14) {
+                        HStack(spacing: 12) {
                             Toggle("System 1 (Fast Reflex)", isOn: $viewModel.draft.isDefaultSystem1)
                             Toggle("System 2 (Deep Planner)", isOn: $viewModel.draft.isDefaultSystem2)
+                            Toggle("Voice / TTS", isOn: $viewModel.draft.isDefaultVoice)
                         }
                         .font(.system(size: 12))
                     }
@@ -583,21 +623,79 @@ public struct ProviderSettingsView: View {
                                 .font(.system(size: 12, design: .monospaced))
                         }
 
-                        labeledRow("Model ID") {
-                            HStack(spacing: 8) {
-                                TextField("model-id", text: $viewModel.draft.defaultModel)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 12, design: .monospaced))
+                        labeledRow("System 2 / Primary") {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 8) {
+                                    TextField("model-id", text: $viewModel.draft.defaultModel)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 12, design: .monospaced))
 
-                                if !viewModel.draft.availableModels.isEmpty {
-                                    Menu("Discovered (\(viewModel.draft.availableModels.count))") {
-                                        ForEach(viewModel.draft.availableModels, id: \.self) { m in
-                                            Button(m) {
-                                                viewModel.draft.defaultModel = m
-                                            }
-                                        }
+                                    modelCatalogMenu(
+                                        selected: $viewModel.draft.defaultModel,
+                                        catalog: effectiveCatalog,
+                                        roleFilter: .system2
+                                    )
+                                }
+                                modelCapabilityFooter(for: viewModel.draft.defaultModel, in: effectiveCatalog)
+                            }
+                        }
+
+                        if showSeparateSystem1Row {
+                            labeledRow("System 1 Model") {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 8) {
+                                        TextField(
+                                            "Same as primary (\(viewModel.draft.defaultModel))",
+                                            text: Binding(
+                                                get: { viewModel.draft.system1Model ?? "" },
+                                                set: { viewModel.draft.system1Model = $0.isEmpty ? nil : $0 }
+                                            )
+                                        )
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 12, design: .monospaced))
+
+                                        modelCatalogMenu(
+                                            selected: Binding(
+                                                get: { viewModel.draft.system1Model ?? "" },
+                                                set: { viewModel.draft.system1Model = $0.isEmpty ? nil : $0 }
+                                            ),
+                                            catalog: effectiveCatalog,
+                                            roleFilter: .system1
+                                        )
                                     }
-                                    .frame(maxWidth: 165)
+                                    let activeS1 = (viewModel.draft.system1Model?.isEmpty == false)
+                                        ? viewModel.draft.system1Model!
+                                        : viewModel.draft.defaultModel
+                                    modelCapabilityFooter(for: activeS1, in: effectiveCatalog)
+                                }
+                            }
+                        }
+
+                        if showVoiceModelRow {
+                            labeledRow("Voice / TTS Model") {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 8) {
+                                        TextField(
+                                            "Optional voice model (e.g. gemini-2.5-flash-preview-tts)",
+                                            text: Binding(
+                                                get: { viewModel.draft.voiceModel ?? "" },
+                                                set: { viewModel.draft.voiceModel = $0.isEmpty ? nil : $0 }
+                                            )
+                                        )
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 12, design: .monospaced))
+
+                                        modelCatalogMenu(
+                                            selected: Binding(
+                                                get: { viewModel.draft.voiceModel ?? "" },
+                                                set: { viewModel.draft.voiceModel = $0.isEmpty ? nil : $0 }
+                                            ),
+                                            catalog: effectiveCatalog,
+                                            roleFilter: .voice
+                                        )
+                                    }
+                                    let activeVoice = viewModel.draft.effectiveModel(for: .voice)
+                                    modelCapabilityFooter(for: activeVoice, in: effectiveCatalog)
                                 }
                             }
                         }
@@ -809,6 +907,215 @@ public struct ProviderSettingsView: View {
                 }
             }
         }
+    }
+
+    private var effectiveCatalog: [DiscoveredModelInfo] {
+        if !viewModel.draft.availableModelCatalog.isEmpty {
+            return viewModel.draft.availableModelCatalog
+        }
+        return viewModel.draft.availableModels.enumerated().map { idx, slug in
+            let caps = ProviderManager.inferModelCapabilities(slug: slug, displayName: slug)
+            return DiscoveredModelInfo(
+                id: slug,
+                displayName: slug,
+                family: caps.family,
+                roleHint: caps.roleHint,
+                priority: idx + 1,
+                capabilities: caps.capabilities
+            )
+        }
+    }
+
+    private var showSeparateSystem1Row: Bool {
+        if viewModel.draft.isDefaultSystem1 { return true }
+        if let s1 = viewModel.draft.system1Model, !s1.isEmpty { return true }
+        if effectiveCatalog.count > 1 { return true }
+        return Set(effectiveCatalog.map(\.family)).count > 1
+    }
+
+    private var showVoiceModelRow: Bool {
+        if viewModel.draft.isDefaultVoice { return true }
+        if let v = viewModel.draft.voiceModel, !v.isEmpty { return true }
+        if effectiveCatalog.contains(where: \.supportsVoice) { return true }
+        let id = viewModel.draft.id
+        return id == "google-gemini" || id == "openrouter" || id == "openai-api"
+    }
+
+    private static let familyOrder = ["Astra", "Terra", "Sol", "Luna", "Other"]
+
+    private static func familySectionTitle(_ family: String) -> String {
+        switch family {
+        case "Astra": return "Astra — Deep Planner"
+        case "Terra": return "Terra — Vision & Computer Use"
+        case "Sol": return "Sol — Fast Balanced & Coding"
+        case "Luna": return "Luna — Fast Reflex"
+        default: return "Other Models"
+        }
+    }
+
+    private func modelMatchesRole(_ model: DiscoveredModelInfo, role: ProviderRole) -> Bool {
+        switch role {
+        case .system1: return model.supportsSystem1
+        case .system2, .both: return model.supportsSystem2
+        case .voice: return model.supportsVoice
+        }
+    }
+
+    private func modelMenuItemLabel(_ item: DiscoveredModelInfo) -> String {
+        let base = item.displayName.lowercased() == item.id.lowercased()
+            ? item.id
+            : "\(item.displayName) (\(item.id))"
+        let tags = item.capabilities.map(\.displayName).joined(separator: ", ")
+        return tags.isEmpty ? base : "\(base) [\(tags)]"
+    }
+
+    @ViewBuilder
+    private func modelCatalogMenu(
+        selected: Binding<String>,
+        catalog: [DiscoveredModelInfo],
+        roleFilter: ProviderRole
+    ) -> some View {
+        let prioritized = catalog.filter { modelMatchesRole($0, role: roleFilter) }
+        let fallback = catalog.filter { !modelMatchesRole($0, role: roleFilter) }
+        let sortedMatches = prioritized.sorted { lhs, rhs in
+            if lhs.supportsVision != rhs.supportsVision {
+                return lhs.supportsVision && !rhs.supportsVision
+            }
+            return (lhs.priority ?? 999) < (rhs.priority ?? 999)
+        }
+        let labelCount = prioritized.isEmpty ? catalog.count : prioritized.count
+        let menuTitle = prioritized.isEmpty
+            ? "Discovered (\(catalog.count))"
+            : "\(roleFilter == .system1 ? "S1" : (roleFilter == .voice ? "Voice" : "S2")) (\(labelCount)/\(catalog.count))"
+
+        if !catalog.isEmpty {
+            Menu(menuTitle) {
+                let hasDistinctFamilies = Set(catalog.map(\.family)).contains(where: { $0 != "Other" })
+                if hasDistinctFamilies {
+                    ForEach(Self.familyOrder, id: \.self) { fam in
+                        let items = (prioritized.isEmpty ? catalog : sortedMatches).filter { $0.family == fam }
+                        if !items.isEmpty {
+                            Section(Self.familySectionTitle(fam)) {
+                                ForEach(items.prefix(25)) { item in
+                                    Button(modelMenuItemLabel(item)) {
+                                        selected.wrappedValue = item.id
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !prioritized.isEmpty && !fallback.isEmpty {
+                        Menu("Other Models (\(fallback.count))") {
+                            ForEach(fallback.prefix(25)) { item in
+                                Button(modelMenuItemLabel(item)) {
+                                    selected.wrappedValue = item.id
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if !sortedMatches.isEmpty {
+                        Section("Detected for \(roleFilter.displayName)") {
+                            ForEach(sortedMatches.prefix(30)) { item in
+                                Button(modelMenuItemLabel(item)) {
+                                    selected.wrappedValue = item.id
+                                }
+                            }
+                        }
+                    }
+                    if catalog.count > 30 {
+                        let vendors = groupedCatalogByVendor(catalog)
+                        Section("Browse by Provider") {
+                            ForEach(vendors, id: \.0) { vendor, items in
+                                Menu("\(vendor) (\(items.count))") {
+                                    ForEach(items.prefix(30)) { item in
+                                        Button(modelMenuItemLabel(item)) {
+                                            selected.wrappedValue = item.id
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if !fallback.isEmpty {
+                        Section("All Discovered") {
+                            ForEach(fallback.prefix(25)) { item in
+                                Button(modelMenuItemLabel(item)) {
+                                    selected.wrappedValue = item.id
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: 165)
+        }
+    }
+
+    private func groupedCatalogByVendor(_ catalog: [DiscoveredModelInfo]) -> [(String, [DiscoveredModelInfo])] {
+        var buckets: [String: [DiscoveredModelInfo]] = [:]
+        for item in catalog {
+            let vendor: String
+            if let slash = item.id.firstIndex(of: "/") {
+                vendor = String(item.id[..<slash])
+            } else {
+                vendor = "other"
+            }
+            buckets[vendor, default: []].append(item)
+        }
+        return buckets.sorted { $0.key < $1.key }
+    }
+
+    @ViewBuilder
+    private func modelCapabilityFooter(for modelId: String, in catalog: [DiscoveredModelInfo]) -> some View {
+        let trimmed = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let resolvedCaps: [ModelCapabilityTag] = {
+                if let match = catalog.first(where: { $0.id == trimmed }), !match.capabilities.isEmpty {
+                    return match.capabilities
+                }
+                return ProviderManager.inferModelCapabilities(slug: trimmed, displayName: trimmed).capabilities
+            }()
+            HStack(spacing: 6) {
+                ForEach(resolvedCaps, id: \.self) { cap in
+                    Text(cap.displayName)
+                        .font(.system(size: 9, weight: .semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(capabilityColor(cap).opacity(0.16), in: Capsule())
+                        .foregroundStyle(capabilityColor(cap))
+                }
+                if let hint = modelHintText(for: trimmed, in: catalog) {
+                    Text(hint)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+
+    private func capabilityColor(_ tag: ModelCapabilityTag) -> Color {
+        switch tag {
+        case .system1: return .cyan
+        case .system2: return .purple
+        case .vision: return .blue
+        case .voice: return .orange
+        }
+    }
+
+    private func modelHintText(for modelId: String, in catalog: [DiscoveredModelInfo]) -> String? {
+        let trimmed = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let match = catalog.first(where: { $0.id == trimmed }) {
+            let role = match.roleHint ?? match.family
+            if let desc = match.description, !desc.isEmpty {
+                return "\(match.family) · \(role) — \(desc)"
+            }
+            return match.family == "Other" ? match.roleHint : "\(match.family) · \(role)"
+        }
+        let meta = ProviderManager.classifyModelFamily(slug: trimmed)
+        guard meta.family != "Other" else { return nil }
+        return "\(meta.family) · \(meta.roleHint)"
     }
 
     private func labeledRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {

@@ -195,6 +195,7 @@ public enum ProviderProtocol: String, Codable, Sendable, CaseIterable, Identifia
 public enum ProviderRole: String, Codable, Sendable, CaseIterable, Identifiable {
     case system1 = "system1"
     case system2 = "system2"
+    case voice = "voice"
     case both = "both"
 
     public var id: String { rawValue }
@@ -203,7 +204,8 @@ public enum ProviderRole: String, Codable, Sendable, CaseIterable, Identifiable 
         switch self {
         case .system1: return "System 1 (Fast Reflex)"
         case .system2: return "System 2 (Planner & Agents)"
-        case .both: return "Both (Sys 1 & Sys 2)"
+        case .voice: return "Voice / TTS"
+        case .both: return "All Roles (Sys 1 / Sys 2)"
         }
     }
 }
@@ -356,6 +358,108 @@ public struct DeviceFlowPrompt: Sendable, Equatable {
     public let intervalSeconds: Int
 }
 
+public enum ModelCapabilityTag: String, Codable, Sendable, CaseIterable, Hashable {
+    case system1 = "system1"
+    case system2 = "system2"
+    case vision = "vision"
+    case voice = "voice"
+
+    public var displayName: String {
+        switch self {
+        case .system1: return "System 1"
+        case .system2: return "System 2"
+        case .vision: return "Vision"
+        case .voice: return "Voice"
+        }
+    }
+}
+
+public struct DiscoveredModelInfo: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let displayName: String
+    public let family: String
+    public let roleHint: String?
+    public let description: String?
+    public let visibility: String?
+    public let priority: Int?
+    public let capabilities: [ModelCapabilityTag]
+    public let inputModalities: [String]
+    public let outputModalities: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case displayName
+        case family
+        case roleHint
+        case description
+        case visibility
+        case priority
+        case capabilities
+        case inputModalities = "input_modalities"
+        case outputModalities = "output_modalities"
+    }
+
+    public init(
+        id: String,
+        displayName: String? = nil,
+        family: String,
+        roleHint: String? = nil,
+        description: String? = nil,
+        visibility: String? = nil,
+        priority: Int? = nil,
+        capabilities: [ModelCapabilityTag] = [],
+        inputModalities: [String] = ["text"],
+        outputModalities: [String] = ["text"]
+    ) {
+        self.id = id
+        self.displayName = displayName ?? id
+        self.family = family
+        self.roleHint = roleHint
+        self.description = description
+        self.visibility = visibility
+        self.priority = priority
+        self.capabilities = capabilities
+        self.inputModalities = inputModalities
+        self.outputModalities = outputModalities
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(String.self, forKey: .id)
+        let displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? id
+        let family = try c.decodeIfPresent(String.self, forKey: .family) ?? "Other"
+        let roleHint = try c.decodeIfPresent(String.self, forKey: .roleHint)
+        let description = try c.decodeIfPresent(String.self, forKey: .description)
+        let visibility = try c.decodeIfPresent(String.self, forKey: .visibility)
+        let priority = try c.decodeIfPresent(Int.self, forKey: .priority)
+        let inMods = try c.decodeIfPresent([String].self, forKey: .inputModalities) ?? ["text"]
+        let outMods = try c.decodeIfPresent([String].self, forKey: .outputModalities) ?? ["text"]
+        let decodedCaps = try c.decodeIfPresent([ModelCapabilityTag].self, forKey: .capabilities)
+
+        self.id = id
+        self.displayName = displayName
+        self.family = family
+        self.roleHint = roleHint
+        self.description = description
+        self.visibility = visibility
+        self.priority = priority
+        self.inputModalities = inMods
+        self.outputModalities = outMods
+        self.capabilities = decodedCaps ?? ProviderManager.inferModelCapabilities(
+            slug: id,
+            displayName: displayName,
+            description: description,
+            inputModalities: inMods,
+            outputModalities: outMods
+        ).capabilities
+    }
+
+    public var supportsSystem1: Bool { capabilities.contains(.system1) }
+    public var supportsSystem2: Bool { capabilities.contains(.system2) }
+    public var supportsVision: Bool { capabilities.contains(.vision) || inputModalities.contains("image") }
+    public var supportsVoice: Bool { capabilities.contains(.voice) || outputModalities.contains("audio") }
+}
+
 public struct ProviderProfile: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var name: String
@@ -366,7 +470,10 @@ public struct ProviderProfile: Codable, Sendable, Equatable, Identifiable {
     public var role: ProviderRole
     public var baseURL: String
     public var defaultModel: String
+    public var system1Model: String?
+    public var voiceModel: String?
     public var availableModels: [String]
+    public var availableModelCatalog: [DiscoveredModelInfo]
     public var authMethod: ProviderAuthMethod
     public var oauthConfig: OAuthConfig?
     public var basicUsername: String?
@@ -377,6 +484,7 @@ public struct ProviderProfile: Codable, Sendable, Equatable, Identifiable {
     public var enabled: Bool
     public var isDefaultSystem1: Bool
     public var isDefaultSystem2: Bool
+    public var isDefaultVoice: Bool
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -388,7 +496,10 @@ public struct ProviderProfile: Codable, Sendable, Equatable, Identifiable {
         case role
         case baseURL = "base_url"
         case defaultModel = "default_model"
+        case system1Model = "system1_model"
+        case voiceModel = "voice_model"
         case availableModels = "available_models"
+        case availableModelCatalog = "available_model_catalog"
         case authMethod = "auth_method"
         case oauthConfig = "oauth_config"
         case basicUsername = "basic_username"
@@ -399,6 +510,7 @@ public struct ProviderProfile: Codable, Sendable, Equatable, Identifiable {
         case enabled
         case isDefaultSystem1 = "is_default_system1"
         case isDefaultSystem2 = "is_default_system2"
+        case isDefaultVoice = "is_default_voice"
     }
 
     public init(
@@ -411,7 +523,10 @@ public struct ProviderProfile: Codable, Sendable, Equatable, Identifiable {
         role: ProviderRole = .both,
         baseURL: String,
         defaultModel: String,
+        system1Model: String? = nil,
+        voiceModel: String? = nil,
         availableModels: [String] = [],
+        availableModelCatalog: [DiscoveredModelInfo] = [],
         authMethod: ProviderAuthMethod = .none,
         oauthConfig: OAuthConfig? = nil,
         basicUsername: String? = nil,
@@ -421,7 +536,8 @@ public struct ProviderProfile: Codable, Sendable, Equatable, Identifiable {
         timeoutMs: Int = 2000,
         enabled: Bool = true,
         isDefaultSystem1: Bool = false,
-        isDefaultSystem2: Bool = false
+        isDefaultSystem2: Bool = false,
+        isDefaultVoice: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -432,7 +548,10 @@ public struct ProviderProfile: Codable, Sendable, Equatable, Identifiable {
         self.role = role
         self.baseURL = baseURL
         self.defaultModel = defaultModel
+        self.system1Model = system1Model
+        self.voiceModel = voiceModel
         self.availableModels = availableModels
+        self.availableModelCatalog = availableModelCatalog
         self.authMethod = authMethod
         self.oauthConfig = oauthConfig
         self.basicUsername = basicUsername
@@ -443,6 +562,7 @@ public struct ProviderProfile: Codable, Sendable, Equatable, Identifiable {
         self.enabled = enabled
         self.isDefaultSystem1 = isDefaultSystem1
         self.isDefaultSystem2 = isDefaultSystem2
+        self.isDefaultVoice = isDefaultVoice
     }
 
     public init(from decoder: Decoder) throws {
@@ -461,7 +581,10 @@ public struct ProviderProfile: Codable, Sendable, Equatable, Identifiable {
         self.role = try c.decodeIfPresent(ProviderRole.self, forKey: .role) ?? .both
         self.baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
         self.defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel) ?? "default"
+        self.system1Model = try c.decodeIfPresent(String.self, forKey: .system1Model)
+        self.voiceModel = try c.decodeIfPresent(String.self, forKey: .voiceModel)
         self.availableModels = try c.decodeIfPresent([String].self, forKey: .availableModels) ?? []
+        self.availableModelCatalog = try c.decodeIfPresent([DiscoveredModelInfo].self, forKey: .availableModelCatalog) ?? []
         self.authMethod = auth
         self.oauthConfig = try c.decodeIfPresent(OAuthConfig.self, forKey: .oauthConfig)
         self.basicUsername = try c.decodeIfPresent(String.self, forKey: .basicUsername)
@@ -472,6 +595,27 @@ public struct ProviderProfile: Codable, Sendable, Equatable, Identifiable {
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         self.isDefaultSystem1 = try c.decodeIfPresent(Bool.self, forKey: .isDefaultSystem1) ?? false
         self.isDefaultSystem2 = try c.decodeIfPresent(Bool.self, forKey: .isDefaultSystem2) ?? false
+        self.isDefaultVoice = try c.decodeIfPresent(Bool.self, forKey: .isDefaultVoice) ?? false
+    }
+
+    public func effectiveModel(for role: ProviderRole) -> String {
+        switch role {
+        case .system1:
+            if let s1 = system1Model?.trimmingCharacters(in: .whitespacesAndNewlines), !s1.isEmpty {
+                return s1
+            }
+            return defaultModel
+        case .voice:
+            if let vm = voiceModel?.trimmingCharacters(in: .whitespacesAndNewlines), !vm.isEmpty {
+                return vm
+            }
+            if let voiceCapable = availableModelCatalog.first(where: { $0.supportsVoice }) {
+                return voiceCapable.id
+            }
+            return defaultModel
+        case .system2, .both:
+            return defaultModel
+        }
     }
 
     public static func defaultCategory(for kind: ProviderKind, authMethod: ProviderAuthMethod) -> ProviderCategory {
@@ -1159,8 +1303,17 @@ public final class ProviderManager: @unchecked Sendable {
                 wireProtocol: .openaiChat,
                 role: .both,
                 baseURL: "https://chatgpt.com/backend-api/codex",
-                defaultModel: "gpt-5.3-codex",
-                availableModels: ["gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.1-codex-mini"],
+                defaultModel: "gpt-6.3-astra",
+                system1Model: "gpt-6.1-terra",
+                availableModels: ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna"],
+                availableModelCatalog: [
+                    DiscoveredModelInfo(id: "gpt-6.3-astra", displayName: "GPT-6.3-Astra", family: "Astra", roleHint: "Deep Planner · Complex Reasoning", description: "Our most capable and intuitive model.", priority: 1),
+                    DiscoveredModelInfo(id: "gpt-6.2-astra", displayName: "GPT-6.2-Astra", family: "Astra", roleHint: "Deep Planner · Complex Reasoning", description: "Previous generation model for complex coding and professional work.", priority: 2),
+                    DiscoveredModelInfo(id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", family: "Sol", roleHint: "Fast Balanced Coding & Everyday", description: "Fast, go-to model for coding and everyday work.", priority: 3),
+                    DiscoveredModelInfo(id: "gpt-6.1-terra", displayName: "GPT-6.1 Terra", family: "Terra", roleHint: "Vision & Computer Use", description: "Efficient model that excels at visual understanding and computer use.", priority: 5),
+                    DiscoveredModelInfo(id: "gpt-6.1-sol", displayName: "GPT-6.1-Sol", family: "Sol", roleHint: "Fast Balanced Coding & Everyday", description: "Previous generation model for coding and everyday work.", priority: 6),
+                    DiscoveredModelInfo(id: "gpt-6-luna", displayName: "GPT-6-Luna", family: "Luna", roleHint: "Ultra-Fast Lightweight Reflex", description: "Fast and affordable model for easier tasks.", priority: 9)
+                ],
                 authMethod: .oauth2,
                 oauthConfig: OAuthConfig(
                     authorizationURL: "https://auth.openai.com/oauth/authorize",
@@ -1214,7 +1367,9 @@ public final class ProviderManager: @unchecked Sendable {
                 role: .both,
                 baseURL: "https://openrouter.ai/api/v1",
                 defaultModel: "anthropic/claude-sonnet-4.5",
-                availableModels: ["anthropic/claude-sonnet-4.5", "openai/gpt-4.1-mini", "qwen/qwen3-32b"],
+                system1Model: "openai/gpt-4.1-mini",
+                voiceModel: "openai/gpt-4o-audio-preview",
+                availableModels: ["anthropic/claude-sonnet-4.5", "openai/gpt-4.1-mini", "qwen/qwen3-32b", "openai/gpt-4o-audio-preview"],
                 authMethod: .oauth2,
                 oauthConfig: OAuthConfig(
                     authorizationURL: "https://openrouter.ai/auth",
@@ -1241,8 +1396,15 @@ public final class ProviderManager: @unchecked Sendable {
                 wireProtocol: .openaiChat,
                 role: .both,
                 baseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
-                defaultModel: "gemini-2.5-flash",
-                availableModels: ["gemini-2.5-flash", "gemini-2.5-pro"],
+                defaultModel: "gemini-2.5-pro",
+                system1Model: "gemini-2.5-flash",
+                voiceModel: "gemini-2.5-flash-preview-tts",
+                availableModels: ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-preview-tts"],
+                availableModelCatalog: [
+                    DiscoveredModelInfo(id: "gemini-2.5-pro", displayName: "Gemini 2.5 Pro", family: "Gemini", roleHint: "Deep Planner & Visual Reasoning", capabilities: [.system2, .vision], inputModalities: ["text", "image", "video"]),
+                    DiscoveredModelInfo(id: "gemini-2.5-flash", displayName: "Gemini 2.5 Flash", family: "Gemini", roleHint: "Fast Vision & System 1", capabilities: [.system1, .system2, .vision], inputModalities: ["text", "image", "video"]),
+                    DiscoveredModelInfo(id: "gemini-2.5-flash-preview-tts", displayName: "Gemini 2.5 Flash TTS", family: "Voice / TTS", roleHint: "Voice / Neural TTS", capabilities: [.voice], inputModalities: ["text"], outputModalities: ["audio"])
+                ],
                 authMethod: .apiKey,
                 capabilities: ProviderCapabilities(supportsStructuredOutputs: true, supportsVision: true, supportsStreaming: true),
                 timeoutMs: 15_000,
@@ -1273,8 +1435,16 @@ public final class ProviderManager: @unchecked Sendable {
                 wireProtocol: .openaiChat,
                 role: .both,
                 baseURL: "https://api.openai.com/v1",
-                defaultModel: "gpt-4.1-mini",
-                availableModels: ["gpt-4.1-mini", "gpt-4.1", "o4-mini"],
+                defaultModel: "gpt-4.1",
+                system1Model: "gpt-4.1-mini",
+                voiceModel: "gpt-4o-mini-tts",
+                availableModels: ["gpt-4.1", "gpt-4.1-mini", "o4-mini", "gpt-4o-mini-tts"],
+                availableModelCatalog: [
+                    DiscoveredModelInfo(id: "gpt-4.1", displayName: "GPT-4.1", family: "GPT", roleHint: "Deep Planner & Vision", capabilities: [.system2, .vision], inputModalities: ["text", "image"]),
+                    DiscoveredModelInfo(id: "gpt-4.1-mini", displayName: "GPT-4.1 Mini", family: "GPT", roleHint: "Fast Vision & System 1", capabilities: [.system1, .system2, .vision], inputModalities: ["text", "image"]),
+                    DiscoveredModelInfo(id: "o4-mini", displayName: "o4-mini", family: "GPT", roleHint: "Reasoning Planner", capabilities: [.system2, .vision], inputModalities: ["text", "image"]),
+                    DiscoveredModelInfo(id: "gpt-4o-mini-tts", displayName: "GPT-4o Mini TTS", family: "Voice / TTS", roleHint: "Voice / Neural TTS", capabilities: [.voice], inputModalities: ["text"], outputModalities: ["audio"])
+                ],
                 authMethod: .apiKey,
                 capabilities: ProviderCapabilities(supportsStructuredOutputs: true, supportsVision: true, supportsStreaming: true),
                 timeoutMs: 15_000,
@@ -1326,18 +1496,44 @@ public final class ProviderManager: @unchecked Sendable {
         let defaults = Dictionary(uniqueKeysWithValues: Self.defaultPresets().map { ($0.id, $0) })
         var changed = false
 
-        if var oauth = map["openai-oauth"], let fresh = defaults["openai-oauth"],
-           (oauth.oauthConfig?.redirectPort ?? 0) == 0 || oauth.oauthConfig?.redirectPath == "/callback" {
-            oauth.oauthConfig = fresh.oauthConfig
-            if oauth.baseURL == "https://api.openai.com/v1" {
-                oauth.baseURL = fresh.baseURL
-                oauth.defaultModel = fresh.defaultModel
-                oauth.availableModels = fresh.availableModels
-                oauth.subtitle = fresh.subtitle
-                oauth.timeoutMs = fresh.timeoutMs
+        if var oauth = map["openai-oauth"], let fresh = defaults["openai-oauth"] {
+            var oauthChanged = false
+            if (oauth.oauthConfig?.redirectPort ?? 0) == 0 || oauth.oauthConfig?.redirectPath == "/callback" {
+                oauth.oauthConfig = fresh.oauthConfig
+                if oauth.baseURL == "https://api.openai.com/v1" {
+                    oauth.baseURL = fresh.baseURL
+                    oauth.defaultModel = fresh.defaultModel
+                    oauth.system1Model = fresh.system1Model
+                    oauth.availableModels = fresh.availableModels
+                    oauth.availableModelCatalog = fresh.availableModelCatalog
+                    oauth.subtitle = fresh.subtitle
+                    oauth.timeoutMs = fresh.timeoutMs
+                }
+                oauthChanged = true
             }
-            map["openai-oauth"] = oauth
-            changed = true
+            let legacyCodexSlugs: Set<String> = ["gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.1-codex-mini"]
+            let onlyLegacySlugs = !oauth.availableModels.isEmpty && oauth.availableModels.allSatisfy { legacyCodexSlugs.contains($0) }
+            if oauth.availableModelCatalog.isEmpty || onlyLegacySlugs {
+                let local = Self.loadLocalCodexModelsCache()
+                let resolvedCatalog = local.models.isEmpty ? fresh.availableModelCatalog : local.models
+                if !resolvedCatalog.isEmpty {
+                    oauth.availableModelCatalog = resolvedCatalog
+                    oauth.availableModels = resolvedCatalog.map(\.id)
+                    if legacyCodexSlugs.contains(oauth.defaultModel),
+                       let preferredPrimary = resolvedCatalog.first(where: { $0.family == "Astra" }) ?? resolvedCatalog.first {
+                        oauth.defaultModel = preferredPrimary.id
+                    }
+                    if oauth.system1Model == nil,
+                       let preferredS1 = resolvedCatalog.first(where: { $0.family == "Terra" }) ?? resolvedCatalog.first(where: { $0.family == "Luna" }) {
+                        oauth.system1Model = preferredS1.id
+                    }
+                    oauthChanged = true
+                }
+            }
+            if oauthChanged {
+                map["openai-oauth"] = oauth
+                changed = true
+            }
         }
 
         if var orProfile = map["openrouter"], let fresh = defaults["openrouter"],
@@ -1354,13 +1550,34 @@ public final class ProviderManager: @unchecked Sendable {
             changed = true
         }
 
-        if var gemini = map["google-gemini"], let fresh = defaults["google-gemini"],
-           gemini.authMethod == .oauth2 && (gemini.oauthConfig?.clientId ?? "").isEmpty {
-            gemini.category = fresh.category
-            gemini.authMethod = fresh.authMethod
-            gemini.subtitle = fresh.subtitle
-            gemini.oauthConfig = nil
-            map["google-gemini"] = gemini
+        if var gemini = map["google-gemini"], let fresh = defaults["google-gemini"] {
+            var gemChanged = false
+            if gemini.authMethod == .oauth2 && (gemini.oauthConfig?.clientId ?? "").isEmpty {
+                gemini.category = fresh.category
+                gemini.authMethod = fresh.authMethod
+                gemini.subtitle = fresh.subtitle
+                gemini.oauthConfig = nil
+                gemChanged = true
+            }
+            if gemini.availableModelCatalog.isEmpty {
+                gemini.availableModelCatalog = fresh.availableModelCatalog
+                gemini.availableModels = fresh.availableModels
+                if gemini.system1Model == nil { gemini.system1Model = fresh.system1Model }
+                if gemini.voiceModel == nil { gemini.voiceModel = fresh.voiceModel }
+                gemChanged = true
+            }
+            if gemChanged {
+                map["google-gemini"] = gemini
+                changed = true
+            }
+        }
+
+        if var openaiAPI = map["openai-api"], let fresh = defaults["openai-api"], openaiAPI.availableModelCatalog.isEmpty {
+            openaiAPI.availableModelCatalog = fresh.availableModelCatalog
+            openaiAPI.availableModels = fresh.availableModels
+            if openaiAPI.system1Model == nil { openaiAPI.system1Model = fresh.system1Model }
+            if openaiAPI.voiceModel == nil { openaiAPI.voiceModel = fresh.voiceModel }
+            map["openai-api"] = openaiAPI
             changed = true
         }
 
@@ -1395,6 +1612,8 @@ public final class ProviderManager: @unchecked Sendable {
             case .system2:
                 return values.first(where: \.isDefaultSystem2)
                     ?? values.first(where: { $0.role == .system2 || $0.role == .both })
+            case .voice:
+                return values.first(where: \.isDefaultVoice)
             case .both:
                 return values.first
             }
@@ -1433,6 +1652,11 @@ public final class ProviderManager: @unchecked Sendable {
                     state.profiles[key]?.isDefaultSystem2 = false
                 }
             }
+            if finalProfile.isDefaultVoice {
+                for key in state.profiles.keys where key != trimmedId {
+                    state.profiles[key]?.isDefaultVoice = false
+                }
+            }
             state.profiles[trimmedId] = finalProfile
         }
         try persistLockedProfiles()
@@ -1446,6 +1670,7 @@ public final class ProviderManager: @unchecked Sendable {
         switch role {
         case .system1: target.isDefaultSystem1 = true
         case .system2: target.isDefaultSystem2 = true
+        case .voice: target.isDefaultVoice = true
         case .both:
             target.isDefaultSystem1 = true
             target.isDefaultSystem2 = true
@@ -1630,6 +1855,22 @@ public final class ProviderManager: @unchecked Sendable {
                     OAuthTokenSet(accessToken: access, refreshToken: refresh, tokenType: "Bearer"),
                     for: "openai-oauth"
                 )
+                if var oauth = profile(id: "openai-oauth") {
+                    if let accountId = tokens["account_id"] as? String, !accountId.isEmpty {
+                        oauth.defaultHeaders["ChatGPT-Account-Id"] = accountId
+                    }
+                    let local = Self.loadLocalCodexModelsCache(homeDirectory: homeDirectory)
+                    if !local.models.isEmpty {
+                        oauth.availableModelCatalog = local.models
+                        oauth.availableModels = local.models.map(\.id)
+                        let legacyCodexSlugs: Set<String> = ["gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.1-codex-mini"]
+                        if legacyCodexSlugs.contains(oauth.defaultModel),
+                           let primary = local.models.first(where: { $0.family == "Astra" }) ?? local.models.first {
+                            oauth.defaultModel = primary.id
+                        }
+                    }
+                    _ = try? upsertProfile(oauth)
+                }
                 return true
             }
         }
@@ -1933,6 +2174,47 @@ public final class ProviderManager: @unchecked Sendable {
 
         let trimmedBase = prof.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if trimmedBase.contains("chatgpt.com/backend-api/codex") {
+            let localCache = Self.loadLocalCodexModelsCache()
+            let clientVersion = localCache.clientVersion ?? "0.178.0"
+            let headers = authorizationHeaders(for: profileId)
+            var discoveredCatalog: [DiscoveredModelInfo] = []
+
+            if let modelsURL = URL(string: "\(trimmedBase)/models?client_version=\(clientVersion)") {
+                var mReq = URLRequest(url: modelsURL)
+                mReq.httpMethod = "GET"
+                mReq.timeoutInterval = 10
+                mReq.setValue("application/json", forHTTPHeaderField: "Accept")
+                mReq.setValue("codex_cli_rs/\(clientVersion)", forHTTPHeaderField: "User-Agent")
+                for (k, v) in headers {
+                    mReq.setValue(v, forHTTPHeaderField: k)
+                }
+                if let (mData, mResp) = try? await urlSession.data(for: mReq),
+                   let mHTTP = mResp as? HTTPURLResponse,
+                   (200...299).contains(mHTTP.statusCode) {
+                    discoveredCatalog = Self.parseCodexModelsPayload(from: mData)
+                }
+            }
+
+            if discoveredCatalog.isEmpty && !localCache.models.isEmpty {
+                discoveredCatalog = localCache.models
+            }
+
+            var updated = prof
+            let legacyCodexSlugs: Set<String> = ["gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.1-codex-mini"]
+            if !discoveredCatalog.isEmpty {
+                updated.availableModelCatalog = discoveredCatalog
+                updated.availableModels = discoveredCatalog.map(\.id)
+                if legacyCodexSlugs.contains(updated.defaultModel) || !discoveredCatalog.contains(where: { $0.id == updated.defaultModel }),
+                   let preferredPrimary = discoveredCatalog.first(where: { $0.family == "Astra" }) ?? discoveredCatalog.first {
+                    updated.defaultModel = preferredPrimary.id
+                }
+                if updated.system1Model == nil,
+                   let preferredS1 = discoveredCatalog.first(where: { $0.family == "Terra" }) ?? discoveredCatalog.first(where: { $0.family == "Luna" }) {
+                    updated.system1Model = preferredS1.id
+                }
+                _ = try? upsertProfile(updated)
+            }
+
             guard let url = URL(string: "\(trimmedBase)/responses") else {
                 return ProviderTestResult(ok: false, latencyMs: 0, message: "Invalid Codex backend URL")
             }
@@ -1940,11 +2222,11 @@ public final class ProviderManager: @unchecked Sendable {
             req.httpMethod = "POST"
             req.timeoutInterval = 12
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            for (k, v) in authorizationHeaders(for: profileId) {
+            for (k, v) in headers {
                 req.setValue(v, forHTTPHeaderField: k)
             }
             let payload: [String: Any] = [
-                "model": prof.defaultModel,
+                "model": updated.defaultModel,
                 "instructions": "Reply with OK.",
                 "input": [["role": "user", "content": "OK"]],
                 "store": false,
@@ -1957,11 +2239,16 @@ public final class ProviderManager: @unchecked Sendable {
                 let ms = Int(Date().timeIntervalSince(started) * 1000.0)
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 let ok = (200...299).contains(status)
+                let familyCount = Set(discoveredCatalog.map(\.family)).count
+                let okMessage = discoveredCatalog.isEmpty
+                    ? "ChatGPT Codex Connected (\(updated.defaultModel))"
+                    : "ChatGPT Codex Connected · \(discoveredCatalog.count) models across \(familyCount) families"
                 return ProviderTestResult(
                     ok: ok,
                     httpStatus: status,
                     latencyMs: ms,
-                    message: ok ? "ChatGPT Codex OAuth Connected (\(prof.defaultModel))" : "HTTP \(status) — try Re-Signing In or Import Local Session"
+                    message: ok ? okMessage : "HTTP \(status) — try Re-Signing In or Import Local Session",
+                    discoveredModels: discoveredCatalog.map(\.id)
                 )
             } catch {
                 let ms = Int(Date().timeIntervalSince(started) * 1000.0)
@@ -1970,9 +2257,20 @@ public final class ProviderManager: @unchecked Sendable {
         }
 
         let probePath: String
+        var overrideHeaders = authorizationHeaders(for: profileId)
         switch prof.kind {
         case .opencode: probePath = "\(trimmedBase)/global/health"
         case .hermes: probePath = trimmedBase
+        case .googleGemini:
+            if trimmedBase.contains("generativelanguage.googleapis.com") {
+                probePath = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200"
+                overrideHeaders.removeValue(forKey: "Authorization")
+                if let geminiKey = resolvedGeminiTTSKey() {
+                    overrideHeaders["x-goog-api-key"] = geminiKey
+                }
+            } else {
+                probePath = "\(trimmedBase)/models"
+            }
         default: probePath = "\(trimmedBase)/models"
         }
 
@@ -1983,7 +2281,7 @@ public final class ProviderManager: @unchecked Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = max(2.0, Double(prof.timeoutMs) / 1000.0)
-        for (k, v) in authorizationHeaders(for: profileId) {
+        for (k, v) in overrideHeaders {
             request.setValue(v, forHTTPHeaderField: k)
         }
 
@@ -1993,11 +2291,21 @@ public final class ProviderManager: @unchecked Sendable {
             let elapsedMs = Int(Date().timeIntervalSince(started) * 1000.0)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             let ok = (200...299).contains(status)
-            let discovered = Self.parseDiscoveredModels(from: data)
+            let catalog = Self.parseRichModelsPayload(from: data)
+            let discovered = catalog.map(\.id)
 
-            if ok && !discovered.isEmpty {
+            if ok && !catalog.isEmpty {
                 var updated = prof
                 updated.availableModels = discovered
+                updated.availableModelCatalog = catalog
+                if (updated.system1Model ?? "").isEmpty,
+                   let bestS1 = catalog.first(where: { $0.supportsSystem1 && $0.supportsVision }) ?? catalog.first(where: { $0.supportsSystem1 }) {
+                    updated.system1Model = bestS1.id
+                }
+                if (updated.voiceModel ?? "").isEmpty,
+                   let bestVoice = catalog.first(where: { $0.supportsVoice }) {
+                    updated.voiceModel = bestVoice.id
+                }
                 _ = try? upsertProfile(updated)
             }
 
@@ -2022,16 +2330,302 @@ public final class ProviderManager: @unchecked Sendable {
         }
     }
 
-    private static func parseDiscoveredModels(from data: Data) -> [String] {
-        struct ModelsEnvelope: Decodable {
-            struct Entry: Decodable { let id: String }
-            let data: [Entry]?
+    public static func inferModelCapabilities(
+        slug: String,
+        displayName: String? = nil,
+        description: String? = nil,
+        inputModalities: [String] = [],
+        outputModalities: [String] = [],
+        modelType: String? = nil
+    ) -> (family: String, roleHint: String, capabilities: [ModelCapabilityTag]) {
+        let combined = "\(slug) \(displayName ?? "") \(description ?? "")".lowercased()
+        let slugLower = slug.lowercased()
+        let inMods = Set(inputModalities.map { $0.lowercased() })
+        let outMods = Set(outputModalities.map { $0.lowercased() })
+
+        let isVoiceOut = outMods.contains("audio")
+            || slugLower.contains("-tts")
+            || slugLower.contains("tts")
+            || slugLower.contains("-audio")
+            || slugLower.contains("audio-preview")
+            || slugLower.contains("realtime")
+            || slugLower.contains("kokoro")
+            || slugLower.contains("orpheus")
+            || slugLower.contains("native-audio")
+            || slugLower.contains("speech")
+
+        let isDedicatedVoiceOnly = (isVoiceOut && !outMods.contains("text"))
+            || slugLower.contains("tts")
+            || slugLower.contains("kokoro")
+            || slugLower.contains("orpheus")
+            || slugLower.contains("whisper")
+
+        let hasVision = inMods.contains("image")
+            || inMods.contains("video")
+            || modelType?.lowercased() == "vlm"
+            || ["terra", "-vl", "vlm", "vision", "gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "gemini", "claude-3", "claude-4", "claude-sonnet", "claude-opus", "claude-haiku", "qwen3.5", "qwen2.5-vl", "ui-tars", "pixtral", "llava", "inkling", "astra", "sol", "luna"].contains(where: { slugLower.contains($0) })
+
+        let isFastSys1 = !isDedicatedVoiceOnly && (
+            modelType?.lowercased() == "vlm"
+            || ["luna", "terra", "sol", "flash", "mini", "haiku", "instant", "fast", "lite", "nano", "small", "3b", "4b", "7b", "8b", "9b", "14b"].contains(where: { slugLower.contains($0) })
+        )
+
+        let isDeepSys2 = !isDedicatedVoiceOnly && (
+            ["astra", "sol", "terra", "pro", "opus", "sonnet", "max", "ultra", "o3", "o4", "r1", "thinking", "reasoner", "70b", "72b", "405b", "gpt-4.1", "gpt-5", "gpt-6", "deepseek", "claude", "gemini"].contains(where: { slugLower.contains($0) })
+            || !isFastSys1
+        )
+
+        var caps: [ModelCapabilityTag] = []
+        if isFastSys1 { caps.append(.system1) }
+        if isDeepSys2 { caps.append(.system2) }
+        if hasVision { caps.append(.vision) }
+        if isVoiceOut { caps.append(.voice) }
+        if caps.isEmpty { caps.append(.system2) }
+
+        let family: String
+        let roleHint: String
+        if combined.contains("astra") {
+            family = "Astra"
+            roleHint = "Deep Planner · Complex Reasoning"
+        } else if combined.contains("terra") {
+            family = "Terra"
+            roleHint = "Vision & Computer Use"
+        } else if combined.contains("sol") {
+            family = "Sol"
+            roleHint = "Fast Balanced Coding & Everyday"
+        } else if combined.contains("luna") {
+            family = "Luna"
+            roleHint = "Ultra-Fast Lightweight Reflex"
+        } else if isVoiceOut && !isDeepSys2 {
+            family = "Voice / TTS"
+            roleHint = "Neural Speech & Voice Output"
+        } else if slugLower.contains("gemini") {
+            family = "Gemini"
+            roleHint = caps.map(\.displayName).joined(separator: " · ")
+        } else if slugLower.contains("claude") {
+            family = "Claude"
+            roleHint = caps.map(\.displayName).joined(separator: " · ")
+        } else if slugLower.contains("gpt") || slugLower.hasPrefix("o3") || slugLower.hasPrefix("o4") || slugLower.contains("openai/") {
+            family = "GPT"
+            roleHint = caps.map(\.displayName).joined(separator: " · ")
+        } else if slugLower.contains("qwen") {
+            family = "Qwen"
+            roleHint = caps.map(\.displayName).joined(separator: " · ")
+        } else if slugLower.contains("deepseek") {
+            family = "DeepSeek"
+            roleHint = caps.map(\.displayName).joined(separator: " · ")
+        } else if slugLower.contains("llama") {
+            family = "Llama"
+            roleHint = caps.map(\.displayName).joined(separator: " · ")
+        } else {
+            family = "Other"
+            roleHint = description ?? caps.map(\.displayName).joined(separator: " · ")
         }
-        guard let envelope = try? JSONDecoder().decode(ModelsEnvelope.self, from: data),
-              let entries = envelope.data else {
+
+        return (family, roleHint, caps)
+    }
+
+    public static func classifyModelFamily(
+        slug: String,
+        displayName: String? = nil,
+        description: String? = nil
+    ) -> (family: String, roleHint: String) {
+        let inferred = inferModelCapabilities(slug: slug, displayName: displayName, description: description)
+        return (inferred.family, inferred.roleHint)
+    }
+
+    public static func parseCodexModelsPayload(from data: Data, includeHidden: Bool = false) -> [DiscoveredModelInfo] {
+        struct CodexModelsEnvelope: Decodable {
+            struct Entry: Decodable {
+                let slug: String
+                let displayName: String?
+                let description: String?
+                let visibility: String?
+                let supportedInApi: Bool?
+                let priority: Int?
+
+                enum CodingKeys: String, CodingKey {
+                    case slug
+                    case displayName = "display_name"
+                    case description
+                    case visibility
+                    case supportedInApi = "supported_in_api"
+                    case priority
+                }
+            }
+            let models: [Entry]?
+        }
+        guard let envelope = try? JSONDecoder().decode(CodexModelsEnvelope.self, from: data),
+              let entries = envelope.models else {
             return []
         }
-        return entries.map(\.id)
+        let excludedInternalSlugs: Set<String> = ["caveman-auto", "codex-auto-review"]
+        let filtered = entries.filter { entry in
+            if entry.supportedInApi == false { return false }
+            if !includeHidden {
+                if (entry.visibility ?? "list").lowercased() == "hide" { return false }
+                if excludedInternalSlugs.contains(entry.slug.lowercased()) { return false }
+            }
+            return true
+        }
+        let sorted = filtered.sorted { lhs, rhs in
+            let lp = lhs.priority ?? Int.max
+            let rp = rhs.priority ?? Int.max
+            if lp != rp { return lp < rp }
+            return lhs.slug < rhs.slug
+        }
+        return sorted.map { entry in
+            let inMods = ["text", "image"]
+            let outMods = ["text"]
+            let meta = inferModelCapabilities(
+                slug: entry.slug,
+                displayName: entry.displayName,
+                description: entry.description,
+                inputModalities: inMods,
+                outputModalities: outMods
+            )
+            return DiscoveredModelInfo(
+                id: entry.slug,
+                displayName: entry.displayName ?? entry.slug,
+                family: meta.family,
+                roleHint: meta.roleHint,
+                description: entry.description,
+                visibility: entry.visibility,
+                priority: entry.priority,
+                capabilities: meta.capabilities,
+                inputModalities: inMods,
+                outputModalities: outMods
+            )
+        }
+    }
+
+    public static func parseRichModelsPayload(from data: Data) -> [DiscoveredModelInfo] {
+        // 1. OpenAI / OpenRouter / oMLX / Ollama `/models` envelope
+        struct OpenAIEnvelope: Decodable {
+            struct Entry: Decodable {
+                struct Architecture: Decodable {
+                    let inputModalities: [String]?
+                    let outputModalities: [String]?
+                    enum CodingKeys: String, CodingKey {
+                        case inputModalities = "input_modalities"
+                        case outputModalities = "output_modalities"
+                    }
+                }
+                let id: String
+                let name: String?
+                let displayName: String?
+                let description: String?
+                let modelType: String?
+                let architecture: Architecture?
+
+                enum CodingKeys: String, CodingKey {
+                    case id
+                    case name
+                    case displayName = "display_name"
+                    case description
+                    case modelType = "model_type"
+                    case architecture
+                }
+            }
+            let data: [Entry]?
+        }
+        if let envelope = try? JSONDecoder().decode(OpenAIEnvelope.self, from: data),
+           let entries = envelope.data, !entries.isEmpty {
+            return entries.enumerated().map { idx, entry in
+                let inMods = entry.architecture?.inputModalities ?? ["text"]
+                let outMods = entry.architecture?.outputModalities ?? ["text"]
+                let label = entry.displayName ?? entry.name ?? entry.id
+                let meta = inferModelCapabilities(
+                    slug: entry.id,
+                    displayName: label,
+                    description: entry.description,
+                    inputModalities: inMods,
+                    outputModalities: outMods,
+                    modelType: entry.modelType
+                )
+                return DiscoveredModelInfo(
+                    id: entry.id,
+                    displayName: label,
+                    family: meta.family,
+                    roleHint: meta.roleHint,
+                    description: entry.description,
+                    priority: idx + 1,
+                    capabilities: meta.capabilities,
+                    inputModalities: inMods,
+                    outputModalities: outMods
+                )
+            }
+        }
+
+        // 2. Google AI Studio native `/v1beta/models` envelope
+        struct GoogleModelsEnvelope: Decodable {
+            struct Entry: Decodable {
+                let name: String
+                let displayName: String?
+                let description: String?
+                let supportedGenerationMethods: [String]?
+            }
+            let models: [Entry]?
+        }
+        if let gEnv = try? JSONDecoder().decode(GoogleModelsEnvelope.self, from: data),
+           let gEntries = gEnv.models, !gEntries.isEmpty {
+            let valid = gEntries.filter { entry in
+                guard let methods = entry.supportedGenerationMethods, !methods.isEmpty else { return true }
+                return methods.contains(where: {
+                    $0.contains("generateContent") || $0.contains("bidiGenerateContent") || $0.contains("Audio")
+                })
+            }
+            return valid.enumerated().map { idx, entry in
+                let slug = entry.name.hasPrefix("models/") ? String(entry.name.dropFirst(7)) : entry.name
+                let isLiveOrTTS = slug.lowercased().contains("tts")
+                    || slug.lowercased().contains("audio")
+                    || (entry.supportedGenerationMethods?.contains("bidiGenerateContent") == true)
+                let inMods = ["text", "image", "video"]
+                let outMods = isLiveOrTTS ? ["audio"] : ["text"]
+                let meta = inferModelCapabilities(
+                    slug: slug,
+                    displayName: entry.displayName,
+                    description: entry.description,
+                    inputModalities: inMods,
+                    outputModalities: outMods
+                )
+                return DiscoveredModelInfo(
+                    id: slug,
+                    displayName: entry.displayName ?? slug,
+                    family: meta.family,
+                    roleHint: meta.roleHint,
+                    description: entry.description,
+                    priority: idx + 1,
+                    capabilities: meta.capabilities,
+                    inputModalities: inMods,
+                    outputModalities: outMods
+                )
+            }
+        }
+
+        return []
+    }
+
+    public static func loadLocalCodexModelsCache(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> (clientVersion: String?, models: [DiscoveredModelInfo]) {
+        let cacheURL = homeDirectory.appendingPathComponent(".codex/models_cache.json")
+        guard let data = try? Data(contentsOf: cacheURL) else {
+            return (nil, [])
+        }
+        struct CacheVersion: Decodable {
+            let clientVersion: String?
+            enum CodingKeys: String, CodingKey {
+                case clientVersion = "client_version"
+            }
+        }
+        let version = (try? JSONDecoder().decode(CacheVersion.self, from: data))?.clientVersion
+        let models = parseCodexModelsPayload(from: data)
+        return (version, models)
+    }
+
+    private static func parseDiscoveredModels(from data: Data) -> [String] {
+        parseRichModelsPayload(from: data).map(\.id)
     }
 
     private func apiKeyAccount(_ profileId: String) -> String {

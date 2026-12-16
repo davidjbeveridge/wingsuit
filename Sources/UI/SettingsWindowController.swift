@@ -85,7 +85,10 @@ private final class SettingsContainerModel: ObservableObject {
             onLaunchSetupWizard: onLaunchSetupWizard,
             onResetConfig: onResetConfig
         )
-        self.providerVM = ProviderSettingsViewModel(providerManager: providerManager)
+        self.providerVM = ProviderSettingsViewModel(
+            providerManager: providerManager,
+            settingsStore: settingsStore
+        )
         self.routineVM = RoutinesAgentsViewModel(
             routineManager: routineManager,
             providerManager: providerManager,

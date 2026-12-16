@@ -501,6 +501,42 @@ public struct GeneralVoiceSettingsView: View {
                         .padding(.top, 16)
                 }
                 ttsKeychainRow(placeholder: "Optional Bearer Token (leave blank for local unauthenticated servers)")
+
+            case .providerDefault:
+                VStack(alignment: .leading, spacing: 6) {
+                    if let voiceProf = viewModel.providerManager?.defaultProfile(for: .voice) {
+                        HStack(spacing: 8) {
+                            Label(
+                                "Active Voice Provider: \(voiceProf.name) (\(voiceProf.effectiveModel(for: .voice)))",
+                                systemImage: "waveform.circle.fill"
+                            )
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.orange)
+                            Spacer()
+                            testVoiceButton
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            Label(
+                                "No Voice / TTS provider assigned in Providers & Models — falling back to macOS Built-in Voice.",
+                                systemImage: "info.circle"
+                            )
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            Spacer()
+                            testVoiceButton
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Text("Preferred Voice Name (optional)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        TextField("coral / Kore / af_heart", text: optionalTextBinding(\.ttsVoiceName))
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11))
+                            .frame(width: 180)
+                    }
+                }
             }
         }
         .padding(10)
