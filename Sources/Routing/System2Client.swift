@@ -169,7 +169,7 @@ public final class System2Client: @unchecked Sendable {
             case .anthropicMessages:
                 return try await invokeAnthropicMessages(payload: payload, profile: profile, mode: mode)
 
-            case .openaiChat:
+            case .openaiChat, .geminiLiveInteractions:
                 return try await invokeOpenAIChat(payload: payload, profile: profile, mode: mode)
 
             case .agentDispatch:
@@ -265,7 +265,7 @@ public final class System2Client: @unchecked Sendable {
         if let profile = providerManager?.defaultProfile(for: .system2) {
             do {
                 switch profile.wireProtocol {
-                case .openaiChat:
+                case .openaiChat, .geminiLiveInteractions:
                     let text = try await invokeOpenAIChatText(
                         systemPrompt: sysPrompt,
                         userText: userText,

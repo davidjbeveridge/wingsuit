@@ -530,6 +530,15 @@ public final class VoiceFeedbackController: NSObject, AVSpeechSynthesizerDelegat
         let voice = voiceOverride
             ?? (settings.ttsVoiceName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? "Kore"
+
+        if model.lowercased().contains("gemini-live") || providerProfile?.wireProtocol == .geminiLiveInteractions {
+            if await trySpeakWithGeminiLiveWebSocket(text: text, model: model, headers: authHeaders, voice: voice) {
+                return true
+            }
+            // Fall back cleanly to REST Gemini TTS if Live WebSocket is unavailable
+            model = "gemini-2.5-flash-preview-tts"
+        }
+
         guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent") else { return false }
 
         let promptText: String
@@ -601,6 +610,102 @@ public final class VoiceFeedbackController: NSObject, AVSpeechSynthesizerDelegat
             return true
         } catch {
             WingsuitLog.actuators.error("Gemini TTS error: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    private func trySpeakWithGeminiLiveWebSocket(
+        text: String,
+        model: String,
+        headers: [String: String],
+        voice: String
+    ) async -> Bool {
+        var endpoint = "wss://generativelanguage.googleapis.com/v1beta/interactions/live"
+        if let apiKey = headers.first(where: { $0.key.caseInsensitiveCompare("x-goog-api-key") == .orderedSame })?.value,
+           var comp = URLComponents(string: endpoint) {
+            comp.queryItems = [URLQueryItem(name: "key", value: apiKey)]
+            endpoint = comp.url?.absoluteString ?? endpoint
+        }
+        guard let wsURL = URL(string: endpoint) else { return false }
+
+        var req = URLRequest(url: wsURL)
+        req.timeoutInterval = 10.0
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+
+        let task = urlSession.webSocketTask(with: req)
+        task.resume()
+        defer { task.cancel(with: .normalClosure, reason: nil) }
+
+        let modelPath = model.hasPrefix("models/") ? model : "models/\(model)"
+        let initPayload: [String: Any] = [
+            "setup": [
+                "model": modelPath,
+                "store": false,
+                "system_instruction": ["parts": [["text": "Read the user's message aloud naturally, concisely, and verbatim."]]],
+                "generation_config": [
+                    "response_modalities": ["AUDIO"],
+                    "speech_config": [
+                        "voice_config": [
+                            "prebuilt_voice_config": ["voice_name": voice]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        let turnPayload: [String: Any] = [
+            "client_content": [
+                "turns": [["role": "user", "parts": [["text": text]]]],
+                "turn_complete": true
+            ]
+        ]
+        guard let initData = try? JSONSerialization.data(withJSONObject: initPayload),
+              let turnData = try? JSONSerialization.data(withJSONObject: turnPayload) else {
+            return false
+        }
+
+        do {
+            try await task.send(.data(initData))
+            try await task.send(.data(turnData))
+
+            var accumulatedPCM = Data()
+            let deadline = Date().addingTimeInterval(10.0)
+            while Date() < deadline {
+                let message = try await task.receive()
+                let data: Data
+                switch message {
+                case .data(let d): data = d
+                case .string(let s): data = Data(s.utf8)
+                @unknown default: continue
+                }
+                guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                let type = (obj["type"] as? String) ?? ""
+                if type == "output.audio" || type == "output.audio.delta",
+                   let b64 = (obj["data"] as? String) ?? (obj["delta"] as? String),
+                   let chunk = Data(base64Encoded: b64) {
+                    accumulatedPCM.append(chunk)
+                } else if let serverContent = obj["serverContent"] as? [String: Any] {
+                    if let modelTurn = serverContent["modelTurn"] as? [String: Any],
+                       let parts = modelTurn["parts"] as? [[String: Any]] {
+                        for part in parts {
+                            if let inline = part["inlineData"] as? [String: Any],
+                               let b64 = inline["data"] as? String,
+                               let chunk = Data(base64Encoded: b64) {
+                                accumulatedPCM.append(chunk)
+                            }
+                        }
+                    }
+                    if (serverContent["turnComplete"] as? Bool) == true { break }
+                } else if type == "turn.complete" || type == "interaction.complete" || type == "output.complete" {
+                    break
+                }
+            }
+
+            guard !accumulatedPCM.isEmpty else { return false }
+            let wav = Self.wrapPCM16AsWAV(pcmData: accumulatedPCM, sampleRate: 24_000)
+            try playAudioData(wav)
+            return true
+        } catch {
+            WingsuitLog.actuators.info("Gemini Live WebSocket TTS fell back: \(error.localizedDescription, privacy: .public)")
             return false
         }
     }

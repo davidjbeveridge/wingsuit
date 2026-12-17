@@ -89,6 +89,16 @@ public final class ProviderCompletionTransport: @unchecked Sendable {
             )
         }
 
+        if profile.wireProtocol == .geminiLiveInteractions || modelId.lowercased().contains("gemini-live") {
+            return try await GeminiLiveDuplexClient.completeRequest(
+                request,
+                model: modelId,
+                headers: headers,
+                urlSession: urlSession,
+                timeoutSec: max(12.0, timeoutSec)
+            )
+        }
+
         if profile.id == "google-gemini" || cleanBase.contains("generativelanguage.googleapis.com") && !cleanBase.contains("/openai") {
             return try await sendGeminiNative(
                 model: modelId,

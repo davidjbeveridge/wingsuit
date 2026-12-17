@@ -941,7 +941,20 @@ public struct ProviderSettingsView: View {
         return id == "google-gemini" || id == "openrouter" || id == "openai-api"
     }
 
-    private static let familyOrder = ["Astra", "Terra", "Sol", "Luna", "Other"]
+    private static let familyPriority = ["Astra", "Terra", "Sol", "Luna", "Gemini Live", "Gemini", "GPT", "Claude", "Qwen", "DeepSeek", "Llama", "Voice / TTS"]
+
+    private static func orderedFamilies(for catalog: [DiscoveredModelInfo]) -> [String] {
+        let present = Set(catalog.map(\.family))
+        var ordered = familyPriority.filter { present.contains($0) }
+        let remaining = present
+            .filter { $0 != "Other" && !ordered.contains($0) }
+            .sorted()
+        ordered.append(contentsOf: remaining)
+        if present.contains("Other") {
+            ordered.append("Other")
+        }
+        return ordered
+    }
 
     private static func familySectionTitle(_ family: String) -> String {
         switch family {
@@ -949,7 +962,13 @@ public struct ProviderSettingsView: View {
         case "Terra": return "Terra — Vision & Computer Use"
         case "Sol": return "Sol — Fast Balanced & Coding"
         case "Luna": return "Luna — Fast Reflex"
-        default: return "Other Models"
+        case "Gemini Live": return "Gemini Live — Full-Duplex Audio-Visual"
+        case "Gemini": return "Gemini — Multimodal Reasoning & Flash"
+        case "GPT": return "GPT — OpenAI Reasoning & Vision"
+        case "Claude": return "Claude — Anthropic Models"
+        case "Voice / TTS": return "Voice / TTS — Neural Speech"
+        case "Other": return "Other Models"
+        default: return family
         }
     }
 
@@ -992,7 +1011,7 @@ public struct ProviderSettingsView: View {
             Menu(menuTitle) {
                 let hasDistinctFamilies = Set(catalog.map(\.family)).contains(where: { $0 != "Other" })
                 if hasDistinctFamilies {
-                    ForEach(Self.familyOrder, id: \.self) { fam in
+                    ForEach(Self.orderedFamilies(for: catalog), id: \.self) { fam in
                         let items = (prioritized.isEmpty ? catalog : sortedMatches).filter { $0.family == fam }
                         if !items.isEmpty {
                             Section(Self.familySectionTitle(fam)) {

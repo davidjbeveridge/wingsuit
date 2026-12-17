@@ -178,6 +178,7 @@ public enum ProviderProtocol: String, Codable, Sendable, CaseIterable, Identifia
     case appleFoundationModels = "apple_foundation_models"
     case openaiChat = "openai_chat"
     case anthropicMessages = "anthropic_messages"
+    case geminiLiveInteractions = "gemini_live_interactions"
     case agentDispatch = "agent_dispatch"
 
     public var id: String { rawValue }
@@ -187,6 +188,7 @@ public enum ProviderProtocol: String, Codable, Sendable, CaseIterable, Identifia
         case .appleFoundationModels: return "Apple FoundationModels (In-Process)"
         case .openaiChat: return "OpenAI Chat (/v1/chat/completions)"
         case .anthropicMessages: return "Anthropic Messages (/v1/messages)"
+        case .geminiLiveInteractions: return "Gemini Live Interactions (WebSocket Duplex)"
         case .agentDispatch: return "Agent Dispatch (HTTP / CLI / ACP)"
         }
     }
@@ -1398,12 +1400,32 @@ public final class ProviderManager: @unchecked Sendable {
                 baseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
                 defaultModel: "gemini-2.5-pro",
                 system1Model: "gemini-2.5-flash",
-                voiceModel: "gemini-2.5-flash-preview-tts",
-                availableModels: ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-preview-tts"],
+                voiceModel: "gemini-live-duplex-1",
+                availableModels: ["gemini-live-duplex-1", "gemini-live-1", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-preview-tts"],
                 availableModelCatalog: [
-                    DiscoveredModelInfo(id: "gemini-2.5-pro", displayName: "Gemini 2.5 Pro", family: "Gemini", roleHint: "Deep Planner & Visual Reasoning", capabilities: [.system2, .vision], inputModalities: ["text", "image", "video"]),
-                    DiscoveredModelInfo(id: "gemini-2.5-flash", displayName: "Gemini 2.5 Flash", family: "Gemini", roleHint: "Fast Vision & System 1", capabilities: [.system1, .system2, .vision], inputModalities: ["text", "image", "video"]),
-                    DiscoveredModelInfo(id: "gemini-2.5-flash-preview-tts", displayName: "Gemini 2.5 Flash TTS", family: "Voice / TTS", roleHint: "Voice / Neural TTS", capabilities: [.voice], inputModalities: ["text"], outputModalities: ["audio"])
+                    DiscoveredModelInfo(
+                        id: "gemini-live-duplex-1",
+                        displayName: "Gemini Live Duplex 1",
+                        family: "Gemini Live",
+                        roleHint: "Full-Duplex Audio-Visual (1 FPS Video + Async Tools)",
+                        priority: 1,
+                        capabilities: [.system1, .system2, .vision, .voice],
+                        inputModalities: ["text", "image", "video", "audio"],
+                        outputModalities: ["text", "audio"]
+                    ),
+                    DiscoveredModelInfo(
+                        id: "gemini-live-1",
+                        displayName: "Gemini Live 1",
+                        family: "Gemini Live",
+                        roleHint: "Full-Duplex Streaming (Bidi / Live Interactions)",
+                        priority: 2,
+                        capabilities: [.system1, .system2, .vision, .voice],
+                        inputModalities: ["text", "image", "video", "audio"],
+                        outputModalities: ["text", "audio"]
+                    ),
+                    DiscoveredModelInfo(id: "gemini-2.5-pro", displayName: "Gemini 2.5 Pro", family: "Gemini", roleHint: "Deep Planner & Visual Reasoning", priority: 3, capabilities: [.system2, .vision], inputModalities: ["text", "image", "video"]),
+                    DiscoveredModelInfo(id: "gemini-2.5-flash", displayName: "Gemini 2.5 Flash", family: "Gemini", roleHint: "Fast Vision & System 1", priority: 4, capabilities: [.system1, .system2, .vision], inputModalities: ["text", "image", "video"]),
+                    DiscoveredModelInfo(id: "gemini-2.5-flash-preview-tts", displayName: "Gemini 2.5 Flash TTS", family: "Voice / TTS", roleHint: "Voice / Neural TTS", priority: 5, capabilities: [.voice], inputModalities: ["text"], outputModalities: ["audio"])
                 ],
                 authMethod: .apiKey,
                 capabilities: ProviderCapabilities(supportsStructuredOutputs: true, supportsVision: true, supportsStreaming: true),
@@ -1565,6 +1587,17 @@ public final class ProviderManager: @unchecked Sendable {
                 if gemini.system1Model == nil { gemini.system1Model = fresh.system1Model }
                 if gemini.voiceModel == nil { gemini.voiceModel = fresh.voiceModel }
                 gemChanged = true
+            } else if !gemini.availableModels.contains("gemini-live-duplex-1") {
+                let liveEntries = fresh.availableModelCatalog.filter {
+                    $0.id == "gemini-live-duplex-1" || $0.id == "gemini-live-1"
+                }
+                let existingIds = Set(gemini.availableModelCatalog.map(\.id))
+                let missingCatalog = liveEntries.filter { !existingIds.contains($0.id) }
+                if !missingCatalog.isEmpty {
+                    gemini.availableModelCatalog = missingCatalog + gemini.availableModelCatalog
+                    gemini.availableModels = missingCatalog.map(\.id) + gemini.availableModels.filter { !existingIds.contains($0) || ($0 != "gemini-live-duplex-1" && $0 != "gemini-live-1") }
+                    gemChanged = true
+                }
             }
             if gemChanged {
                 map["google-gemini"] = gemini
@@ -2343,7 +2376,12 @@ public final class ProviderManager: @unchecked Sendable {
         let inMods = Set(inputModalities.map { $0.lowercased() })
         let outMods = Set(outputModalities.map { $0.lowercased() })
 
-        let isVoiceOut = outMods.contains("audio")
+        let isGeminiLive = slugLower.contains("gemini-live")
+            || slugLower.contains("live-duplex")
+            || (slugLower.contains("gemini") && slugLower.contains("duplex"))
+
+        let isVoiceOut = isGeminiLive
+            || outMods.contains("audio")
             || slugLower.contains("-tts")
             || slugLower.contains("tts")
             || slugLower.contains("-audio")
@@ -2354,26 +2392,29 @@ public final class ProviderManager: @unchecked Sendable {
             || slugLower.contains("native-audio")
             || slugLower.contains("speech")
 
-        let isDedicatedVoiceOnly = (isVoiceOut && !outMods.contains("text"))
+        let isDedicatedVoiceOnly = !isGeminiLive && (
+            (isVoiceOut && !outMods.contains("text"))
             || slugLower.contains("tts")
             || slugLower.contains("kokoro")
             || slugLower.contains("orpheus")
             || slugLower.contains("whisper")
+        )
 
-        let hasVision = inMods.contains("image")
+        let hasVision = isGeminiLive
+            || inMods.contains("image")
             || inMods.contains("video")
             || modelType?.lowercased() == "vlm"
             || ["terra", "-vl", "vlm", "vision", "gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "gemini", "claude-3", "claude-4", "claude-sonnet", "claude-opus", "claude-haiku", "qwen3.5", "qwen2.5-vl", "ui-tars", "pixtral", "llava", "inkling", "astra", "sol", "luna"].contains(where: { slugLower.contains($0) })
 
-        let isFastSys1 = !isDedicatedVoiceOnly && (
+        let isFastSys1 = isGeminiLive || (!isDedicatedVoiceOnly && (
             modelType?.lowercased() == "vlm"
             || ["luna", "terra", "sol", "flash", "mini", "haiku", "instant", "fast", "lite", "nano", "small", "3b", "4b", "7b", "8b", "9b", "14b"].contains(where: { slugLower.contains($0) })
-        )
+        ))
 
-        let isDeepSys2 = !isDedicatedVoiceOnly && (
+        let isDeepSys2 = isGeminiLive || (!isDedicatedVoiceOnly && (
             ["astra", "sol", "terra", "pro", "opus", "sonnet", "max", "ultra", "o3", "o4", "r1", "thinking", "reasoner", "70b", "72b", "405b", "gpt-4.1", "gpt-5", "gpt-6", "deepseek", "claude", "gemini"].contains(where: { slugLower.contains($0) })
             || !isFastSys1
-        )
+        ))
 
         var caps: [ModelCapabilityTag] = []
         if isFastSys1 { caps.append(.system1) }
@@ -2384,7 +2425,12 @@ public final class ProviderManager: @unchecked Sendable {
 
         let family: String
         let roleHint: String
-        if combined.contains("astra") {
+        if isGeminiLive {
+            family = "Gemini Live"
+            roleHint = slugLower.contains("duplex")
+                ? "Full-Duplex Audio-Visual (1 FPS Video + Async Tools)"
+                : "Full-Duplex Streaming (Bidi / Live Interactions)"
+        } else if combined.contains("astra") {
             family = "Astra"
             roleHint = "Deep Planner · Complex Reasoning"
         } else if combined.contains("terra") {
@@ -2572,16 +2618,22 @@ public final class ProviderManager: @unchecked Sendable {
             let valid = gEntries.filter { entry in
                 guard let methods = entry.supportedGenerationMethods, !methods.isEmpty else { return true }
                 return methods.contains(where: {
-                    $0.contains("generateContent") || $0.contains("bidiGenerateContent") || $0.contains("Audio")
+                    $0.contains("generateContent") || $0.contains("bidiGenerateContent") || $0.contains("liveInteractions") || $0.contains("Audio")
                 })
             }
             return valid.enumerated().map { idx, entry in
                 let slug = entry.name.hasPrefix("models/") ? String(entry.name.dropFirst(7)) : entry.name
-                let isLiveOrTTS = slug.lowercased().contains("tts")
-                    || slug.lowercased().contains("audio")
-                    || (entry.supportedGenerationMethods?.contains("bidiGenerateContent") == true)
-                let inMods = ["text", "image", "video"]
-                let outMods = isLiveOrTTS ? ["audio"] : ["text"]
+                let slugLower = slug.lowercased()
+                let isLiveDuplex = slugLower.contains("gemini-live")
+                    || slugLower.contains("duplex")
+                    || (entry.supportedGenerationMethods?.contains(where: { $0.contains("bidiGenerateContent") || $0.contains("liveInteractions") }) == true)
+                let isLiveOrTTS = isLiveDuplex
+                    || slugLower.contains("tts")
+                    || slugLower.contains("audio")
+                let inMods = isLiveDuplex ? ["text", "image", "video", "audio"] : ["text", "image", "video"]
+                let outMods: [String] = isLiveDuplex
+                    ? ["text", "audio"]
+                    : (isLiveOrTTS ? ["audio"] : ["text"])
                 let meta = inferModelCapabilities(
                     slug: slug,
                     displayName: entry.displayName,
