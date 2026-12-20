@@ -252,6 +252,12 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
         var frameTask: Task<Void, Never>?
         var activeMode: ModeManifest?
         var activeProfile = WorkspaceProfile.preset(for: .desktopPilot)
+        var activeProviderProfile: ProviderProfile?
+        var activeModelId: String = "gemini-live-duplex-1"
+        var sessionStartedAt: Date = Date()
+        var isPushToTalkMode: Bool = false
+        var isPTTPressed: Bool = false
+        var idleSleepTask: Task<Void, Never>?
         var transcriptBuffer = ""
         var systemInstruction = ""
         var onAutoDisable: (@Sendable () -> Void)?
@@ -298,11 +304,73 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
         lock.withLock { $0.isActive }
     }
 
+    public func setPushToTalkMode(_ enabled: Bool) {
+        let cancelTask = lock.withLock { state -> Task<Void, Never>? in
+            state.isPushToTalkMode = enabled
+            if !enabled {
+                state.isPTTPressed = false
+                let t = state.idleSleepTask
+                state.idleSleepTask = nil
+                return t
+            }
+            return nil
+        }
+        cancelTask?.cancel()
+    }
+
+    public func setPushToTalkPressed(_ pressed: Bool) {
+        let (shouldSendFrame, activeSession, shouldScheduleSleep, idleSec, prevTask) = lock.withLock {
+            state -> (Bool, GeminiLiveDuplexSession?, Bool, Int, Task<Void, Never>?) in
+            state.isPTTPressed = pressed
+            let t = state.idleSleepTask
+            if pressed {
+                state.idleSleepTask = nil
+                return (state.isActive, state.session, false, 0, t)
+            } else {
+                let delay = max(5, settingsStore?.current().liveDuplexIdleSleepSec ?? 45)
+                return (false, nil, state.isActive && state.isPushToTalkMode, delay, t)
+            }
+        }
+        prevTask?.cancel()
+        if shouldSendFrame, let activeSession {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self, let jpeg = await self.screenDriver.captureFrameJPEG(in: nil), !jpeg.isEmpty else { return }
+                try? await activeSession.sendScreenFrameJPEG(jpeg)
+            }
+        }
+        if shouldScheduleSleep {
+            let sleepTask = Task.detached(priority: .utility) { [weak self] in
+                try? await Task.sleep(for: .seconds(idleSec))
+                guard let self, !Task.isCancelled else { return }
+                let stillIdle = self.lock.withLock { $0.isActive && $0.isPushToTalkMode && !$0.isPTTPressed }
+                if stillIdle {
+                    WingsuitLog.app.notice("LiveDuplex idle auto-sleep triggered (Push-to-Talk)")
+                    self.stop()
+                }
+            }
+            lock.withLock { $0.idleSleepTask = sleepTask }
+        }
+    }
+
     @discardableResult
     public func start(mode: ModeManifest, profile: WorkspaceProfile) async -> Bool {
         stop()
 
         let resolved = resolveGeminiCredentialsAndModel()
+        if let activeProf = resolved.profile,
+           case .exceeded(let reason, _, _, _) = providerManager.usageTracker.checkBudget(for: activeProf) {
+            hudSink.pushCard(CoachCard(
+                title: "Provider Budget Reached",
+                bullets: [reason, "Increase or reset budget in Settings -> Providers & Models."],
+                accentHex: "#F59E0B",
+                ttlSeconds: 6.0
+            ))
+            eventBus.publish(.liveDuplexToggled(false))
+            let autoDisable = lock.withLock { $0.onAutoDisable }
+            autoDisable?()
+            return false
+        }
+
         guard let headers = resolved.headers, !headers.isEmpty else {
             hudSink.pushCard(CoachCard(
                 title: "Google Gemini Key Needed",
@@ -327,6 +395,9 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
             state.session = session
             state.activeMode = mode
             state.activeProfile = profile
+            state.activeProviderProfile = resolved.profile
+            state.activeModelId = resolved.model
+            state.sessionStartedAt = Date()
             state.systemInstruction = instruction
             state.transcriptBuffer = ""
             state.isActive = true
@@ -358,18 +429,22 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
     }
 
     public func stop() {
-        let cleanup = lock.withLock { state -> (GeminiLiveDuplexSession?, Task<Void, Never>?, Task<Void, Never>?, Bool) in
+        let cleanup = lock.withLock { state -> (GeminiLiveDuplexSession?, Task<Void, Never>?, Task<Void, Never>?, Bool, Task<Void, Never>?) in
             let wasActive = state.isActive
             state.isActive = false
+            state.isPTTPressed = false
             state.transcriptBuffer = ""
             let session = state.session
             let recv = state.receiveTask
             let frame = state.frameTask
+            let sleepTask = state.idleSleepTask
             state.session = nil
             state.receiveTask = nil
             state.frameTask = nil
-            return (session, recv, frame, wasActive)
+            state.idleSleepTask = nil
+            return (session, recv, frame, wasActive, sleepTask)
         }
+        cleanup.4?.cancel()
         cleanup.1?.cancel()
         cleanup.2?.cancel()
         cleanup.0?.close()
@@ -382,7 +457,11 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
 
     public func ingestMicPCM16k(_ data: Data) {
         guard !data.isEmpty else { return }
-        let session = lock.withLock { $0.isActive ? $0.session : nil }
+        let session = lock.withLock { state -> GeminiLiveDuplexSession? in
+            guard state.isActive else { return nil }
+            if state.isPushToTalkMode && !state.isPTTPressed { return nil }
+            return state.session
+        }
         guard let session else { return }
         Task.detached(priority: .userInitiated) {
             try? await session.sendAudio16k(data)
@@ -471,9 +550,46 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
 
     private func startBackgroundLoops(session: GeminiLiveDuplexSession) {
         let frameTask = Task.detached(priority: .utility) { [weak self, weak session] in
+            var activeSecondAccum: Double = 0
             while let self, let session, !Task.isCancelled, self.isActive() {
-                if let jpeg = await self.screenDriver.captureFrameJPEG(in: nil), !jpeg.isEmpty {
-                    try? await session.sendScreenFrameJPEG(jpeg)
+                let (shouldStream, prof, modelId, startedAt) = self.lock.withLock {
+                    (
+                        !$0.isPushToTalkMode || $0.isPTTPressed,
+                        $0.activeProviderProfile,
+                        $0.activeModelId,
+                        $0.sessionStartedAt
+                    )
+                }
+                if shouldStream {
+                    if let jpeg = await self.screenDriver.captureFrameJPEG(in: nil), !jpeg.isEmpty {
+                        try? await session.sendScreenFrameJPEG(jpeg)
+                    }
+                    activeSecondAccum += 1.0
+                    if activeSecondAccum >= 5.0 {
+                        let chunk = activeSecondAccum
+                        activeSecondAccum = 0
+                        if let prof {
+                            self.providerManager.usageTracker.recordLiveStreaming(
+                                provider: prof,
+                                modelId: modelId,
+                                seconds: chunk
+                            )
+                            let elapsed = Date().timeIntervalSince(startedAt)
+                            if case .exceeded(let reason, _, _, _) = self.providerManager.usageTracker.checkBudget(
+                                for: prof,
+                                currentSessionSeconds: elapsed
+                            ) {
+                                self.hudSink.pushCard(CoachCard(
+                                    title: "Live Duplex Budget Reached",
+                                    bullets: [reason],
+                                    accentHex: "#F59E0B",
+                                    ttlSeconds: 5.5
+                                ))
+                                self.stop()
+                                break
+                            }
+                        }
+                    }
                 }
                 try? await Task.sleep(for: .milliseconds(1000))
             }
@@ -580,7 +696,7 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
         }
     }
 
-    private func resolveGeminiCredentialsAndModel() -> (headers: [String: String]?, model: String) {
+    private func resolveGeminiCredentialsAndModel() -> (headers: [String: String]?, model: String, profile: ProviderProfile?) {
         let assigned = settingsStore?.current().roleAssignments.duplexModel
         let targetProviderId = assigned?.providerId ?? "google-gemini"
         let envKey = ProcessInfo.processInfo.environment["GEMINI_API_KEY"]?
@@ -588,9 +704,9 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
 
         guard let prof = providerManager.profile(id: targetProviderId) ?? providerManager.profile(id: "google-gemini") else {
             if let envKey, !envKey.isEmpty {
-                return (["x-goog-api-key": envKey], assigned?.modelId ?? "gemini-live-duplex-1")
+                return (["x-goog-api-key": envKey], assigned?.modelId ?? "gemini-live-duplex-1", nil)
             }
-            return (nil, assigned?.modelId ?? "gemini-live-duplex-1")
+            return (nil, assigned?.modelId ?? "gemini-live-duplex-1", nil)
         }
 
         let configuredModel = assigned?.modelId
@@ -608,7 +724,7 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
         if rawHeaders.isEmpty, prof.kind == .googleGemini, let envKey, !envKey.isEmpty {
             rawHeaders["x-goog-api-key"] = envKey
         }
-        return (rawHeaders.isEmpty ? nil : rawHeaders, configuredModel)
+        return (rawHeaders.isEmpty ? nil : rawHeaders, configuredModel, prof)
     }
 
     private func buildSystemInstruction(mode: ModeManifest, profile: WorkspaceProfile, world: WorldState) -> String {

@@ -34,6 +34,7 @@ public final class ProviderSettingsViewModel: ObservableObject {
     @Published public var bannerIsError: Bool = false
     @Published public var showOAuthAdvanced: Bool = false
     @Published public var customModelInput: String = ""
+    @Published public var usageSnapshot: ProviderUsageSnapshot = .empty
 
     public let providerManager: ProviderManager
     public let settingsStore: SettingsStore?
@@ -164,6 +165,14 @@ public final class ProviderSettingsViewModel: ObservableObject {
         let id = draft.id
         hasStoredSecret = providerManager.hasSecret(for: id)
         oauthTokenSet = providerManager.oauthTokenSet(for: id)
+        usageSnapshot = providerManager.usageTracker.snapshot(for: id)
+    }
+
+    public func resetUsageForSelected() {
+        providerManager.usageTracker.resetUsage(for: draft.id)
+        usageSnapshot = providerManager.usageTracker.snapshot(for: draft.id)
+        bannerIsError = false
+        bannerMessage = "Reset usage ledger for '\(draft.name)'."
     }
 
     public func isConfigured(_ prof: ProviderProfile) -> Bool {
@@ -662,6 +671,112 @@ public struct ProviderSettingsView: View {
                             if stored {
                                 Button("Clear") { viewModel.clearSecrets() }
                                     .controlSize(.small)
+                            }
+                        }
+                    }
+
+                    if ![.appleIntelligence, .mlxLocal, .ollama, .lmStudio].contains(viewModel.draft.kind),
+                       viewModel.draft.category != .localCodingAgents {
+                        Divider().padding(.vertical, 2)
+
+                        labeledRow("Usage & Budget") {
+                            let budget = viewModel.draft.usageBudget ?? ProviderUsageBudget()
+                            let snap = viewModel.usageSnapshot
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 10) {
+                                    Text(String(format: "Today: $%.3f · Month: $%.3f · %d reqs · %.1fm Live", snap.todayUSD, snap.monthUSD, snap.todayRequests, snap.monthLiveMinutes))
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button("Reset") {
+                                        viewModel.resetUsageForSelected()
+                                    }
+                                    .controlSize(.mini)
+                                }
+
+                                Toggle(
+                                    "Enable Usage Budget (default: unlimited)",
+                                    isOn: Binding(
+                                        get: { viewModel.draft.usageBudget?.enabled ?? false },
+                                        set: { enabled in
+                                            var updated = viewModel.draft.usageBudget ?? ProviderUsageBudget()
+                                            updated.enabled = enabled
+                                            viewModel.draft.usageBudget = enabled || updated.dailyLimitUSD != nil || updated.monthlyLimitUSD != nil ? updated : nil
+                                        }
+                                    )
+                                )
+                                .font(.system(size: 12))
+
+                                if budget.enabled {
+                                    HStack(spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("Daily Cap ($)")
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(.secondary)
+                                            TextField("No cap", text: Binding(
+                                                get: { budget.dailyLimitUSD.map { String(format: "%.2f", $0) } ?? "" },
+                                                set: { raw in
+                                                    var updated = viewModel.draft.usageBudget ?? ProviderUsageBudget(enabled: true)
+                                                    updated.dailyLimitUSD = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+                                                    viewModel.draft.usageBudget = updated
+                                                }
+                                            ))
+                                            .textFieldStyle(.roundedBorder)
+                                            .frame(width: 85)
+                                        }
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("Monthly Cap ($)")
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(.secondary)
+                                            TextField("No cap", text: Binding(
+                                                get: { budget.monthlyLimitUSD.map { String(format: "%.2f", $0) } ?? "" },
+                                                set: { raw in
+                                                    var updated = viewModel.draft.usageBudget ?? ProviderUsageBudget(enabled: true)
+                                                    updated.monthlyLimitUSD = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+                                                    viewModel.draft.usageBudget = updated
+                                                }
+                                            ))
+                                            .textFieldStyle(.roundedBorder)
+                                            .frame(width: 85)
+                                        }
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("Max Live (min)")
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(.secondary)
+                                            TextField("No cap", text: Binding(
+                                                get: { budget.maxLiveSessionMinutes.map { "\($0)" } ?? "" },
+                                                set: { raw in
+                                                    var updated = viewModel.draft.usageBudget ?? ProviderUsageBudget(enabled: true)
+                                                    updated.maxLiveSessionMinutes = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+                                                    viewModel.draft.usageBudget = updated
+                                                }
+                                            ))
+                                            .textFieldStyle(.roundedBorder)
+                                            .frame(width: 75)
+                                        }
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("When Exceeded")
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(.secondary)
+                                            Picker("When Exceeded", selection: Binding(
+                                                get: { viewModel.draft.usageBudget?.onExceeded ?? .blockAndNotify },
+                                                set: { action in
+                                                    var updated = viewModel.draft.usageBudget ?? ProviderUsageBudget(enabled: true)
+                                                    updated.onExceeded = action
+                                                    viewModel.draft.usageBudget = updated
+                                                }
+                                            )) {
+                                                ForEach(BudgetExceededAction.allCases) { act in
+                                                    Text(act.displayName).tag(act)
+                                                }
+                                            }
+                                            .labelsHidden()
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

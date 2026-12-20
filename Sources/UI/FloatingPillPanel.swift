@@ -15,6 +15,8 @@ public final class FloatingPillModel: ObservableObject {
     @Published public var isCompact: Bool = false
     @Published public var isListening: Bool = true
     @Published public var isLiveDuplexActive: Bool = false
+    @Published public var voiceActivationMode: VoiceActivationMode = .alwaysOn
+    @Published public var isPushToTalkActive: Bool = false
     @Published public var isUserOverrideActive: Bool = false
     @Published public var delimiterPhase: DelimiterPhase = .idle
     @Published public var isSystemAudioSuppressed: Bool = false
@@ -175,8 +177,12 @@ public struct FloatingPillView: View {
         let statusLabel: String = {
             if model.isUserOverrideActive {
                 return "OVERRIDE"
+            } else if model.isPushToTalkActive {
+                return "TALKING"
             } else if model.delimiterPhase == .recordingCommand {
                 return "RECORDING"
+            } else if model.voiceActivationMode == .pushToTalk && model.status == .idle {
+                return "PTT"
             } else {
                 return indicator.label
             }
@@ -925,6 +931,10 @@ public final class FloatingPillPanel: NSPanel {
                     self.model.isListening = listening
                 case .liveDuplexToggled(let active):
                     self.model.isLiveDuplexActive = active
+                case .pushToTalkStateChanged(let pressed):
+                    self.model.isPushToTalkActive = pressed
+                case .voiceActivationModeChanged(let mode):
+                    self.model.voiceActivationMode = mode
                 case .userOverrideChanged(let active):
                     self.model.isUserOverrideActive = active
                 case .delimiterStateChanged(let phase):

@@ -90,6 +90,56 @@ public enum TTSEngineChoice: String, Codable, Sendable, CaseIterable, Identifiab
     }
 }
 
+public enum VoiceActivationMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case alwaysOn = "always_on"
+    case pushToTalk = "push_to_talk"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .alwaysOn: return "Always-On Listening"
+        case .pushToTalk: return "Push-to-Talk (Hold to Speak)"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .alwaysOn:
+            return "Continuous VAD / Speech detection and optional wake-word triggers."
+        case .pushToTalk:
+            return "Mic and Live Duplex stream only while holding your Push-to-Talk key — slashes API spend and eliminates false triggers."
+        }
+    }
+}
+
+public enum PushToTalkKeyChoice: String, Codable, Sendable, CaseIterable, Identifiable {
+    case rightOption = "right_option"
+    case rightCommand = "right_command"
+    case fnGlobe = "fn_globe"
+    case controlOption = "control_option"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .rightOption: return "Right Option (⌥)"
+        case .rightCommand: return "Right Command (⌘)"
+        case .fnGlobe: return "Fn / Globe Key"
+        case .controlOption: return "Control + Option (⌃⌥)"
+        }
+    }
+
+    public var shortKeycap: String {
+        switch self {
+        case .rightOption: return "Hold Right ⌥"
+        case .rightCommand: return "Hold Right ⌘"
+        case .fnGlobe: return "Hold Fn"
+        case .controlOption: return "Hold ⌃⌥"
+        }
+    }
+}
+
 public enum KernelArchitectureChoice: String, Codable, Sendable, CaseIterable, Identifiable {
     case v3Kernel = "v3_kernel"
     case v2Legacy = "v2_legacy"
@@ -290,6 +340,9 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
     public var conversationalIdleTimeoutSec: Int
     public var launchAtLogin: Bool
     public var listeningEnabledByDefault: Bool
+    public var voiceActivationMode: VoiceActivationMode
+    public var pushToTalkKey: PushToTalkKeyChoice
+    public var liveDuplexIdleSleepSec: Int
     public var suppressMicDuringSystemAudio: Bool
     public var hasCompletedOnboarding: Bool
     public var kernelArchitecture: KernelArchitectureChoice
@@ -312,6 +365,9 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         case conversationalIdleTimeoutSec = "conversational_idle_timeout_sec"
         case launchAtLogin = "launch_at_login"
         case listeningEnabledByDefault = "listening_enabled_by_default"
+        case voiceActivationMode = "voice_activation_mode"
+        case pushToTalkKey = "push_to_talk_key"
+        case liveDuplexIdleSleepSec = "live_duplex_idle_sleep_sec"
         case suppressMicDuringSystemAudio = "suppress_mic_during_system_audio"
         case hasCompletedOnboarding = "has_completed_onboarding"
         case kernelArchitecture = "kernel_architecture"
@@ -335,6 +391,9 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         conversationalIdleTimeoutSec: Int = 30,
         launchAtLogin: Bool = false,
         listeningEnabledByDefault: Bool = true,
+        voiceActivationMode: VoiceActivationMode = .alwaysOn,
+        pushToTalkKey: PushToTalkKeyChoice = .rightOption,
+        liveDuplexIdleSleepSec: Int = 45,
         suppressMicDuringSystemAudio: Bool = true,
         hasCompletedOnboarding: Bool = false,
         kernelArchitecture: KernelArchitectureChoice = .v3Kernel,
@@ -356,6 +415,9 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         self.conversationalIdleTimeoutSec = conversationalIdleTimeoutSec
         self.launchAtLogin = launchAtLogin
         self.listeningEnabledByDefault = listeningEnabledByDefault
+        self.voiceActivationMode = voiceActivationMode
+        self.pushToTalkKey = pushToTalkKey
+        self.liveDuplexIdleSleepSec = liveDuplexIdleSleepSec
         self.suppressMicDuringSystemAudio = suppressMicDuringSystemAudio
         self.hasCompletedOnboarding = hasCompletedOnboarding
         self.kernelArchitecture = kernelArchitecture
@@ -380,6 +442,9 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         self.conversationalIdleTimeoutSec = try c.decodeIfPresent(Int.self, forKey: .conversationalIdleTimeoutSec) ?? 30
         self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
         self.listeningEnabledByDefault = try c.decodeIfPresent(Bool.self, forKey: .listeningEnabledByDefault) ?? true
+        self.voiceActivationMode = try c.decodeIfPresent(VoiceActivationMode.self, forKey: .voiceActivationMode) ?? .alwaysOn
+        self.pushToTalkKey = try c.decodeIfPresent(PushToTalkKeyChoice.self, forKey: .pushToTalkKey) ?? .rightOption
+        self.liveDuplexIdleSleepSec = try c.decodeIfPresent(Int.self, forKey: .liveDuplexIdleSleepSec) ?? 45
         self.suppressMicDuringSystemAudio = try c.decodeIfPresent(Bool.self, forKey: .suppressMicDuringSystemAudio) ?? true
         self.hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
         self.kernelArchitecture = try c.decodeIfPresent(KernelArchitectureChoice.self, forKey: .kernelArchitecture) ?? .v3Kernel

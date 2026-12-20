@@ -61,6 +61,11 @@ public final class ProviderCompletionTransport: @unchecked Sendable {
             throw NSError(domain: "WingsuitEngines", code: 1, userInfo: [NSLocalizedDescriptionKey: "No active inference provider profile configured."])
         }
 
+        if let budgetResult = providerManager?.usageTracker.checkBudget(for: profile),
+           case .exceeded(let reason, let action, _, _) = budgetResult {
+            throw ProviderBudgetExceededError(providerName: profile.name, reason: reason, action: action)
+        }
+
         let modelId = profile.effectiveModel(for: role)
         let headers = providerManager?.authorizationHeaders(for: profile.id) ?? profile.defaultHeaders
         let base = profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -69,6 +74,7 @@ public final class ProviderCompletionTransport: @unchecked Sendable {
 
         if profile.id == "openai-oauth" || cleanBase.contains("chatgpt.com/backend-api/codex") {
             return try await sendCodexResponses(
+                profile: profile,
                 baseURL: cleanBase,
                 model: modelId,
                 headers: headers,
@@ -80,6 +86,7 @@ public final class ProviderCompletionTransport: @unchecked Sendable {
 
         if profile.wireProtocol == .anthropicMessages {
             return try await sendAnthropicMessages(
+                profile: profile,
                 baseURL: cleanBase,
                 model: modelId,
                 headers: headers,
@@ -90,17 +97,20 @@ public final class ProviderCompletionTransport: @unchecked Sendable {
         }
 
         if profile.wireProtocol == .geminiLiveInteractions || modelId.lowercased().contains("gemini-live") {
-            return try await GeminiLiveDuplexClient.completeRequest(
+            let reply = try await GeminiLiveDuplexClient.completeRequest(
                 request,
                 model: modelId,
                 headers: headers,
                 urlSession: urlSession,
                 timeoutSec: max(12.0, timeoutSec)
             )
+            recordEstimatedCharsUsage(profile: profile, modelId: modelId, request: request, output: reply)
+            return reply
         }
 
         if profile.id == "google-gemini" || cleanBase.contains("generativelanguage.googleapis.com") && !cleanBase.contains("/openai") {
             return try await sendGeminiNative(
+                profile: profile,
                 model: modelId,
                 headers: headers,
                 request: request,
@@ -110,6 +120,7 @@ public final class ProviderCompletionTransport: @unchecked Sendable {
         }
 
         return try await sendOpenAIChat(
+            profile: profile,
             baseURL: cleanBase,
             model: modelId,
             headers: headers,
@@ -121,6 +132,7 @@ public final class ProviderCompletionTransport: @unchecked Sendable {
     }
 
     private func sendOpenAIChat(
+        profile: ProviderProfile,
         baseURL: String,
         model: String,
         headers: [String: String],
@@ -182,10 +194,25 @@ public final class ProviderCompletionTransport: @unchecked Sendable {
               let content = message["content"] as? String else {
             throw NSError(domain: "WingsuitEngines", code: 3, userInfo: [NSLocalizedDescriptionKey: "Missing choices[0].message.content"])
         }
+        if let usage = json["usage"] as? [String: Any] {
+            let inTok = (usage["prompt_tokens"] as? Int) ?? max(1, (request.systemPrompt.count + request.userPrompt.count) / 4)
+            let outTok = (usage["completion_tokens"] as? Int) ?? max(1, content.count / 4)
+            let explicitCost = usage["cost"] as? Double
+            providerManager?.usageTracker.recordTokenUsage(
+                provider: profile,
+                modelId: model,
+                inputTokens: inTok,
+                outputTokens: outTok,
+                explicitCostUSD: explicitCost
+            )
+        } else {
+            recordEstimatedCharsUsage(profile: profile, modelId: model, request: request, output: content)
+        }
         return content
     }
 
     private func sendCodexResponses(
+        profile: ProviderProfile,
         baseURL: String,
         model: String,
         headers: [String: String],
@@ -230,10 +257,13 @@ public final class ProviderCompletionTransport: @unchecked Sendable {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             throw NSError(domain: "WingsuitEngines", code: code, userInfo: [NSLocalizedDescriptionKey: "Codex HTTP \(code)"])
         }
-        return extractCodexSSEText(from: respData)
+        let text = extractCodexSSEText(from: respData)
+        recordEstimatedCharsUsage(profile: profile, modelId: model, request: request, output: text)
+        return text
     }
 
     private func sendAnthropicMessages(
+        profile: ProviderProfile,
         baseURL: String,
         model: String,
         headers: [String: String],
@@ -283,10 +313,23 @@ public final class ProviderCompletionTransport: @unchecked Sendable {
               let text = content.first(where: { $0["type"] as? String == "text" })?["text"] as? String else {
             throw NSError(domain: "WingsuitEngines", code: 3, userInfo: [NSLocalizedDescriptionKey: "Anthropic response missing text content"])
         }
+        if let usage = obj["usage"] as? [String: Any] {
+            let inTok = (usage["input_tokens"] as? Int) ?? max(1, (request.systemPrompt.count + request.userPrompt.count) / 4)
+            let outTok = (usage["output_tokens"] as? Int) ?? max(1, text.count / 4)
+            providerManager?.usageTracker.recordTokenUsage(
+                provider: profile,
+                modelId: model,
+                inputTokens: inTok,
+                outputTokens: outTok
+            )
+        } else {
+            recordEstimatedCharsUsage(profile: profile, modelId: model, request: request, output: text)
+        }
         return text
     }
 
     private func sendGeminiNative(
+        profile: ProviderProfile,
         model: String,
         headers: [String: String],
         request: ProviderCompletionRequest,
@@ -334,7 +377,35 @@ public final class ProviderCompletionTransport: @unchecked Sendable {
               let text = resParts.compactMap({ $0["text"] as? String }).first else {
             throw NSError(domain: "WingsuitEngines", code: 3, userInfo: [NSLocalizedDescriptionKey: "Gemini response missing text part"])
         }
+        if let usage = obj["usageMetadata"] as? [String: Any] {
+            let inTok = (usage["promptTokenCount"] as? Int) ?? max(1, (request.systemPrompt.count + request.userPrompt.count) / 4)
+            let outTok = (usage["candidatesTokenCount"] as? Int) ?? max(1, text.count / 4)
+            providerManager?.usageTracker.recordTokenUsage(
+                provider: profile,
+                modelId: model,
+                inputTokens: inTok,
+                outputTokens: outTok
+            )
+        } else {
+            recordEstimatedCharsUsage(profile: profile, modelId: model, request: request, output: text)
+        }
         return text
+    }
+
+    private func recordEstimatedCharsUsage(
+        profile: ProviderProfile,
+        modelId: String,
+        request: ProviderCompletionRequest,
+        output: String
+    ) {
+        let inTok = max(1, (request.systemPrompt.count + request.userPrompt.count) / 4) + (request.imagesJPEG.count * 258)
+        let outTok = max(1, output.count / 4)
+        providerManager?.usageTracker.recordTokenUsage(
+            provider: profile,
+            modelId: modelId,
+            inputTokens: inTok,
+            outputTokens: outTok
+        )
     }
 
     private func extractCodexSSEText(from data: Data) -> String {

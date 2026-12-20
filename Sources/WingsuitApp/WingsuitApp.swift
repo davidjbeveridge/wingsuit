@@ -116,6 +116,12 @@ final class WingsuitOrchestrator: @unchecked Sendable {
 
     func reloadKernelSettings(_ settings: WingsuitSettings) {
         providerManager.applyRoleAssignments(settings.roleAssignments, for: settings.operatingMode)
+        let isPTT = (settings.voiceActivationMode == .pushToTalk)
+        arbitrator.configurePushToTalk(mode: settings.voiceActivationMode, key: settings.pushToTalkKey)
+        hexAudioBridge.setPushToTalkMode(isPTT)
+        liveDuplexOrchestrator.setPushToTalkMode(isPTT)
+        eventBus.publish(.voiceActivationModeChanged(settings.voiceActivationMode))
+
         let effectiveEngineChoice = settings.operatingMode.backingCognitiveEngine
         let engine = engineRegistry.engine(for: effectiveEngineChoice)
         let profile = WorkspaceProfile.preset(for: settings.workspaceProfile)
@@ -327,6 +333,21 @@ final class WingsuitOrchestrator: @unchecked Sendable {
 
         case .toggleLiveDuplexRequested:
             await toggleLiveDuplex()
+
+        case .pushToTalkStateChanged(let pressed):
+            hexAudioBridge.setPushToTalkPressed(pressed)
+            if settingsStore.current().operatingMode == .liveDuplex || liveDuplexOrchestrator.isActive() {
+                if pressed {
+                    if !liveDuplexOrchestrator.isActive() {
+                        await toggleLiveDuplex()
+                    } else {
+                        liveDuplexOrchestrator.handleUserBargeIn()
+                    }
+                    liveDuplexOrchestrator.setPushToTalkPressed(true)
+                } else {
+                    liveDuplexOrchestrator.setPushToTalkPressed(false)
+                }
+            }
 
         case .cycleFeedbackModeRequested:
             let next = voiceFeedback.cycleFeedbackMode()

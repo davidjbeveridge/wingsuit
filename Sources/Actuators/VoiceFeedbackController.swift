@@ -129,17 +129,41 @@ public final class VoiceFeedbackController: NSObject, AVSpeechSynthesizerDelegat
 
         case .openAI:
             let voice = (settings.ttsVoiceName?.isEmpty == false) ? settings.ttsVoiceName! : "coral"
-            if await trySpeakWithOpenAI(trimmed, settings: settings) {
+            if let openAIProf = providerManager?.profile(id: "openai-api"),
+               case .exceeded(let reason, _, _, _) = providerManager?.usageTracker.checkBudget(for: openAIProf) {
+                fallbackNote = "\(reason) Fell back to"
+            } else if await trySpeakWithOpenAI(trimmed, settings: settings) {
+                if let openAIProf = providerManager?.profile(id: "openai-api") {
+                    providerManager?.usageTracker.recordTokenUsage(
+                        provider: openAIProf,
+                        modelId: settings.ttsModel ?? "gpt-4o-mini-tts",
+                        inputTokens: max(1, trimmed.count / 4),
+                        outputTokens: max(1, trimmed.count / 2)
+                    )
+                }
                 return "Played via OpenAI Neural Voice (\(voice))."
+            } else {
+                fallbackNote = "OpenAI TTS unavailable/missing key — fell back to"
             }
-            fallbackNote = "OpenAI TTS unavailable/missing key — fell back to"
 
         case .gemini:
             let voice = (settings.ttsVoiceName?.isEmpty == false) ? settings.ttsVoiceName! : "Kore"
-            if await trySpeakWithGemini(trimmed, settings: settings) {
+            if let gemProf = providerManager?.profile(id: "google-gemini"),
+               case .exceeded(let reason, _, _, _) = providerManager?.usageTracker.checkBudget(for: gemProf) {
+                fallbackNote = "\(reason) Fell back to"
+            } else if await trySpeakWithGemini(trimmed, settings: settings) {
+                if let gemProf = providerManager?.profile(id: "google-gemini") {
+                    providerManager?.usageTracker.recordTokenUsage(
+                        provider: gemProf,
+                        modelId: settings.ttsModel ?? "gemini-2.5-flash-preview-tts",
+                        inputTokens: max(1, trimmed.count / 4),
+                        outputTokens: max(1, trimmed.count / 2)
+                    )
+                }
                 return "Played via Google Gemini Neural Voice (\(voice))."
+            } else {
+                fallbackNote = "Gemini TTS unavailable/missing key — fell back to"
             }
-            fallbackNote = "Gemini TTS unavailable/missing key — fell back to"
 
         case .elevenLabs:
             if await trySpeakWithElevenLabs(trimmed, settings: settings) {
@@ -156,10 +180,19 @@ public final class VoiceFeedbackController: NSObject, AVSpeechSynthesizerDelegat
 
         case .providerDefault:
             if let voiceProfile = providerManager?.defaultProfile(for: .voice) {
-                if let playedMessage = await trySpeakWithProvider(voiceProfile, text: trimmed, settings: settings) {
+                if case .exceeded(let reason, _, _, _) = providerManager?.usageTracker.checkBudget(for: voiceProfile) {
+                    fallbackNote = "\(reason) Fell back to"
+                } else if let playedMessage = await trySpeakWithProvider(voiceProfile, text: trimmed, settings: settings) {
+                    providerManager?.usageTracker.recordTokenUsage(
+                        provider: voiceProfile,
+                        modelId: voiceProfile.effectiveModel(for: .voice),
+                        inputTokens: max(1, trimmed.count / 4),
+                        outputTokens: max(1, trimmed.count / 2)
+                    )
                     return playedMessage
+                } else {
+                    fallbackNote = "\(voiceProfile.name) voice failed/not voice-capable — fell back to"
                 }
-                fallbackNote = "\(voiceProfile.name) voice failed/not voice-capable — fell back to"
             } else {
                 fallbackNote = "No active Voice / TTS provider — fell back to"
             }

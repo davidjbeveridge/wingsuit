@@ -573,6 +573,7 @@ public struct ProviderProfile: Codable, Sendable, Equatable, Identifiable {
     public var capabilities: ProviderCapabilities
     public var timeoutMs: Int
     public var enabled: Bool
+    public var usageBudget: ProviderUsageBudget?
     public var isDefaultSystem1: Bool
     public var isDefaultSystem2: Bool
     public var isDefaultVoice: Bool
@@ -599,6 +600,7 @@ public struct ProviderProfile: Codable, Sendable, Equatable, Identifiable {
         case capabilities
         case timeoutMs = "timeout_ms"
         case enabled
+        case usageBudget = "usage_budget"
         case isDefaultSystem1 = "is_default_system1"
         case isDefaultSystem2 = "is_default_system2"
         case isDefaultVoice = "is_default_voice"
@@ -626,6 +628,7 @@ public struct ProviderProfile: Codable, Sendable, Equatable, Identifiable {
         capabilities: ProviderCapabilities = ProviderCapabilities(),
         timeoutMs: Int = 2000,
         enabled: Bool = true,
+        usageBudget: ProviderUsageBudget? = nil,
         isDefaultSystem1: Bool = false,
         isDefaultSystem2: Bool = false,
         isDefaultVoice: Bool = false
@@ -651,6 +654,7 @@ public struct ProviderProfile: Codable, Sendable, Equatable, Identifiable {
         self.capabilities = capabilities
         self.timeoutMs = timeoutMs
         self.enabled = enabled
+        self.usageBudget = usageBudget
         self.isDefaultSystem1 = isDefaultSystem1
         self.isDefaultSystem2 = isDefaultSystem2
         self.isDefaultVoice = isDefaultVoice
@@ -684,6 +688,7 @@ public struct ProviderProfile: Codable, Sendable, Equatable, Identifiable {
         self.capabilities = try c.decodeIfPresent(ProviderCapabilities.self, forKey: .capabilities) ?? ProviderCapabilities()
         self.timeoutMs = try c.decodeIfPresent(Int.self, forKey: .timeoutMs) ?? 2000
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.usageBudget = try c.decodeIfPresent(ProviderUsageBudget.self, forKey: .usageBudget)
         self.isDefaultSystem1 = try c.decodeIfPresent(Bool.self, forKey: .isDefaultSystem1) ?? false
         self.isDefaultSystem2 = try c.decodeIfPresent(Bool.self, forKey: .isDefaultSystem2) ?? false
         self.isDefaultVoice = try c.decodeIfPresent(Bool.self, forKey: .isDefaultVoice) ?? false
@@ -1247,6 +1252,7 @@ public final class ProviderManager: @unchecked Sendable {
 
     public let fileURL: URL
     public let secretStore: SecretStore
+    public let usageTracker: UsageBudgetTracker
     private let urlSession: URLSession
     private let oauthCoordinator: OAuthFlowCoordinator
     private let lock = OSAllocatedUnfairLock(initialState: StoreState())
@@ -1254,10 +1260,14 @@ public final class ProviderManager: @unchecked Sendable {
     public init(
         fileURL: URL = WingsuitConfig.configRootDirectory.appendingPathComponent("providers.json"),
         secretStore: SecretStore = KeychainSecretStore(),
-        urlSession: URLSession = .shared
+        urlSession: URLSession = .shared,
+        usageTracker: UsageBudgetTracker? = nil
     ) {
         self.fileURL = fileURL
         self.secretStore = secretStore
+        self.usageTracker = usageTracker ?? UsageBudgetTracker(
+            fileURL: fileURL.deletingLastPathComponent().appendingPathComponent("usage.json")
+        )
         self.urlSession = urlSession
         self.oauthCoordinator = OAuthFlowCoordinator(urlSession: urlSession)
         loadOrSeed()

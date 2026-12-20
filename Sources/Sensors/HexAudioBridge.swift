@@ -286,6 +286,8 @@ public final class HexAudioBridge: @unchecked Sendable {
         var onSpeechActivity: (@Sendable () -> Void)?
         var liveDuplexActive = false
         var onLiveDuplexPCM16k: (@Sendable (Data) -> Void)?
+        var isPushToTalkMode = false
+        var isPushToTalkPressed = false
     }
 
     public static func shouldSuppressForSpeakerBleed(micLevel: Float, systemPeak: Float, enabled: Bool) -> Bool {
@@ -501,6 +503,62 @@ public final class HexAudioBridge: @unchecked Sendable {
 
     public func isLiveDuplexActive() -> Bool {
         lock.withLock { $0.liveDuplexActive }
+    }
+
+    public func setPushToTalkMode(_ enabled: Bool) {
+        lock.withLock { state in
+            state.isPushToTalkMode = enabled
+            if !enabled {
+                state.isPushToTalkPressed = false
+            } else {
+                state.speechCommitWorkItem?.cancel()
+                state.speechCommitWorkItem = nil
+                state.latestSpeechPartial = ""
+                state.isRecordingHexUtterance = false
+                state.hexUtteranceSamples.removeAll(keepingCapacity: false)
+            }
+        }
+        WingsuitLog.sensors.notice("HexAudioBridge pushToTalkMode=\(enabled, privacy: .public)")
+    }
+
+    public func setPushToTalkPressed(_ pressed: Bool) {
+        enum Action { case none, commitHex([Int16]), commitAppleSpeech }
+        let action = lock.withLock { state -> Action in
+            state.isPushToTalkPressed = pressed
+            guard state.isPushToTalkMode else { return .none }
+            if pressed {
+                state.speechCommitWorkItem?.cancel()
+                state.speechCommitWorkItem = nil
+                state.latestSpeechPartial = ""
+                state.hexUtteranceSamples = state.hexPreRollSamples
+                state.isRecordingHexUtterance = (state.sttEngine == .hexCLI && state.hexBinaryAvailable)
+                state.hexSpeechLastActiveAt = Date()
+                return .none
+            } else {
+                if state.isRecordingHexUtterance {
+                    let captured = state.hexUtteranceSamples
+                    state.hexUtteranceSamples.removeAll(keepingCapacity: false)
+                    state.isRecordingHexUtterance = false
+                    if captured.count >= 1600 {
+                        return .commitHex(captured)
+                    }
+                    return .none
+                }
+                if !state.latestSpeechPartial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return .commitAppleSpeech
+                }
+                return .none
+            }
+        }
+        switch action {
+        case .none: break
+        case .commitHex(let samples):
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.transcribeSamplesWithHex(samples)
+            }
+        case .commitAppleSpeech:
+            commitPendingSpeechTranscript()
+        }
     }
 
     public func setTTSPlaybackActive(_ active: Bool) {
@@ -885,18 +943,19 @@ public final class HexAudioBridge: @unchecked Sendable {
                 bus.publish(.systemAudioSuppressionChanged(bleedTransition))
             }
 
-            let (duplexActive, duplexHandler, listeningNow) = bridgeLock.withLock {
-                ($0.liveDuplexActive, $0.onLiveDuplexPCM16k, $0.isListeningEnabled)
+            let (duplexActive, duplexHandler, listeningNow, pttMode, pttPressed) = bridgeLock.withLock {
+                ($0.liveDuplexActive, $0.onLiveDuplexPCM16k, $0.isListeningEnabled, $0.isPushToTalkMode, $0.isPushToTalkPressed)
             }
+            let pttAllowsAudio = !pttMode || pttPressed
 
-            if duplexActive && !suppressForBleed && listeningNow {
+            if duplexActive && !suppressForBleed && listeningNow && pttAllowsAudio {
                 let pcm16k = Self.downsampleBufferToPCM16kData(buffer)
                 if !pcm16k.isEmpty {
                     duplexHandler?(pcm16k)
                 }
             }
 
-            if !ttsActive && !suppressForBleed && !duplexActive {
+            if !ttsActive && !suppressForBleed && !duplexActive && pttAllowsAudio {
                 let isHexVADMode = bridgeLock.withLock { state -> Bool in
                     state.sttEngine == .hexCLI && state.hexBinaryAvailable
                 }
@@ -916,6 +975,23 @@ public final class HexAudioBridge: @unchecked Sendable {
                     state.hexPreRollSamples.append(contentsOf: hexSamples)
                     if state.hexPreRollSamples.count > 6400 {
                         state.hexPreRollSamples.removeFirst(state.hexPreRollSamples.count - 6400)
+                    }
+
+                    if pttMode && pttPressed {
+                        if !state.isRecordingHexUtterance {
+                            state.isRecordingHexUtterance = true
+                            state.hexUtteranceSamples = state.hexPreRollSamples
+                        } else {
+                            state.hexUtteranceSamples.append(contentsOf: hexSamples)
+                        }
+                        state.hexSpeechLastActiveAt = nowForBleed
+                        if state.hexUtteranceSamples.count >= 240_000 {
+                            let captured = state.hexUtteranceSamples
+                            state.hexUtteranceSamples.removeAll(keepingCapacity: false)
+                            state.isRecordingHexUtterance = false
+                            return captured
+                        }
+                        return nil
                     }
 
                     if isActiveSpeech {

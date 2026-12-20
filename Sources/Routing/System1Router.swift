@@ -329,6 +329,12 @@ public final class System1Router: @unchecked Sendable {
             resolvedProfile = providerManager?.defaultProfile(for: .system1)
         }
 
+        if let resolvedProfile,
+           case .exceeded(let reason, _, _, _) = providerManager?.usageTracker.checkBudget(for: resolvedProfile) {
+            WingsuitLog.routing.notice("System 1 skipped due to budget limit: \(reason, privacy: .public)")
+            return .escalate(reason: "budget_exceeded")
+        }
+
         // Apple on-device SystemLanguageModel is never used for UI clicking due to guardrails/4K ceiling.
         if resolvedProfile?.wireProtocol == .appleFoundationModels {
             if let fuzzy = fuzzyMatchNode(utterance: utterance, semanticMap: semanticMap), fuzzy.score >= 0.85 {
@@ -463,6 +469,14 @@ public final class System1Router: @unchecked Sendable {
             let completion = try JSONDecoder().decode(ChatCompletionResponse.self, from: responseData)
             guard let rawContent = completion.choices.first?.message.content else {
                 return .escalate(reason: "empty_system1_response")
+            }
+            if let resolvedProfile {
+                providerManager?.usageTracker.recordTokenUsage(
+                    provider: resolvedProfile,
+                    modelId: modelName,
+                    inputTokens: max(1, (systemPrompt.count + userPrompt.count) / 4),
+                    outputTokens: max(1, rawContent.count / 4)
+                )
             }
             WingsuitLog.routing.notice("System 1 (\(modelName, privacy: .public)) -> \(rawContent, privacy: .public)")
             return parseModelDecision(rawContent, semanticMap: semanticMap, isSpeculative: isSpeculative)

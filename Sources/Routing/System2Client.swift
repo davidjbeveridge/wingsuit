@@ -148,6 +148,22 @@ public final class System2Client: @unchecked Sendable {
         }
 
         if let profile = resolvedProfile {
+            if profile.wireProtocol != .appleFoundationModels,
+               case .exceeded(let reason, let action, _, _) = providerManager?.usageTracker.checkBudget(for: profile) {
+                if action == .fallbackToLocal {
+                    if let card = await appleIntelligence.generateCardResponse(prompt: payload.utterance, title: "Local Fallback (Budget)") {
+                        return System2Response(cards: [card], message: card.bullets.first)
+                    }
+                }
+                let card = CoachCard(
+                    title: "Provider Budget Reached",
+                    bullets: [reason],
+                    accentHex: "#F59E0B",
+                    ttlSeconds: 4.5
+                )
+                return System2Response(cards: [card], message: reason)
+            }
+
             switch profile.wireProtocol {
             case .appleFoundationModels:
                 if payload.reason == "hud_answer" {
@@ -263,6 +279,26 @@ public final class System2Client: @unchecked Sendable {
         """
 
         if let profile = providerManager?.defaultProfile(for: .system2) {
+            if profile.wireProtocol != .appleFoundationModels,
+               case .exceeded(let reason, let action, _, _) = providerManager?.usageTracker.checkBudget(for: profile) {
+                if action == .fallbackToLocal {
+                    if let card = await appleIntelligence.generateCardResponse(prompt: userText, title: "Wingsuit Local") {
+                        return CoachCard(
+                            title: card.title,
+                            bullets: card.bullets,
+                            accentHex: card.accentHex,
+                            ttlSeconds: card.ttlSeconds
+                        )
+                    }
+                }
+                return CoachCard(
+                    title: "Provider Budget Reached",
+                    bullets: [reason],
+                    accentHex: "#F59E0B",
+                    ttlSeconds: 4.5
+                )
+            }
+
             do {
                 switch profile.wireProtocol {
                 case .openaiChat, .geminiLiveInteractions:
@@ -270,6 +306,12 @@ public final class System2Client: @unchecked Sendable {
                         systemPrompt: sysPrompt,
                         userText: userText,
                         profile: profile
+                    )
+                    providerManager?.usageTracker.recordTokenUsage(
+                        provider: profile,
+                        modelId: profile.effectiveModel(for: .system2),
+                        inputTokens: max(1, (sysPrompt.count + userText.count) / 4),
+                        outputTokens: max(1, text.count / 4)
                     )
                     if let card = Self.makeAnswerCard(title: profile.name, text: text) {
                         return card
@@ -279,6 +321,12 @@ public final class System2Client: @unchecked Sendable {
                         systemPrompt: sysPrompt,
                         userText: userText,
                         profile: profile
+                    )
+                    providerManager?.usageTracker.recordTokenUsage(
+                        provider: profile,
+                        modelId: profile.effectiveModel(for: .system2),
+                        inputTokens: max(1, (sysPrompt.count + userText.count) / 4),
+                        outputTokens: max(1, text.count / 4)
                     )
                     if let card = Self.makeAnswerCard(title: profile.name, text: text) {
                         return card

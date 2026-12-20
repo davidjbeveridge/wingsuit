@@ -320,6 +320,47 @@ public struct GeneralVoiceSettingsView: View {
                         Toggle("Enable Microphone Listening Automatically on Launch (Toggle: ⌘⇧L)", isOn: $viewModel.settings.listeningEnabledByDefault)
                             .onChange(of: viewModel.settings.listeningEnabledByDefault) { _, _ in viewModel.save() }
 
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Voice Input Trigger")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 12) {
+                                Picker("Voice Input Trigger", selection: $viewModel.settings.voiceActivationMode) {
+                                    ForEach(VoiceActivationMode.allCases) { opt in
+                                        Text(opt.displayName).tag(opt)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(maxWidth: 260)
+                                .onChange(of: viewModel.settings.voiceActivationMode) { _, _ in viewModel.save() }
+
+                                if viewModel.settings.voiceActivationMode == .pushToTalk {
+                                    Picker("Push-to-Talk Key", selection: $viewModel.settings.pushToTalkKey) {
+                                        ForEach(PushToTalkKeyChoice.allCases) { key in
+                                            Text(key.displayName).tag(key)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(maxWidth: 210)
+                                    .onChange(of: viewModel.settings.pushToTalkKey) { _, _ in viewModel.save() }
+                                }
+                            }
+                            Text(viewModel.settings.voiceActivationMode.subtitle)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+
+                            if viewModel.settings.voiceActivationMode == .pushToTalk {
+                                Stepper(
+                                    "Live Duplex Idle Auto-Sleep (saves spend): \(viewModel.settings.liveDuplexIdleSleepSec)s",
+                                    value: $viewModel.settings.liveDuplexIdleSleepSec,
+                                    in: 10...300,
+                                    step: 5
+                                )
+                                .font(.system(size: 11.5))
+                                .onChange(of: viewModel.settings.liveDuplexIdleSleepSec) { _, _ in viewModel.save() }
+                            }
+                        }
+
                         Toggle("Shield Microphone from Computer Audio (YouTube / Media Bleed Cancellation)", isOn: $viewModel.settings.suppressMicDuringSystemAudio)
                             .onChange(of: viewModel.settings.suppressMicDuringSystemAudio) { _, _ in viewModel.save() }
 
@@ -376,6 +417,7 @@ public struct GeneralVoiceSettingsView: View {
                         shortcutRow("⌘ ⇧ D", "Toggle Full-Duplex Live Mode ON / OFF")
                         shortcutRow("⌘ ⇧ L", "Toggle Microphone Listening ON / OFF")
                         shortcutRow("⌘ ⇧ V", "Cycle Feedback Mode (Silent / Speak / Live)")
+                        shortcutRow(viewModel.settings.pushToTalkKey.shortKeycap, "Push-to-Talk (when Push-to-Talk trigger enabled)")
                         shortcutRow("Esc × 2", "Hard Abort & Clear Spatial Overlays")
                         shortcutRow("2-Finger Swipe", "Snap Pill to 8 Edge / Corner Positions")
                     }

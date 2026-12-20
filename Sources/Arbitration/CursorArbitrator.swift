@@ -50,6 +50,9 @@ public final class CursorArbitrator: @unchecked Sendable {
         var resumeWorkItem: DispatchWorkItem?
         var eventTap: CFMachPort?
         var runLoopSource: CFRunLoopSource?
+        var voiceActivationMode: VoiceActivationMode = .alwaysOn
+        var pushToTalkKey: PushToTalkKeyChoice = .rightOption
+        var isPTTPressed: Bool = false
     }
 
     private let eventBus: EventBus
@@ -69,6 +72,48 @@ public final class CursorArbitrator: @unchecked Sendable {
     public func configure(sharedCursor: SharedCursorConfig) {
         lock.withLock { state in
             state.config = sharedCursor
+        }
+    }
+
+    public func configurePushToTalk(mode: VoiceActivationMode, key: PushToTalkKeyChoice) {
+        let shouldRelease = lock.withLock { state -> Bool in
+            state.voiceActivationMode = mode
+            state.pushToTalkKey = key
+            if mode != .pushToTalk && state.isPTTPressed {
+                state.isPTTPressed = false
+                return true
+            }
+            return false
+        }
+        if shouldRelease {
+            publish(async: true) { $0.publish(.pushToTalkStateChanged(false)) }
+        }
+    }
+
+    /// Evaluates whether the selected Push-to-Talk modifier is currently held from a HID `.flagsChanged` event.
+    public static func isPushToTalkModifierActive(
+        key: PushToTalkKeyChoice,
+        keyCode: Int,
+        flags: CGEventFlags,
+        isCurrentlyPressed: Bool
+    ) -> Bool {
+        switch key {
+        case .rightOption:
+            // kVK_RightOption == 61 (0x3D)
+            if keyCode == kVK_RightOption {
+                return flags.contains(.maskAlternate)
+            }
+            return isCurrentlyPressed && flags.contains(.maskAlternate)
+        case .rightCommand:
+            // kVK_RightCommand == 54 (0x36)
+            if keyCode == kVK_RightCommand {
+                return flags.contains(.maskCommand)
+            }
+            return isCurrentlyPressed && flags.contains(.maskCommand)
+        case .fnGlobe:
+            return flags.contains(.maskSecondaryFn)
+        case .controlOption:
+            return flags.contains(.maskControl) && flags.contains(.maskAlternate)
         }
     }
 
@@ -290,7 +335,9 @@ public final class CursorArbitrator: @unchecked Sendable {
             (1 << CGEventType.leftMouseDown.rawValue) |
             (1 << CGEventType.rightMouseDown.rawValue) |
             (1 << CGEventType.scrollWheel.rawValue) |
-            (1 << CGEventType.keyDown.rawValue)
+            (1 << CGEventType.keyDown.rawValue) |
+            (1 << CGEventType.keyUp.rawValue) |
+            (1 << CGEventType.flagsChanged.rawValue)
 
         let userInfo = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
@@ -351,6 +398,32 @@ public final class CursorArbitrator: @unchecked Sendable {
 
         let userData = event.getIntegerValueField(.eventSourceUserData)
         if userData == Self.syntheticEventTag {
+            return
+        }
+
+        if type == .flagsChanged {
+            let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
+            let flags = event.flags
+            let transition: Bool? = lock.withLock { state in
+                guard state.voiceActivationMode == .pushToTalk else { return nil }
+                let next = Self.isPushToTalkModifierActive(
+                    key: state.pushToTalkKey,
+                    keyCode: keyCode,
+                    flags: flags,
+                    isCurrentlyPressed: state.isPTTPressed
+                )
+                guard next != state.isPTTPressed else { return nil }
+                state.isPTTPressed = next
+                return next
+            }
+            if let transition {
+                publish(async: true) { $0.publish(.pushToTalkStateChanged(transition)) }
+                WingsuitLog.arbitration.debug("Push-to-Talk state changed: \(transition, privacy: .public)")
+            }
+            return
+        }
+
+        if type == .keyUp {
             return
         }
 
