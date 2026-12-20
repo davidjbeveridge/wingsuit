@@ -1501,6 +1501,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         await voiceFeedback.speakIfEnabled("Done button highlighted. Wingsuit setup test passed.", force: true)
                     }
                 },
+                onSettingsSaved: { [weak self] saved in
+                    guard let self else { return }
+                    self.hexAudioBridge.setSystemAudioSuppressionEnabled(saved.suppressMicDuringSystemAudio)
+                    self.hexAudioBridge.setSTTEngine(saved.sttEngine)
+                    self.orchestrator.reloadKernelSettings(saved)
+                },
                 onCompleted: { [weak self] in
                     self?.floatingPillPanel?.orderFrontRegardless()
                 }
