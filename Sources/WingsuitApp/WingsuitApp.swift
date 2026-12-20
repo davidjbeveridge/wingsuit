@@ -56,6 +56,7 @@ final class WingsuitOrchestrator: @unchecked Sendable {
     private let system2Client: System2Client
     private let engineRegistry: EngineRegistry
     private let kernelRuntime: KernelRuntime
+    private let liveDuplexOrchestrator: LiveDuplexOrchestrator
 
     private struct State: Sendable {
         var orchestratorTask: Task<Void, Never>?
@@ -87,7 +88,8 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         system1Router: System1Router,
         system2Client: System2Client,
         engineRegistry: EngineRegistry,
-        kernelRuntime: KernelRuntime
+        kernelRuntime: KernelRuntime,
+        liveDuplexOrchestrator: LiveDuplexOrchestrator
     ) {
         self.eventBus = eventBus
         self.stateStore = stateStore
@@ -109,6 +111,7 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         self.system2Client = system2Client
         self.engineRegistry = engineRegistry
         self.kernelRuntime = kernelRuntime
+        self.liveDuplexOrchestrator = liveDuplexOrchestrator
     }
 
     func reloadKernelSettings(_ settings: WingsuitSettings) {
@@ -320,6 +323,9 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             let next = !hexAudioBridge.isListeningEnabled()
             hexAudioBridge.setListeningEnabled(next)
 
+        case .toggleLiveDuplexRequested:
+            await toggleLiveDuplex()
+
         case .cycleFeedbackModeRequested:
             let next = voiceFeedback.cycleFeedbackMode()
             if next != .silentHUD {
@@ -331,6 +337,7 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             hexAudioBridge.resetFSM()
             arbitrator.clearAbortFlag()
             voiceFeedback.stopSpeaking()
+            liveDuplexOrchestrator.handleUserBargeIn()
 
         case .resumeFromOverrideRequested:
             hexAudioBridge.setUserOverride(false, reason: "pill_click")
@@ -339,6 +346,10 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             if active {
                 system1Router.cancelSpeculativeWork()
                 voiceFeedback.stopSpeaking()
+                if liveDuplexOrchestrator.isActive() {
+                    hexAudioBridge.setLiveDuplexActive(false)
+                    liveDuplexOrchestrator.stop()
+                }
                 eventBus.publish(.hudClear)
                 eventBus.publish(.coachCardPush(CoachCard(
                     title: "User Override Active",
@@ -361,6 +372,34 @@ final class WingsuitOrchestrator: @unchecked Sendable {
 
         default:
             break
+        }
+    }
+
+    private func toggleLiveDuplex() async {
+        if liveDuplexOrchestrator.isActive() {
+            hexAudioBridge.setLiveDuplexActive(false)
+            liveDuplexOrchestrator.stop()
+            return
+        }
+        let mode = modeManager.activeMode() ?? ModeManifest(
+            id: "auto",
+            name: "Auto",
+            description: "Always-on Live Duplex",
+            icon: "paperplane.fill",
+            accentColor: "#06B6D4",
+            trigger: TriggerConfig(type: .hybridVadOrDelimiter),
+            sensors: SensorsConfig(),
+            arbitration: ArbitrationConfig(),
+            hud: HUDConfig(visibleInScreenshare: true, pillStyle: "expanded_hybrid", renderTargets: ["floating_pill"]),
+            routing: RoutingConfig(),
+            tools: ["ui.click", "ui.double_click", "ui.type_text", "ui.key_chord", "ui.scroll", "app.focus", "app.launch"]
+        )
+        let profile = WorkspaceProfile.preset(for: settingsStore.current().workspaceProfile)
+        hexAudioBridge.setListeningEnabled(true)
+        hexAudioBridge.setLiveDuplexActive(true)
+        let started = await liveDuplexOrchestrator.start(mode: mode, profile: profile)
+        if !started {
+            hexAudioBridge.setLiveDuplexActive(false)
         }
     }
 
@@ -1141,7 +1180,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         arbitrator: arbitrator,
         semanticMapEngine: semanticMapEngine,
         actionExecutor: actionExecutor,
-        system2Client: system2Client
+        system2Client: system2Client,
+        mcpClientManager: mcpClientManager
+    )
+    private lazy var streamingPCMPlayer = StreamingPCMPlayer()
+    private lazy var liveDuplexOrchestrator = LiveDuplexOrchestrator(
+        providerManager: providerManager,
+        screenDriver: liveKernelScreen,
+        inputDriver: liveKernelInput,
+        hudSink: liveKernelHUD,
+        pcmPlayer: streamingPCMPlayer,
+        eventBus: eventBus
     )
     private lazy var liveKernelHUD = LiveKernelHUDSink(
         eventBus: eventBus,
@@ -1179,7 +1228,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         system1Router: system1Router,
         system2Client: system2Client,
         engineRegistry: engineRegistry,
-        kernelRuntime: kernelRuntime
+        kernelRuntime: kernelRuntime,
+        liveDuplexOrchestrator: liveDuplexOrchestrator
     )
 
     private var statusBarController: StatusBarController?
@@ -1205,11 +1255,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         screenStream.setOnSystemAudioLevel { [hexAudioBridge] level in
             hexAudioBridge.updateSystemAudioLevel(level)
         }
-        hexAudioBridge.setOnSpeechActivity { [voiceFeedback] in
+        hexAudioBridge.setOnSpeechActivity { [voiceFeedback, liveDuplexOrchestrator] in
             voiceFeedback.stopSpeaking()
+            if liveDuplexOrchestrator.isActive() {
+                liveDuplexOrchestrator.handleUserBargeIn()
+            }
         }
-        voiceFeedback.setOnSpeakingStateChanged { [hexAudioBridge] speaking in
+        hexAudioBridge.setOnLiveDuplexPCM16k { [liveDuplexOrchestrator] pcm16k in
+            liveDuplexOrchestrator.ingestMicPCM16k(pcm16k)
+        }
+        streamingPCMPlayer.setOnPlaybackStateChanged { [hexAudioBridge] speaking in
             hexAudioBridge.setTTSPlaybackActive(speaking)
+        }
+        liveDuplexOrchestrator.setOnAutoDisable { [hexAudioBridge] in
+            hexAudioBridge.setLiveDuplexActive(false)
+        }
+        voiceFeedback.setOnSpeakingStateChanged { [hexAudioBridge, streamingPCMPlayer] speaking in
+            hexAudioBridge.setTTSPlaybackActive(speaking || streamingPCMPlayer.isPlaying())
         }
         voiceFeedback.setFeedbackMode(launchSettings.defaultFeedbackMode, persist: false)
         let initialAppNames = DesktopContext.capture().runningApps.map(\.name)
@@ -1222,6 +1284,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onToggleListening: { [weak self] in
                 guard let self else { return }
                 self.hexAudioBridge.setListeningEnabled(!self.hexAudioBridge.isListeningEnabled())
+            },
+            onToggleLiveDuplex: { [weak self] in
+                self?.eventBus.publish(.toggleLiveDuplexRequested)
             },
             onCycleFeedbackMode: { [weak self] in
                 guard let self else { return }
@@ -1253,6 +1318,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onToggleListening: { [weak self] in
                 guard let self else { return }
                 self.hexAudioBridge.setListeningEnabled(!self.hexAudioBridge.isListeningEnabled())
+            },
+            onToggleLiveDuplex: { [weak self] in
+                self?.eventBus.publish(.toggleLiveDuplexRequested)
             },
             onSelectFeedbackMode: { [weak self] mode in
                 self?.voiceFeedback.setFeedbackMode(mode, persist: true)
@@ -1300,6 +1368,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         WingsuitLog.app.info("Wingsuit terminating")
         watchdog.stop()
         orchestrator.stop()
+        liveDuplexOrchestrator.stop()
         eventObserverTask?.cancel()
         if let localKeyMonitor {
             NSEvent.removeMonitor(localKeyMonitor)
@@ -1461,6 +1530,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if event.keyCode == UInt16(kVK_Space) && flags == [.control] {
                 self.eventBus.publish(.togglePillRequested)
+                return nil
+            }
+            if event.keyCode == UInt16(kVK_ANSI_D) && flags == [.command, .shift] {
+                self.eventBus.publish(.toggleLiveDuplexRequested)
                 return nil
             }
             if event.keyCode == UInt16(kVK_ANSI_D) && flags == [.command] {

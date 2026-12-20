@@ -14,6 +14,7 @@ public final class FloatingPillModel: ObservableObject {
     @Published public var isInputFocused: Bool = false
     @Published public var isCompact: Bool = false
     @Published public var isListening: Bool = true
+    @Published public var isLiveDuplexActive: Bool = false
     @Published public var isUserOverrideActive: Bool = false
     @Published public var delimiterPhase: DelimiterPhase = .idle
     @Published public var isSystemAudioSuppressed: Bool = false
@@ -141,6 +142,7 @@ public struct FloatingPillView: View {
     public let onCancelInput: () -> Void
     public let onRequestInputFocus: () -> Void
     public let onToggleListening: () -> Void
+    public let onToggleLiveDuplex: () -> Void
     public let onCycleFeedbackMode: () -> Void
     public let onToggleOrientation: () -> Void
     public let onResumeOverride: () -> Void
@@ -312,7 +314,49 @@ public struct FloatingPillView: View {
                 Spacer(minLength: 4)
             }
 
+            // Live Full-Duplex Toggle
+            Button(action: onToggleLiveDuplex) {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(model.isLiveDuplexActive ? Color(red: 0.02, green: 0.71, blue: 0.83) : Color.gray.opacity(0.6))
+                        .frame(width: 6, height: 6)
+                    Text("LIVE")
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .tracking(0.4)
+                        .foregroundStyle(
+                            model.isLiveDuplexActive
+                                ? Color(red: 0.02, green: 0.71, blue: 0.83)
+                                : Color(wingsuitRGBA: tokens.colors.text.secondary, fallback: .gray)
+                        )
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(
+                    (model.isLiveDuplexActive ? Color(red: 0.02, green: 0.71, blue: 0.83).opacity(0.18) : Color.white.opacity(0.06)),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().strokeBorder(
+                        model.isLiveDuplexActive ? Color(red: 0.02, green: 0.71, blue: 0.83).opacity(0.55) : Color.clear,
+                        lineWidth: 0.8
+                    )
+                )
+                .fixedSize()
+            }
+            .buttonStyle(.plain)
+            .help(model.isLiveDuplexActive ? "Full-Duplex Live ON — Click to Stop (⌘⇧D)" : "Full-Duplex Live OFF — Click to Start (⌘⇧D)")
+
             // Feedback / Talk-Back Mode Toggle
+            Button(action: onToggleLiveDuplex) {
+                Image(systemName: model.isLiveDuplexActive ? "waveform.circle.fill" : "waveform.circle")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(model.isLiveDuplexActive ? Color(red: 0.02, green: 0.71, blue: 0.83) : .gray)
+                    .frame(width: 30, height: 30)
+                    .background((model.isLiveDuplexActive ? Color(red: 0.02, green: 0.71, blue: 0.83) : Color.gray).opacity(0.15), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help(model.isLiveDuplexActive ? "Full-Duplex Live ON (⌘⇧D)" : "Full-Duplex Live OFF (⌘⇧D)")
+
             Button(action: onCycleFeedbackMode) {
                 Image(systemName: model.feedbackMode.symbolName)
                     .font(.system(size: 11, weight: .medium))
@@ -433,6 +477,16 @@ public struct FloatingPillView: View {
             .buttonStyle(.plain)
             .help("Type Command (⌘D)")
 
+            Button(action: onToggleLiveDuplex) {
+                Image(systemName: model.isLiveDuplexActive ? "waveform.circle.fill" : "waveform.circle")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(model.isLiveDuplexActive ? Color(red: 0.02, green: 0.71, blue: 0.83) : .gray)
+                    .frame(width: 30, height: 30)
+                    .background((model.isLiveDuplexActive ? Color(red: 0.02, green: 0.71, blue: 0.83) : Color.gray).opacity(0.15), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help(model.isLiveDuplexActive ? "Full-Duplex Live ON (⌘⇧D)" : "Full-Duplex Live OFF (⌘⇧D)")
+
             Button(action: onCycleFeedbackMode) {
                 Image(systemName: model.feedbackMode.symbolName)
                     .font(.system(size: 11, weight: .medium))
@@ -535,6 +589,7 @@ public final class FloatingPillPanel: NSPanel {
     private let eventBus: EventBus
     private let modeManager: ModeManager
     private let onToggleListening: @MainActor () -> Void
+    private let onToggleLiveDuplex: @MainActor () -> Void
     private let onCycleFeedbackMode: @MainActor () -> Void
     private let onOpenSettings: @MainActor () -> Void
     private var eventTask: Task<Void, Never>?
@@ -558,6 +613,7 @@ public final class FloatingPillPanel: NSPanel {
         modeManager: ModeManager,
         tokens: DesignTokens = .load(),
         onToggleListening: @escaping @MainActor () -> Void = {},
+        onToggleLiveDuplex: @escaping @MainActor () -> Void = {},
         onCycleFeedbackMode: @escaping @MainActor () -> Void = {},
         onOpenSettings: @escaping @MainActor () -> Void = {}
     ) {
@@ -565,6 +621,7 @@ public final class FloatingPillPanel: NSPanel {
         self.eventBus = eventBus
         self.modeManager = modeManager
         self.onToggleListening = onToggleListening
+        self.onToggleLiveDuplex = onToggleLiveDuplex
         self.onCycleFeedbackMode = onCycleFeedbackMode
         self.onOpenSettings = onOpenSettings
 
@@ -610,6 +667,7 @@ public final class FloatingPillPanel: NSPanel {
                 self?.focusHybridInput()
             },
             onToggleListening: onToggleListening,
+            onToggleLiveDuplex: onToggleLiveDuplex,
             onCycleFeedbackMode: onCycleFeedbackMode,
             onToggleOrientation: { [weak self] in
                 self?.toggleOrientation()
@@ -865,6 +923,8 @@ public final class FloatingPillPanel: NSPanel {
                     self.model.predictivePreview = nil
                 case .listeningToggled(let listening):
                     self.model.isListening = listening
+                case .liveDuplexToggled(let active):
+                    self.model.isLiveDuplexActive = active
                 case .userOverrideChanged(let active):
                     self.model.isUserOverrideActive = active
                 case .delimiterStateChanged(let phase):

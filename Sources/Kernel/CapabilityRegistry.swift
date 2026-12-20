@@ -71,6 +71,13 @@ public final class CapabilityRegistry: @unchecked Sendable {
                     title: "Tile Active Window",
                     summary: "Arranges active window left, right, fullscreen, or center.",
                     leverageRank: 2
+                ),
+                CapabilityDescriptor(
+                    id: "delegate_to_system2",
+                    kind: .osNative,
+                    title: "Delegate Complex Task to System 2",
+                    summary: "Escalates multi-step reasoning, long-horizon coding, or synthesis to the System 2 deep planner.",
+                    leverageRank: 4
                 )
             ])
         }

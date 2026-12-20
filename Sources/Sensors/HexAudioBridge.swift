@@ -284,6 +284,8 @@ public final class HexAudioBridge: @unchecked Sendable {
         var speechCommitWorkItem: DispatchWorkItem?
         var didRequestSpeechAuth = false
         var onSpeechActivity: (@Sendable () -> Void)?
+        var liveDuplexActive = false
+        var onLiveDuplexPCM16k: (@Sendable (Data) -> Void)?
     }
 
     public static func shouldSuppressForSpeakerBleed(micLevel: Float, systemPeak: Float, enabled: Bool) -> Bool {
@@ -472,6 +474,33 @@ public final class HexAudioBridge: @unchecked Sendable {
 
     public func setOnSpeechActivity(_ handler: (@Sendable () -> Void)?) {
         lock.withLock { $0.onSpeechActivity = handler }
+    }
+
+    public func setOnLiveDuplexPCM16k(_ handler: (@Sendable (Data) -> Void)?) {
+        lock.withLock { $0.onLiveDuplexPCM16k = handler }
+    }
+
+    public func setLiveDuplexActive(_ active: Bool) {
+        let changed = lock.withLock { state -> Bool in
+            let prev = state.liveDuplexActive
+            state.liveDuplexActive = active
+            if active {
+                state.speechCommitWorkItem?.cancel()
+                state.speechCommitWorkItem = nil
+                state.latestSpeechPartial = ""
+                state.isRecordingHexUtterance = false
+                state.hexUtteranceSamples.removeAll(keepingCapacity: false)
+                state.hexPreRollSamples.removeAll(keepingCapacity: false)
+            }
+            return prev != active
+        }
+        if changed {
+            WingsuitLog.sensors.notice("HexAudioBridge liveDuplexActive=\(active, privacy: .public)")
+        }
+    }
+
+    public func isLiveDuplexActive() -> Bool {
+        lock.withLock { $0.liveDuplexActive }
     }
 
     public func setTTSPlaybackActive(_ active: Bool) {
@@ -856,7 +885,18 @@ public final class HexAudioBridge: @unchecked Sendable {
                 bus.publish(.systemAudioSuppressionChanged(bleedTransition))
             }
 
-            if !ttsActive && !suppressForBleed {
+            let (duplexActive, duplexHandler, listeningNow) = bridgeLock.withLock {
+                ($0.liveDuplexActive, $0.onLiveDuplexPCM16k, $0.isListeningEnabled)
+            }
+
+            if duplexActive && !suppressForBleed && listeningNow {
+                let pcm16k = Self.downsampleBufferToPCM16kData(buffer)
+                if !pcm16k.isEmpty {
+                    duplexHandler?(pcm16k)
+                }
+            }
+
+            if !ttsActive && !suppressForBleed && !duplexActive {
                 let isHexVADMode = bridgeLock.withLock { state -> Bool in
                     state.sttEngine == .hexCLI && state.hexBinaryAvailable
                 }
@@ -1307,12 +1347,43 @@ public final class HexAudioBridge: @unchecked Sendable {
         return text
     }
 
+    /// Resamples mono Float32 PCM at `sourceSampleRate` into 16 kHz signed little-endian Int16 PCM `Data`.
+    public static func downsampleFloatToPCM16k(samples: [Float], sourceSampleRate: Double) -> Data {
+        guard !samples.isEmpty, sourceSampleRate > 0 else { return Data() }
+        return samples.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return Data() }
+            let pcm = downsampleFloatPointerTo16kMonoInt16(base, count: buf.count, sampleRate: sourceSampleRate)
+            var out = Data(capacity: pcm.count * 2)
+            for s in pcm {
+                out.appendUInt16LE(UInt16(bitPattern: s))
+            }
+            return out
+        }
+    }
+
+    private static func downsampleBufferToPCM16kData(_ buffer: AVAudioPCMBuffer) -> Data {
+        let pcm = downsampleTo16kMonoPCM16(buffer)
+        guard !pcm.isEmpty else { return Data() }
+        var out = Data(capacity: pcm.count * 2)
+        for s in pcm {
+            out.appendUInt16LE(UInt16(bitPattern: s))
+        }
+        return out
+    }
+
     private static func downsampleTo16kMonoPCM16(_ buffer: AVAudioPCMBuffer) -> [Int16] {
         guard let floatData = buffer.floatChannelData?[0] else { return [] }
         let inputCount = Int(buffer.frameLength)
-        guard inputCount > 0 else { return [] }
         let inputRate = buffer.format.sampleRate
-        guard inputRate > 0 else { return [] }
+        return downsampleFloatPointerTo16kMonoInt16(floatData, count: inputCount, sampleRate: inputRate)
+    }
+
+    private static func downsampleFloatPointerTo16kMonoInt16(
+        _ floatData: UnsafePointer<Float>,
+        count inputCount: Int,
+        sampleRate inputRate: Double
+    ) -> [Int16] {
+        guard inputCount > 0, inputRate > 0 else { return [] }
 
         if abs(inputRate - 16_000.0) < 1.0 {
             var out = [Int16]()

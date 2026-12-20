@@ -72,7 +72,7 @@ public enum PillPlacement: Codable, Sendable, Equatable {
 
 /// Pure geometry and two-finger swipe fling math for Wingsuit's floating pill.
 public enum PillPositionEngine {
-    public static let verticalRailSize = CGSize(width: 48, height: 288)
+    public static let verticalRailSize = CGSize(width: 48, height: 330)
 
     /// Returns `.vertical` whenever a frame sits strictly closer to the left or right edge than top or bottom edge.
     public static func autoOrientation(for frame: CGRect, in visibleFrame: CGRect) -> PillOrientation {

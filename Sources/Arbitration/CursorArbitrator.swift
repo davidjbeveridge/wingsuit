@@ -364,8 +364,14 @@ public final class CursorArbitrator: @unchecked Sendable {
                 return
             }
 
+            // Global Cmd+Shift+D toggles Full-Duplex Live Mode.
+            if keyCode == kVK_ANSI_D && flags.contains([.maskCommand, .maskShift]) && !flags.contains(.maskControl) {
+                publish(async: true) { $0.publish(.toggleLiveDuplexRequested) }
+                return
+            }
+
             // Global Cmd+D focuses inline hybrid text input in the floating pill.
-            if keyCode == kVK_ANSI_D && flags.contains(.maskCommand) && !flags.contains(.maskControl) {
+            if keyCode == kVK_ANSI_D && flags.contains(.maskCommand) && !flags.contains(.maskShift) && !flags.contains(.maskControl) {
                 publish(async: true) { $0.publish(.toggleInputFocusRequested) }
                 return
             }

@@ -55,7 +55,7 @@ let package = Package(
         ),
         .target(
             name: "WingsuitEngines",
-            dependencies: ["WingsuitCore", "WingsuitKernel", "WingsuitRouting"],
+            dependencies: ["WingsuitCore", "WingsuitKernel", "WingsuitRouting", "WingsuitActuators"],
             path: "Sources/Engines"
         ),
         .target(

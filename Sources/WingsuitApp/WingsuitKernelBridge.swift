@@ -98,6 +98,7 @@ final class LiveKernelInputDriver: KernelInputDriver, @unchecked Sendable {
     private let semanticMapEngine: SemanticMapEngine
     private let actionExecutor: ActionExecutor
     private let system2Client: System2Client
+    private let mcpClientManager: MCPClientManager
     private let calendarBridge: CalendarBridge
 
     init(
@@ -105,12 +106,14 @@ final class LiveKernelInputDriver: KernelInputDriver, @unchecked Sendable {
         semanticMapEngine: SemanticMapEngine,
         actionExecutor: ActionExecutor,
         system2Client: System2Client,
+        mcpClientManager: MCPClientManager,
         calendarBridge: CalendarBridge = CalendarBridge()
     ) {
         self.arbitrator = arbitrator
         self.semanticMapEngine = semanticMapEngine
         self.actionExecutor = actionExecutor
         self.system2Client = system2Client
+        self.mcpClientManager = mcpClientManager
         self.calendarBridge = calendarBridge
     }
 
@@ -159,6 +162,27 @@ final class LiveKernelInputDriver: KernelInputDriver, @unchecked Sendable {
 
     func nextCalendarEvent() async -> CalendarEventSnapshot? {
         await calendarBridge.nextUpcomingEvent()
+    }
+
+    func invokeMCPTool(fullName: String, arguments: [String: JSONValue]) async -> (ok: Bool, output: String) {
+        await mcpClientManager.invokeTool(fullName: fullName, arguments: arguments)
+    }
+
+    func delegateToSystem2(task: String, context: String?) async -> HUDResponse {
+        if let card = await system2Client.answerQuery(prompt: task, screenContext: context) {
+            return HUDResponse(
+                title: card.title,
+                bullets: card.bullets,
+                spokenSummary: card.bullets.first,
+                accentHex: card.accentHex,
+                ttlSeconds: card.ttlSeconds
+            )
+        }
+        return HUDResponse(
+            title: "System 2",
+            bullets: ["No System 2 response returned for '\(task)'."],
+            spokenSummary: "System 2 did not return an answer."
+        )
     }
 }
 

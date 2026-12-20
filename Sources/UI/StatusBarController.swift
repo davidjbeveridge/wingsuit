@@ -13,6 +13,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private let onToggleScreenshareVisibility: @MainActor () -> Void
     private let onOpenSettings: @MainActor (SettingsTab) -> Void
     private let onToggleListening: @MainActor () -> Void
+    private let onToggleLiveDuplex: @MainActor () -> Void
     private let onSelectFeedbackMode: @MainActor (FeedbackMode) -> Void
     private let onLaunchSetupWizard: @MainActor () -> Void
     private let rootMenu = NSMenu()
@@ -22,6 +23,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private var activeMode: ModeManifest?
     private var visibleInScreenshare: Bool = false
     private var isListening: Bool = true
+    private var isLiveDuplexActive: Bool = false
     private var feedbackMode: FeedbackMode = .silentHUD
 
     private var iconIdle: NSImage?
@@ -36,6 +38,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         onToggleScreenshareVisibility: @escaping @MainActor () -> Void,
         onOpenSettings: @escaping @MainActor (SettingsTab) -> Void = { _ in },
         onToggleListening: @escaping @MainActor () -> Void = {},
+        onToggleLiveDuplex: @escaping @MainActor () -> Void = {},
         onSelectFeedbackMode: @escaping @MainActor (FeedbackMode) -> Void = { _ in },
         onLaunchSetupWizard: @escaping @MainActor () -> Void = {}
     ) {
@@ -46,6 +49,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         self.onToggleScreenshareVisibility = onToggleScreenshareVisibility
         self.onOpenSettings = onOpenSettings
         self.onToggleListening = onToggleListening
+        self.onToggleLiveDuplex = onToggleLiveDuplex
         self.onSelectFeedbackMode = onSelectFeedbackMode
         self.onLaunchSetupWizard = onLaunchSetupWizard
         super.init()
@@ -95,6 +99,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
                     self.visibleInScreenshare = visible
                 case .listeningToggled(let enabled):
                     self.isListening = enabled
+                case .liveDuplexToggled(let active):
+                    self.isLiveDuplexActive = active
                 case .feedbackModeChanged(let mode):
                     self.feedbackMode = mode
                 default:
@@ -157,6 +163,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         listenItem.target = self
         listenItem.state = isListening ? .on : .off
         rootMenu.addItem(listenItem)
+
+        let liveDuplexItem = NSMenuItem(
+            title: isLiveDuplexActive ? "Full-Duplex Live Mode: ON (⌘⇧D)" : "Full-Duplex Live Mode: OFF (⌘⇧D)",
+            action: #selector(toggleLiveDuplexAction),
+            keyEquivalent: ""
+        )
+        liveDuplexItem.target = self
+        liveDuplexItem.state = isLiveDuplexActive ? .on : .off
+        rootMenu.addItem(liveDuplexItem)
 
         let fbMenu = NSMenu()
         for mode in FeedbackMode.allCases {
@@ -362,6 +377,10 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func toggleListeningAction() {
         onToggleListening()
+    }
+
+    @objc private func toggleLiveDuplexAction() {
+        onToggleLiveDuplex()
     }
 
     @objc private func selectFeedbackModeAction(_ sender: NSMenuItem) {

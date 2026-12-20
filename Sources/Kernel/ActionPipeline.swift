@@ -18,6 +18,18 @@ public protocol KernelInputDriver: Sendable {
     func openURL(_ urlString: String) async -> Bool
     func dispatchAgent(agentId: String, prompt: String) async -> HUDResponse
     func nextCalendarEvent() async -> CalendarEventSnapshot?
+    func invokeMCPTool(fullName: String, arguments: [String: JSONValue]) async -> (ok: Bool, output: String)
+    func delegateToSystem2(task: String, context: String?) async -> HUDResponse
+}
+
+public extension KernelInputDriver {
+    func invokeMCPTool(fullName: String, arguments: [String: JSONValue]) async -> (ok: Bool, output: String) {
+        (false, "Outbound MCP client is not wired for '\(fullName)'.")
+    }
+
+    func delegateToSystem2(task: String, context: String?) async -> HUDResponse {
+        await dispatchAgent(agentId: "system2", prompt: context.map { "\(task)\n\nContext:\n\($0)" } ?? task)
+    }
 }
 
 public protocol KernelHUDSink: Sendable {
@@ -120,10 +132,79 @@ public final class ActionPipeline: @unchecked Sendable {
         // 5. Execute each command cleanly.
         var usedAX = false
         var actionSteps: [ActionStep] = []
+        var directSummaries: [String] = []
 
         for command in batch {
             if Task.isCancelled || inputDriver.isHumanTakeoverActive() {
                 return .yieldedToHuman
+            }
+
+            if command.tool == "delegate_to_system2" {
+                let task = command.arguments["task"]?.stringValue
+                    ?? command.arguments["prompt"]?.stringValue
+                    ?? command.arguments["goal"]?.stringValue
+                    ?? "Analyze current context and advise next step."
+                let ctx = command.arguments["context"]?.stringValue ?? world.windowTitle
+                let response = await inputDriver.delegateToSystem2(task: task, context: ctx)
+                hudSink.pushCard(CoachCard(
+                    title: response.title,
+                    bullets: response.bullets,
+                    accentHex: response.accentHex,
+                    ttlSeconds: response.ttlSeconds
+                ))
+                let msg = response.spokenSummary ?? response.bullets.first ?? response.title
+                directSummaries.append(msg)
+                continue
+            }
+
+            if command.tool == "agent.dispatch" {
+                let agent = command.arguments["agent"]?.stringValue ?? "opencode"
+                let prompt = command.arguments["prompt"]?.stringValue
+                    ?? command.arguments["task"]?.stringValue
+                    ?? ""
+                let response = await inputDriver.dispatchAgent(agentId: agent, prompt: prompt)
+                hudSink.pushCard(CoachCard(
+                    title: response.title,
+                    bullets: response.bullets,
+                    accentHex: response.accentHex,
+                    ttlSeconds: response.ttlSeconds
+                ))
+                let msg = response.spokenSummary ?? response.bullets.first ?? response.title
+                directSummaries.append(msg)
+                continue
+            }
+
+            if command.tool.hasPrefix("mcp.") {
+                var mcpArgs = command.arguments
+                if let explicitTool = mcpArgs["tool_name"]?.stringValue,
+                   !explicitTool.isEmpty,
+                   command.tool == "mcp.call" {
+                    mcpArgs.removeValue(forKey: "tool_name")
+                    let res = await inputDriver.invokeMCPTool(fullName: explicitTool, arguments: mcpArgs)
+                    if !res.ok {
+                        return .failed(reason: res.output)
+                    }
+                    hudSink.pushCard(CoachCard(
+                        title: "MCP · \(explicitTool)",
+                        bullets: [String(res.output.prefix(240))],
+                        accentHex: "#8B5CF6",
+                        ttlSeconds: 4.5
+                    ))
+                    directSummaries.append(res.output)
+                    continue
+                }
+                let res = await inputDriver.invokeMCPTool(fullName: command.tool, arguments: mcpArgs)
+                if !res.ok {
+                    return .failed(reason: res.output)
+                }
+                hudSink.pushCard(CoachCard(
+                    title: "MCP · \(command.tool)",
+                    bullets: [String(res.output.prefix(240))],
+                    accentHex: "#8B5CF6",
+                    ttlSeconds: 4.5
+                ))
+                directSummaries.append(res.output)
+                continue
             }
 
             // Built-in native EventKit calendar capability.
@@ -199,7 +280,8 @@ public final class ActionPipeline: @unchecked Sendable {
             return mapExecutorResult(result, summary: "Executed \(actionSteps.count) step(s).")
         }
 
-        return .executed(usedNativeAX: usedAX, summary: "Executed native AXPress.")
+        let summary = directSummaries.last ?? (usedAX ? "Executed native AXPress." : "Completed.")
+        return .executed(usedNativeAX: usedAX, summary: summary)
     }
 
     private func validate(command: ActionCommand, profile: WorkspaceProfile) -> String? {
@@ -209,6 +291,9 @@ public final class ActionPipeline: @unchecked Sendable {
         ]
         if guiTools.contains(command.tool) && !profile.allowsGUIActuation {
             return "GUI actuation ('\(command.tool)') is disabled in profile '\(profile.name)'."
+        }
+        if command.tool.hasPrefix("mcp.") && !profile.allowedCapabilities.contains(.mcpTool) {
+            return "MCP tools are disabled in profile '\(profile.name)'."
         }
         return nil
     }
