@@ -104,6 +104,144 @@ public enum KernelArchitectureChoice: String, Codable, Sendable, CaseIterable, I
     }
 }
 
+public enum OperatingModeChoice: String, Codable, Sendable, CaseIterable, Identifiable {
+    case liveDuplex = "live_duplex"
+    case hybrid = "hybrid"
+    case omniVLM = "omni_vlm"
+    case decisionFirst = "decision_first"
+    case localCascade = "local_cascade"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .liveDuplex: return "Live Duplex (Streaming Audio + Screen)"
+        case .hybrid: return "Hybrid (Fast Decision + Reasoner)"
+        case .omniVLM: return "Vision-First (End-to-End Multimodal)"
+        case .decisionFirst: return "Decision-First (Structured Reflex)"
+        case .localCascade: return "Offline Local Stack (Apple Silicon)"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .liveDuplex: return "Live Duplex"
+        case .hybrid: return "Hybrid"
+        case .omniVLM: return "Vision-First"
+        case .decisionFirst: return "Decision-First"
+        case .localCascade: return "Offline Local"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .liveDuplex:
+            return "Continuous real-time voice and screen streaming with instant barge-in and an optional Reasoner."
+        case .hybrid:
+            return "Sub-200ms fast decision reflex paired with a deep Reasoner for complex multi-step tasks and recovery."
+        case .omniVLM:
+            return "One multimodal Vision/Omni model views the screen and chooses actions directly."
+        case .decisionFirst:
+            return "Lightweight decision classifier and deterministic rules with Reasoner fallback."
+        case .localCascade:
+            return "100% on-device Apple Silicon stack (Local MLX / Ollama + Apple Intelligence + local speech)."
+        }
+    }
+
+    public var pipelineSummary: String {
+        switch self {
+        case .liveDuplex: return "Live Voice & Video · Reasoner"
+        case .hybrid: return "Speech Input · Fast Decision · Reasoner · Voice Output"
+        case .omniVLM: return "Speech Input · Vision Planner · Voice Output"
+        case .decisionFirst: return "Speech Input · Fast Decision · Reasoner · Voice Output"
+        case .localCascade: return "Local STT · Local Model · Local Voice"
+        }
+    }
+
+    public var backingCognitiveEngine: CognitiveEngineChoice {
+        switch self {
+        case .liveDuplex, .hybrid: return .hybrid
+        case .omniVLM: return .omniVLM
+        case .decisionFirst: return .decisionFirst
+        case .localCascade: return .localCascade
+        }
+    }
+
+    public var usesTurnBasedAudio: Bool {
+        self != .liveDuplex
+    }
+
+    public init(from cognitiveEngine: CognitiveEngineChoice) {
+        switch cognitiveEngine {
+        case .hybrid: self = .hybrid
+        case .omniVLM: self = .omniVLM
+        case .decisionFirst: self = .decisionFirst
+        case .localCascade: self = .localCascade
+        }
+    }
+}
+
+public struct ModelSelectionRef: Codable, Sendable, Equatable, Hashable {
+    public var providerId: String
+    public var modelId: String
+
+    enum CodingKeys: String, CodingKey {
+        case providerId = "provider_id"
+        case modelId = "model_id"
+    }
+
+    public init(providerId: String, modelId: String) {
+        self.providerId = providerId
+        self.modelId = modelId
+    }
+
+    public var selectionKey: String {
+        "\(providerId)::\(modelId)"
+    }
+
+    public static func fromSelectionKey(_ key: String) -> ModelSelectionRef? {
+        guard let range = key.range(of: "::") else { return nil }
+        let provider = String(key[..<range.lowerBound])
+        let model = String(key[range.upperBound...])
+        guard !provider.isEmpty, !model.isEmpty else { return nil }
+        return ModelSelectionRef(providerId: provider, modelId: model)
+    }
+}
+
+public struct RoleModelAssignments: Codable, Sendable, Equatable {
+    public var duplexModel: ModelSelectionRef?
+    public var fastDecisionModel: ModelSelectionRef?
+    public var reasonerModel: ModelSelectionRef?
+    public var visionPlannerModel: ModelSelectionRef?
+    public var localModel: ModelSelectionRef?
+    public var ttsModel: ModelSelectionRef?
+
+    enum CodingKeys: String, CodingKey {
+        case duplexModel = "duplex_model"
+        case fastDecisionModel = "fast_decision_model"
+        case reasonerModel = "reasoner_model"
+        case visionPlannerModel = "vision_planner_model"
+        case localModel = "local_model"
+        case ttsModel = "tts_model"
+    }
+
+    public init(
+        duplexModel: ModelSelectionRef? = nil,
+        fastDecisionModel: ModelSelectionRef? = nil,
+        reasonerModel: ModelSelectionRef? = nil,
+        visionPlannerModel: ModelSelectionRef? = nil,
+        localModel: ModelSelectionRef? = nil,
+        ttsModel: ModelSelectionRef? = nil
+    ) {
+        self.duplexModel = duplexModel
+        self.fastDecisionModel = fastDecisionModel
+        self.reasonerModel = reasonerModel
+        self.visionPlannerModel = visionPlannerModel
+        self.localModel = localModel
+        self.ttsModel = ttsModel
+    }
+}
+
 public enum CognitiveEngineChoice: String, Codable, Sendable, CaseIterable, Identifiable {
     case hybrid = "hybrid"
     case omniVLM = "omni_vlm"
@@ -155,6 +293,8 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
     public var suppressMicDuringSystemAudio: Bool
     public var hasCompletedOnboarding: Bool
     public var kernelArchitecture: KernelArchitectureChoice
+    public var operatingMode: OperatingModeChoice
+    public var roleAssignments: RoleModelAssignments
     public var cognitiveEngine: CognitiveEngineChoice
     public var workspaceProfile: WorkspaceProfileChoice
     public var predictivePaintGraceMs: Int
@@ -175,6 +315,8 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         case suppressMicDuringSystemAudio = "suppress_mic_during_system_audio"
         case hasCompletedOnboarding = "has_completed_onboarding"
         case kernelArchitecture = "kernel_architecture"
+        case operatingMode = "operating_mode"
+        case roleAssignments = "role_assignments"
         case cognitiveEngine = "cognitive_engine"
         case workspaceProfile = "workspace_profile"
         case predictivePaintGraceMs = "predictive_paint_grace_ms"
@@ -196,6 +338,8 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         suppressMicDuringSystemAudio: Bool = true,
         hasCompletedOnboarding: Bool = false,
         kernelArchitecture: KernelArchitectureChoice = .v3Kernel,
+        operatingMode: OperatingModeChoice = .hybrid,
+        roleAssignments: RoleModelAssignments = RoleModelAssignments(),
         cognitiveEngine: CognitiveEngineChoice = .hybrid,
         workspaceProfile: WorkspaceProfileChoice = .desktopPilot,
         predictivePaintGraceMs: Int = 300,
@@ -215,7 +359,9 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         self.suppressMicDuringSystemAudio = suppressMicDuringSystemAudio
         self.hasCompletedOnboarding = hasCompletedOnboarding
         self.kernelArchitecture = kernelArchitecture
-        self.cognitiveEngine = cognitiveEngine
+        self.operatingMode = operatingMode
+        self.roleAssignments = roleAssignments
+        self.cognitiveEngine = operatingMode.backingCognitiveEngine
         self.workspaceProfile = workspaceProfile
         self.predictivePaintGraceMs = predictivePaintGraceMs
         self.traceRecordingEnabled = traceRecordingEnabled
@@ -237,7 +383,11 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         self.suppressMicDuringSystemAudio = try c.decodeIfPresent(Bool.self, forKey: .suppressMicDuringSystemAudio) ?? true
         self.hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
         self.kernelArchitecture = try c.decodeIfPresent(KernelArchitectureChoice.self, forKey: .kernelArchitecture) ?? .v3Kernel
-        self.cognitiveEngine = try c.decodeIfPresent(CognitiveEngineChoice.self, forKey: .cognitiveEngine) ?? .hybrid
+        let decodedEngine = try c.decodeIfPresent(CognitiveEngineChoice.self, forKey: .cognitiveEngine) ?? .hybrid
+        let decodedOpMode = try c.decodeIfPresent(OperatingModeChoice.self, forKey: .operatingMode) ?? OperatingModeChoice(from: decodedEngine)
+        self.operatingMode = decodedOpMode
+        self.roleAssignments = try c.decodeIfPresent(RoleModelAssignments.self, forKey: .roleAssignments) ?? RoleModelAssignments()
+        self.cognitiveEngine = decodedOpMode.backingCognitiveEngine
         self.workspaceProfile = try c.decodeIfPresent(WorkspaceProfileChoice.self, forKey: .workspaceProfile) ?? .desktopPilot
         self.predictivePaintGraceMs = try c.decodeIfPresent(Int.self, forKey: .predictivePaintGraceMs) ?? 300
         self.traceRecordingEnabled = try c.decodeIfPresent(Bool.self, forKey: .traceRecordingEnabled) ?? false

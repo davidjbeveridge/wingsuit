@@ -4,44 +4,50 @@ import WingsuitCore
 import WingsuitRouting
 
 public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
-    case general
     case providers
+    case mode
+    case modelRoles
     case routines
-    case modes
     case mcpDiagnostics
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .general: return "General & Voice"
         case .providers: return "Providers & Models"
+        case .mode: return "Mode"
+        case .modelRoles: return "Model Roles"
         case .routines: return "Routines & Agents"
-        case .modes: return "Modes"
         case .mcpDiagnostics: return "MCP & Diagnostics"
         }
     }
 
     public var icon: String {
         switch self {
-        case .general: return "waveform"
         case .providers: return "key.horizontal.fill"
+        case .mode: return "cpu"
+        case .modelRoles: return "arrow.triangle.branch"
         case .routines: return "point.3.connected.trianglepath.dotted"
-        case .modes: return "slider.horizontal.3"
         case .mcpDiagnostics: return "network"
         }
     }
 
     public static func from(rawKey: String) -> SettingsTab {
         switch rawKey.lowercased() {
-        case "general", "voice": return .general
         case "providers", "models": return .providers
+        case "general", "voice", "mode", "modes": return .mode
+        case "roles", "modelroles", "model_roles": return .modelRoles
         case "routines", "agents": return .routines
-        case "modes": return .modes
         case "mcp", "diagnostics", "mcpdiagnostics", "logs": return .mcpDiagnostics
         default: return .providers
         }
     }
+}
+
+public enum ModeSubTab: String, CaseIterable, Identifiable, Sendable {
+    case operatingMode = "Operating Mode & Behavior"
+    case overlays = "Custom Overlays (YAML)"
+    public var id: String { rawValue }
 }
 
 public enum MCPDiagnosticsSubTab: String, CaseIterable, Identifiable, Sendable {
@@ -53,10 +59,12 @@ public enum MCPDiagnosticsSubTab: String, CaseIterable, Identifiable, Sendable {
 @MainActor
 private final class SettingsContainerModel: ObservableObject {
     @Published var selectedTab: SettingsTab = .providers
+    @Published var modeSubTab: ModeSubTab = .operatingMode
     @Published var mcpDiagnosticsSubTab: MCPDiagnosticsSubTab = .mcp
 
     let generalVM: GeneralVoiceViewModel
     let providerVM: ProviderSettingsViewModel
+    let modelRolesVM: ModelRolesViewModel
     let routineVM: RoutinesAgentsViewModel
     let modeVM: ModeEditorViewModel
     let mcpVM: MCPSettingsViewModel
@@ -74,8 +82,15 @@ private final class SettingsContainerModel: ObservableObject {
         onTestVoice: @escaping @Sendable (String) async -> String,
         onTestRoutine: @escaping (RoutineManifest) -> Void,
         onLaunchSetupWizard: @escaping () -> Void,
-        onResetConfig: @escaping () -> Void
+        onResetConfig: @escaping () -> Void,
+        onToggleLiveDuplex: @escaping () -> Void
     ) {
+        weak var weakSelf: SettingsContainerModel?
+        let navigate: @MainActor (SettingsTab) -> Void = { tab in
+            weakSelf?.selectedTab = tab
+            weakSelf?.refreshTab(tab)
+        }
+
         self.generalVM = GeneralVoiceViewModel(
             settingsStore: settingsStore,
             providerManager: providerManager,
@@ -83,11 +98,21 @@ private final class SettingsContainerModel: ObservableObject {
             onSettingsSaved: onSettingsSaved,
             onTestVoice: onTestVoice,
             onLaunchSetupWizard: onLaunchSetupWizard,
-            onResetConfig: onResetConfig
+            onResetConfig: onResetConfig,
+            onOpenModelRoles: { navigate(.modelRoles) }
         )
         self.providerVM = ProviderSettingsViewModel(
             providerManager: providerManager,
-            settingsStore: settingsStore
+            settingsStore: settingsStore,
+            onOpenModelRoles: { navigate(.modelRoles) }
+        )
+        self.modelRolesVM = ModelRolesViewModel(
+            settingsStore: settingsStore,
+            providerManager: providerManager,
+            onSettingsSaved: onSettingsSaved,
+            onTestVoice: onTestVoice,
+            onOpenProviders: { navigate(.providers) },
+            onStartLiveDuplex: onToggleLiveDuplex
         )
         self.routineVM = RoutinesAgentsViewModel(
             routineManager: routineManager,
@@ -98,6 +123,49 @@ private final class SettingsContainerModel: ObservableObject {
         self.modeVM = ModeEditorViewModel(modeManager: modeManager, providerManager: providerManager)
         self.mcpVM = MCPSettingsViewModel(installer: mcpInstaller, mcpClientManager: mcpClientManager)
         self.diagnosticsVM = DiagnosticsViewModel()
+        weakSelf = self
+    }
+
+    func refreshTab(_ tab: SettingsTab) {
+        switch tab {
+        case .providers: providerVM.reload()
+        case .mode:
+            generalVM.reload()
+            modeVM.reload()
+        case .modelRoles: modelRolesVM.reload()
+        case .routines: routineVM.reload()
+        case .mcpDiagnostics:
+            mcpVM.refresh()
+            diagnosticsVM.refresh()
+        }
+    }
+}
+
+private struct ModeContainerView: View {
+    @ObservedObject var model: SettingsContainerModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Picker("Mode Settings Section", selection: $model.modeSubTab) {
+                    ForEach(ModeSubTab.allCases) { sub in
+                        Text(sub.rawValue).tag(sub)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 420)
+                Spacer()
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 14)
+
+            if model.modeSubTab == .operatingMode {
+                GeneralVoiceSettingsView(viewModel: model.generalVM)
+            } else {
+                ModeEditorView(viewModel: model.modeVM)
+            }
+        }
     }
 }
 
@@ -136,7 +204,12 @@ private struct SettingsRootView: View {
         NavigationSplitView {
             List(SettingsTab.allCases, selection: Binding<SettingsTab?>(
                 get: { model.selectedTab },
-                set: { if let tab = $0 { model.selectedTab = tab } }
+                set: {
+                    if let tab = $0 {
+                        model.selectedTab = tab
+                        model.refreshTab(tab)
+                    }
+                }
             )) { tab in
                 Label(tab.title, systemImage: tab.icon)
                     .tag(tab)
@@ -145,14 +218,14 @@ private struct SettingsRootView: View {
             .navigationSplitViewColumnWidth(min: 195, ideal: 215, max: 245)
         } detail: {
             switch model.selectedTab {
-            case .general:
-                GeneralVoiceSettingsView(viewModel: model.generalVM)
             case .providers:
                 ProviderSettingsView(viewModel: model.providerVM)
+            case .mode:
+                ModeContainerView(model: model)
+            case .modelRoles:
+                ModelRolesSettingsView(viewModel: model.modelRolesVM)
             case .routines:
                 RoutinesAgentsView(viewModel: model.routineVM)
-            case .modes:
-                ModeEditorView(viewModel: model.modeVM)
             case .mcpDiagnostics:
                 MCPDiagnosticsContainerView(model: model)
             }
@@ -179,7 +252,8 @@ public final class SettingsWindowController: NSWindowController {
         onTestVoice: @escaping @Sendable (String) async -> String = { _ in "" },
         onTestRoutine: @escaping (RoutineManifest) -> Void = { _ in },
         onLaunchSetupWizard: @escaping () -> Void = {},
-        onResetConfig: @escaping () -> Void = {}
+        onResetConfig: @escaping () -> Void = {},
+        onToggleLiveDuplex: @escaping () -> Void = {}
     ) {
         self.containerModel = SettingsContainerModel(
             settingsStore: settingsStore,
@@ -193,7 +267,8 @@ public final class SettingsWindowController: NSWindowController {
             onTestVoice: onTestVoice,
             onTestRoutine: onTestRoutine,
             onLaunchSetupWizard: onLaunchSetupWizard,
-            onResetConfig: onResetConfig
+            onResetConfig: onResetConfig,
+            onToggleLiveDuplex: onToggleLiveDuplex
         )
 
         let window = NSWindow(
@@ -231,6 +306,7 @@ public final class SettingsWindowController: NSWindowController {
         // Lightweight reloads + async background probes.
         containerModel.generalVM.reload()
         containerModel.providerVM.reload()
+        containerModel.modelRolesVM.reload()
         containerModel.routineVM.reload()
         containerModel.modeVM.reload()
         if tab == .mcpDiagnostics {

@@ -115,7 +115,9 @@ final class WingsuitOrchestrator: @unchecked Sendable {
     }
 
     func reloadKernelSettings(_ settings: WingsuitSettings) {
-        let engine = engineRegistry.engine(for: settings.cognitiveEngine)
+        providerManager.applyRoleAssignments(settings.roleAssignments, for: settings.operatingMode)
+        let effectiveEngineChoice = settings.operatingMode.backingCognitiveEngine
+        let engine = engineRegistry.engine(for: effectiveEngineChoice)
         let profile = WorkspaceProfile.preset(for: settings.workspaceProfile)
         kernelRuntime.configure(
             engine: engine,
@@ -126,7 +128,7 @@ final class WingsuitOrchestrator: @unchecked Sendable {
         stateStore.updateScreenshareVisibility(profile.visibleInScreenshare)
         eventBus.publish(.screenshareVisibilityChanged(profile.visibleInScreenshare))
         WingsuitLog.app.info(
-            "Kernel v3 configured (arch=\(settings.kernelArchitecture.rawValue, privacy: .public), engine=\(engine.id, privacy: .public), profile=\(profile.id.rawValue, privacy: .public), grace=\(settings.predictivePaintGraceMs)ms)"
+            "Kernel v3 configured (mode=\(settings.operatingMode.rawValue, privacy: .public), engine=\(engine.id, privacy: .public), profile=\(profile.id.rawValue, privacy: .public), grace=\(settings.predictivePaintGraceMs)ms)"
         )
     }
 
@@ -1186,6 +1188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var streamingPCMPlayer = StreamingPCMPlayer()
     private lazy var liveDuplexOrchestrator = LiveDuplexOrchestrator(
         providerManager: providerManager,
+        settingsStore: settingsStore,
         screenDriver: liveKernelScreen,
         inputDriver: liveKernelInput,
         hudSink: liveKernelHUD,
@@ -1474,6 +1477,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 },
                 onResetConfig: { [weak self] in
                     self?.resetConfigAndRelaunchWizard()
+                },
+                onToggleLiveDuplex: { [weak self] in
+                    self?.eventBus.publish(.toggleLiveDuplexRequested)
                 }
             )
         }
@@ -1549,7 +1555,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return nil
             }
             if event.keyCode == UInt16(kVK_ANSI_Comma) && flags == [.command] {
-                self.openSettings(tab: .general)
+                self.openSettings(tab: .mode)
                 return nil
             }
             if event.keyCode == UInt16(kVK_ANSI_A) && flags == [.control, .shift] {

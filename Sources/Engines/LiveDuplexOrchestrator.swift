@@ -258,6 +258,7 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
     }
 
     private let providerManager: ProviderManager
+    private let settingsStore: SettingsStore?
     private let screenDriver: KernelScreenDriver
     private let inputDriver: KernelInputDriver
     private let hudSink: KernelHUDSink
@@ -268,6 +269,7 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
 
     public init(
         providerManager: ProviderManager,
+        settingsStore: SettingsStore? = nil,
         screenDriver: KernelScreenDriver,
         inputDriver: KernelInputDriver,
         hudSink: KernelHUDSink,
@@ -275,6 +277,7 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
         eventBus: EventBus
     ) {
         self.providerManager = providerManager
+        self.settingsStore = settingsStore
         self.screenDriver = screenDriver
         self.inputDriver = inputDriver
         self.hudSink = hudSink
@@ -578,27 +581,31 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
     }
 
     private func resolveGeminiCredentialsAndModel() -> (headers: [String: String]?, model: String) {
+        let assigned = settingsStore?.current().roleAssignments.duplexModel
+        let targetProviderId = assigned?.providerId ?? "google-gemini"
         let envKey = ProcessInfo.processInfo.environment["GEMINI_API_KEY"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let prof = providerManager.profile(id: "google-gemini") else {
+
+        guard let prof = providerManager.profile(id: targetProviderId) ?? providerManager.profile(id: "google-gemini") else {
             if let envKey, !envKey.isEmpty {
-                return (["x-goog-api-key": envKey], "gemini-live-duplex-1")
+                return (["x-goog-api-key": envKey], assigned?.modelId ?? "gemini-live-duplex-1")
             }
-            return (nil, "gemini-live-duplex-1")
+            return (nil, assigned?.modelId ?? "gemini-live-duplex-1")
         }
 
-        let configuredModel = prof.voiceModel
+        let configuredModel = assigned?.modelId
+            ?? prof.voiceModel
             ?? (prof.defaultModel.lowercased().contains("live") ? prof.defaultModel : "gemini-live-duplex-1")
 
         var rawHeaders = providerManager.authorizationHeaders(for: prof.id)
         if let bearer = rawHeaders["Authorization"] {
             let token = bearer.replacingOccurrences(of: "Bearer ", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if prof.authMethod == .apiKey || token.hasPrefix("AIza") {
+            if prof.kind == .googleGemini && (prof.authMethod == .apiKey || token.hasPrefix("AIza")) {
                 rawHeaders.removeValue(forKey: "Authorization")
                 rawHeaders["x-goog-api-key"] = token
             }
         }
-        if rawHeaders.isEmpty, let envKey, !envKey.isEmpty {
+        if rawHeaders.isEmpty, prof.kind == .googleGemini, let envKey, !envKey.isEmpty {
             rawHeaders["x-goog-api-key"] = envKey
         }
         return (rawHeaders.isEmpty ? nil : rawHeaders, configuredModel)

@@ -22,6 +22,7 @@ public final class GeneralVoiceViewModel: ObservableObject {
     public let onTestVoice: @Sendable (String) async -> String
     public let onLaunchSetupWizard: () -> Void
     public let onResetConfig: () -> Void
+    public let onOpenModelRoles: () -> Void
 
     public init(
         settingsStore: SettingsStore,
@@ -30,7 +31,8 @@ public final class GeneralVoiceViewModel: ObservableObject {
         onSettingsSaved: @escaping (WingsuitSettings) -> Void = { _ in },
         onTestVoice: @escaping @Sendable (String) async -> String = { _ in "" },
         onLaunchSetupWizard: @escaping () -> Void = {},
-        onResetConfig: @escaping () -> Void = {}
+        onResetConfig: @escaping () -> Void = {},
+        onOpenModelRoles: @escaping () -> Void = {}
     ) {
         self.settingsStore = settingsStore
         self.providerManager = providerManager
@@ -40,6 +42,7 @@ public final class GeneralVoiceViewModel: ObservableObject {
         self.onTestVoice = onTestVoice
         self.onLaunchSetupWizard = onLaunchSetupWizard
         self.onResetConfig = onResetConfig
+        self.onOpenModelRoles = onOpenModelRoles
         refreshTTSKeyStatus()
         self.hexBinaryDetectedPath = HexAudioBridge.findHexBinaryPath()
     }
@@ -67,10 +70,17 @@ public final class GeneralVoiceViewModel: ObservableObject {
     }
 
     public func save() {
+        settings.cognitiveEngine = settings.operatingMode.backingCognitiveEngine
         settingsStore.save(settings)
         onFeedbackModeChanged(settings.defaultFeedbackMode)
         onSettingsSaved(settings)
-        statusMessage = "Saved General & Voice preferences."
+        statusMessage = "Saved Mode & Behavior preferences."
+    }
+
+    public func selectOperatingMode(_ mode: OperatingModeChoice) {
+        settings.operatingMode = mode
+        settings.cognitiveEngine = mode.backingCognitiveEngine
+        save()
     }
 
     public func handleTTSEngineChanged() {
@@ -218,43 +228,81 @@ public struct GeneralVoiceSettingsView: View {
                     }
                 }
 
-                // Audio & Speech Engines
+                // Operating Mode Selection Cards
                 sectionCard(
-                    title: "Cognitive Kernel & Engine Architecture (v3)",
-                    subtitle: "Switch between all 4 inference engines on the frozen 5-layer shell (or toggle v2 Legacy)."
+                    title: "Operating Mode",
+                    subtitle: "Choose how Wingsuit processes voice, vision, and actions. Each mode defines its own slots under Model Roles."
+                ) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                            ForEach(OperatingModeChoice.allCases) { mode in
+                                let selected = viewModel.settings.operatingMode == mode
+                                Button {
+                                    viewModel.selectOperatingMode(mode)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        HStack {
+                                            Text(mode.shortTitle)
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .foregroundStyle(.primary)
+                                            Spacer()
+                                            if selected {
+                                                Text("ACTIVE")
+                                                    .font(.system(size: 9, weight: .bold))
+                                                    .foregroundStyle(.cyan)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.cyan.opacity(0.18), in: Capsule())
+                                            }
+                                        }
+                                        Text(mode.subtitle)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        Text(mode.pipelineSummary)
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(selected ? .cyan : .secondary)
+                                    }
+                                    .frame(maxWidth: .infinity, minHeight: 88, alignment: .topLeading)
+                                    .padding(10)
+                                    .background(
+                                        selected ? Color.cyan.opacity(0.12) : Color.white.opacity(0.04),
+                                        in: RoundedRectangle(cornerRadius: 9)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 9)
+                                            .stroke(selected ? Color.cyan.opacity(0.7) : Color.white.opacity(0.08), lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        HStack {
+                            Text("Roles for \(viewModel.settings.operatingMode.shortTitle): \(viewModel.settings.operatingMode.pipelineSummary)")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                viewModel.onOpenModelRoles()
+                            } label: {
+                                Label("Configure Model Roles →", systemImage: "arrow.triangle.branch")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                // Workspace Behavior & Audio Safety
+                sectionCard(
+                    title: "Workspace Behavior & Safety",
+                    subtitle: "Control screen sharing privacy, command grace window, and hardware microphone shielding."
                 ) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 14) {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("Runtime Kernel")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                Picker("Runtime Kernel", selection: $viewModel.settings.kernelArchitecture) {
-                                    ForEach(KernelArchitectureChoice.allCases) { opt in
-                                        Text(opt.displayName).tag(opt)
-                                    }
-                                }
-                                .labelsHidden()
-                                .onChange(of: viewModel.settings.kernelArchitecture) { _, _ in viewModel.save() }
-                            }
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Active Cognitive Engine (Layer 3)")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                Picker("Cognitive Engine", selection: $viewModel.settings.cognitiveEngine) {
-                                    ForEach(CognitiveEngineChoice.allCases) { opt in
-                                        Text(opt.displayName).tag(opt)
-                                    }
-                                }
-                                .labelsHidden()
-                                .onChange(of: viewModel.settings.cognitiveEngine) { _, _ in viewModel.save() }
-                            }
-                        }
-
-                        HStack(spacing: 14) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Workspace Profile (Layer 6)")
+                                Text("Workspace Profile")
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(.secondary)
                                 Picker("Workspace Profile", selection: $viewModel.settings.workspaceProfile) {
@@ -269,6 +317,12 @@ public struct GeneralVoiceSettingsView: View {
                             Spacer()
                         }
 
+                        Toggle("Enable Microphone Listening Automatically on Launch (Toggle: ⌘⇧L)", isOn: $viewModel.settings.listeningEnabledByDefault)
+                            .onChange(of: viewModel.settings.listeningEnabledByDefault) { _, _ in viewModel.save() }
+
+                        Toggle("Shield Microphone from Computer Audio (YouTube / Media Bleed Cancellation)", isOn: $viewModel.settings.suppressMicDuringSystemAudio)
+                            .onChange(of: viewModel.settings.suppressMicDuringSystemAudio) { _, _ in viewModel.save() }
+
                         Stepper(
                             "Predictive Paint Grace Window: \(viewModel.settings.predictivePaintGraceMs) ms",
                             value: $viewModel.settings.predictivePaintGraceMs,
@@ -278,66 +332,6 @@ public struct GeneralVoiceSettingsView: View {
                         .font(.system(size: 12))
                         .onChange(of: viewModel.settings.predictivePaintGraceMs) { _, _ in viewModel.save() }
 
-                        Toggle("Record Scrubbed Replay Traces (~/.config/wingsuit/traces/)", isOn: $viewModel.settings.traceRecordingEnabled)
-                            .onChange(of: viewModel.settings.traceRecordingEnabled) { _, _ in viewModel.save() }
-                    }
-                }
-
-                sectionCard(
-                    title: "Audio Pipeline & Speech Engines",
-                    subtitle: "Hardware Acoustic Echo Cancellation (AEC) keeps Wingsuit's talk-back from triggering your mic."
-                ) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Toggle("Enable Microphone Listening Automatically on Launch (Toggle: ⌘⇧L)", isOn: $viewModel.settings.listeningEnabledByDefault)
-                            .onChange(of: viewModel.settings.listeningEnabledByDefault) { _, _ in viewModel.save() }
-
-                        Toggle("Shield Microphone from Computer Audio (YouTube / Media Bleed Cancellation)", isOn: $viewModel.settings.suppressMicDuringSystemAudio)
-                            .onChange(of: viewModel.settings.suppressMicDuringSystemAudio) { _, _ in viewModel.save() }
-
-                        HStack(spacing: 16) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Speech-to-Text (STT)")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                Picker("STT Engine", selection: $viewModel.settings.sttEngine) {
-                                    ForEach(STTEngineChoice.allCases) { opt in
-                                        Text(opt.displayName).tag(opt)
-                                    }
-                                }
-                                .labelsHidden()
-                                .onChange(of: viewModel.settings.sttEngine) { _, _ in viewModel.save() }
-                            }
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Talk-Back Text-to-Speech (TTS)")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                Picker("TTS Engine", selection: $viewModel.settings.ttsEngine) {
-                                    ForEach(TTSEngineChoice.allCases) { opt in
-                                        Text(opt.displayName).tag(opt)
-                                    }
-                                }
-                                .labelsHidden()
-                                .onChange(of: viewModel.settings.ttsEngine) { _, _ in
-                                    viewModel.handleTTSEngineChanged()
-                                }
-                            }
-                        }
-
-                        if viewModel.settings.sttEngine == .hexCLI {
-                            HStack(spacing: 8) {
-                                Image(systemName: viewModel.hexBinaryDetectedPath != nil ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                    .foregroundStyle(viewModel.hexBinaryDetectedPath != nil ? .green : .orange)
-                                Text(viewModel.hexBinaryDetectedPath != nil
-                                    ? "Hex Parakeet ready (\(viewModel.hexBinaryDetectedPath!)) — uses VAD + `hex transcribe` cleanly alongside Hex.app."
-                                    : "Hex CLI not found at /opt/homebrew/bin/hex — automatically using Apple Speech.")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-
-                        ttsEngineDetailSection
-
                         Stepper(
                             "Conversational Voice Auto-Revert Idle Timeout: \(viewModel.settings.conversationalIdleTimeoutSec)s",
                             value: $viewModel.settings.conversationalIdleTimeoutSec,
@@ -346,6 +340,28 @@ public struct GeneralVoiceSettingsView: View {
                         )
                         .font(.system(size: 12))
                         .onChange(of: viewModel.settings.conversationalIdleTimeoutSec) { _, _ in viewModel.save() }
+
+                        Toggle("Record Scrubbed Replay Traces (~/.config/wingsuit/traces/)", isOn: $viewModel.settings.traceRecordingEnabled)
+                            .onChange(of: viewModel.settings.traceRecordingEnabled) { _, _ in viewModel.save() }
+                    }
+                }
+
+                // Role Pipeline Link
+                sectionCard(
+                    title: "AI Models, Speech Input (STT) & Voice Output (TTS)",
+                    subtitle: "Choose specific capability-filtered models and speech engines for every slot in \(viewModel.settings.operatingMode.shortTitle) mode."
+                ) {
+                    HStack {
+                        Text("Active Pipeline: \(viewModel.settings.operatingMode.pipelineSummary)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            viewModel.onOpenModelRoles()
+                        } label: {
+                            Label("Open Model Roles →", systemImage: "arrow.triangle.branch")
+                        }
+                        .controlSize(.small)
                     }
                 }
 
@@ -357,6 +373,7 @@ public struct GeneralVoiceSettingsView: View {
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                         shortcutRow("⌃ Space", "Show / Hide Floating Pill")
                         shortcutRow("⌘ D", "Focus Inline Hybrid Input Box")
+                        shortcutRow("⌘ ⇧ D", "Toggle Full-Duplex Live Mode ON / OFF")
                         shortcutRow("⌘ ⇧ L", "Toggle Microphone Listening ON / OFF")
                         shortcutRow("⌘ ⇧ V", "Cycle Feedback Mode (Silent / Speak / Live)")
                         shortcutRow("Esc × 2", "Hard Abort & Clear Spatial Overlays")
@@ -411,265 +428,6 @@ public struct GeneralVoiceSettingsView: View {
         } message: {
             Text("This removes ~/.config/wingsuit/ providers, routines, custom settings, and resets onboarding so you can walk through First-Launch Setup cleanly. Your macOS TCC permissions remain intact.")
         }
-    }
-
-    @ViewBuilder
-    private var ttsEngineDetailSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            switch viewModel.settings.ttsEngine {
-            case .appleAVSpeech:
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("System Voice (Siri Natural / Enhanced)")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        Picker(
-                            "Voice",
-                            selection: Binding(
-                                get: { viewModel.settings.preferredVoiceIdentifier ?? "" },
-                                set: { newVal in
-                                    viewModel.settings.preferredVoiceIdentifier = newVal.isEmpty ? nil : newVal
-                                    viewModel.save()
-                                }
-                            )
-                        ) {
-                            Text("Automatic (Best Neural / Siri Natural Voice)").tag("")
-                            ForEach(viewModel.availableVoices) { voice in
-                                Text("\(voice.name) (\(voice.language))\(voice.isEnhancedOrPremium ? " ★" : "")")
-                                    .tag(voice.id)
-                            }
-                        }
-                        .labelsHidden()
-                    }
-                    testVoiceButton
-                        .padding(.top, 16)
-                }
-
-            case .openAI:
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Voice")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        Picker("OpenAI Voice", selection: optionalStringBinding(\.ttsVoiceName, defaultValue: "coral")) {
-                            ForEach(["coral", "ash", "ballad", "sage", "verse", "alloy", "nova", "echo", "onyx", "shimmer"], id: \.self) { v in
-                                Text(v).tag(v)
-                            }
-                        }
-                        .labelsHidden()
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Model")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        Picker("OpenAI TTS Model", selection: optionalStringBinding(\.ttsModel, defaultValue: "gpt-4o-mini-tts")) {
-                            Text("gpt-4o-mini-tts (Expressive)").tag("gpt-4o-mini-tts")
-                            Text("tts-1 (Low Latency)").tag("tts-1")
-                            Text("tts-1-hd (HD)").tag("tts-1-hd")
-                        }
-                        .labelsHidden()
-                    }
-                    testVoiceButton
-                        .padding(.top, 16)
-                }
-                TextField(
-                    "Voice tone instructions (optional, e.g. Warm conversational tone, crisp pacing)",
-                    text: optionalTextBinding(\.ttsStyleInstructions)
-                )
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 11))
-                .onSubmit { viewModel.save() }
-                ttsKeychainRow(placeholder: "OpenAI API Key (sk-..., optional if already set in Providers)")
-
-            case .gemini:
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Gemini Prebuilt Voice")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        Picker("Gemini Voice", selection: optionalStringBinding(\.ttsVoiceName, defaultValue: "Kore")) {
-                            ForEach(["Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda", "Zephyr", "Orus"], id: \.self) { v in
-                                Text(v).tag(v)
-                            }
-                        }
-                        .labelsHidden()
-                    }
-                    testVoiceButton
-                        .padding(.top, 16)
-                }
-                ttsKeychainRow(placeholder: "Google Gemini API Key (optional if already set in Providers)")
-
-            case .elevenLabs:
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Preset Voice")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        Picker("ElevenLabs Voice", selection: optionalStringBinding(\.ttsVoiceName, defaultValue: "21m00Tcm4TlvDq8ikWAM")) {
-                            Text("Rachel (Warm Neutral)").tag("21m00Tcm4TlvDq8ikWAM")
-                            Text("Aria (Expressive)").tag("9BWtsMINqrJLrRacOk9x")
-                            Text("Sarah (Soft Conversational)").tag("EXAVITQu4vr4xnSDxMaL")
-                            Text("Roger (Confident)").tag("CwhRBWXzGAHq8TQ4Fs17")
-                            Text("Adam (Deep)").tag("pNInz6obpgDQGcFmaJgB")
-                            Text("Charlie (Casual)").tag("IKne3meq5aSn9XLyUdCD")
-                        }
-                        .labelsHidden()
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Custom Voice ID")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        TextField("Voice ID", text: optionalTextBinding(\.ttsVoiceName))
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11))
-                            .frame(width: 190)
-                            .onSubmit { viewModel.save() }
-                    }
-                    testVoiceButton
-                        .padding(.top, 16)
-                }
-                ttsKeychainRow(placeholder: "ElevenLabs API Key (xi-api-key)")
-
-            case .kokoroLocal:
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Local TTS Endpoint (OpenAI /v1/audio/speech)")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        TextField("http://127.0.0.1:8880/v1/audio/speech", text: optionalTextBinding(\.ttsBaseURL))
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11))
-                            .onSubmit { viewModel.save() }
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Voice")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        TextField("af_heart", text: optionalTextBinding(\.ttsVoiceName))
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11))
-                            .frame(width: 110)
-                            .onSubmit { viewModel.save() }
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Model")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        TextField("kokoro", text: optionalTextBinding(\.ttsModel))
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11))
-                            .frame(width: 110)
-                            .onSubmit { viewModel.save() }
-                    }
-                    testVoiceButton
-                        .padding(.top, 16)
-                }
-                ttsKeychainRow(placeholder: "Optional Bearer Token (leave blank for local unauthenticated servers)")
-
-            case .providerDefault:
-                VStack(alignment: .leading, spacing: 6) {
-                    if let voiceProf = viewModel.providerManager?.defaultProfile(for: .voice) {
-                        HStack(spacing: 8) {
-                            Label(
-                                "Active Voice Provider: \(voiceProf.name) (\(voiceProf.effectiveModel(for: .voice)))",
-                                systemImage: "waveform.circle.fill"
-                            )
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.orange)
-                            Spacer()
-                            testVoiceButton
-                        }
-                    } else {
-                        HStack(spacing: 8) {
-                            Label(
-                                "No Voice / TTS provider assigned in Providers & Models — falling back to macOS Built-in Voice.",
-                                systemImage: "info.circle"
-                            )
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            Spacer()
-                            testVoiceButton
-                        }
-                    }
-                    HStack(spacing: 8) {
-                        Text("Preferred Voice Name (optional)")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                        TextField("coral / Kore / af_heart", text: optionalTextBinding(\.ttsVoiceName))
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11))
-                            .frame(width: 180)
-                    }
-                }
-            }
-        }
-        .padding(10)
-        .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
-    }
-
-    private var testVoiceButton: some View {
-        Button {
-            viewModel.testVoice()
-        } label: {
-            Label(viewModel.isTestingVoice ? "Speaking…" : "Test Voice", systemImage: "speaker.wave.2")
-        }
-        .disabled(viewModel.isTestingVoice)
-    }
-
-    private func ttsKeychainRow(placeholder: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                SecureField(placeholder, text: $viewModel.ttsAPIKeyInput)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11))
-                Button("Save Key") {
-                    viewModel.saveTTSKey()
-                }
-                .disabled(viewModel.ttsAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                if viewModel.hasDedicatedTTSKey {
-                    Button("Clear") {
-                        viewModel.clearTTSKey()
-                    }
-                }
-            }
-            if viewModel.hasDedicatedTTSKey {
-                Label("Dedicated API key stored in macOS Keychain", systemImage: "lock.shield.fill")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.green)
-            } else if let reused = viewModel.reusingProviderKeyName {
-                Label("Reusing \(reused) API key from Providers (or enter a dedicated key above)", systemImage: "checkmark.seal.fill")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.cyan)
-            } else if viewModel.settings.ttsEngine != .kokoroLocal {
-                Label("No key configured yet — automatically falls back to macOS neural voice", systemImage: "info.circle")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.orange)
-            }
-        }
-    }
-
-    private func optionalStringBinding(_ keyPath: WritableKeyPath<WingsuitSettings, String?>, defaultValue: String) -> Binding<String> {
-        Binding(
-            get: {
-                let raw = viewModel.settings[keyPath: keyPath] ?? ""
-                return raw.isEmpty ? defaultValue : raw
-            },
-            set: { newVal in
-                let trimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
-                viewModel.settings[keyPath: keyPath] = trimmed.isEmpty ? nil : trimmed
-                viewModel.save()
-            }
-        )
-    }
-
-    private func optionalTextBinding(_ keyPath: WritableKeyPath<WingsuitSettings, String?>) -> Binding<String> {
-        Binding(
-            get: { viewModel.settings[keyPath: keyPath] ?? "" },
-            set: { newVal in
-                viewModel.settings[keyPath: keyPath] = newVal.isEmpty ? nil : newVal
-                viewModel.save()
-            }
-        )
     }
 
     private func shortcutRow(_ keys: String, _ desc: String) -> some View {

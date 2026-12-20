@@ -361,6 +361,7 @@ public struct DeviceFlowPrompt: Sendable, Equatable {
 }
 
 public enum ModelCapabilityTag: String, Codable, Sendable, CaseIterable, Hashable {
+    case liveDuplex = "live_duplex"
     case system1 = "system1"
     case system2 = "system2"
     case vision = "vision"
@@ -368,11 +369,93 @@ public enum ModelCapabilityTag: String, Codable, Sendable, CaseIterable, Hashabl
 
     public var displayName: String {
         switch self {
-        case .system1: return "System 1"
-        case .system2: return "System 2"
+        case .liveDuplex: return "Live Duplex"
+        case .system1: return "Fast Decision"
+        case .system2: return "Reasoner"
         case .vision: return "Vision"
-        case .voice: return "Voice"
+        case .voice: return "Voice / TTS"
         }
+    }
+}
+
+public enum ArchitectureRoleSlot: String, Codable, Sendable, CaseIterable, Identifiable {
+    case liveDuplex = "live_duplex"
+    case fastDecision = "fast_decision"
+    case reasoner = "reasoner"
+    case visionPlanner = "vision_planner"
+    case localModel = "local_model"
+    case voiceOutput = "voice_output"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .liveDuplex: return "Live Voice & Video Model"
+        case .fastDecision: return "Fast Decision Model"
+        case .reasoner: return "Reasoner Model"
+        case .visionPlanner: return "Vision Planner Model"
+        case .localModel: return "Local On-Device Model"
+        case .voiceOutput: return "Voice Output (TTS) Model"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .liveDuplex:
+            return "Streams real-time audio and 1 FPS screen frames with instant barge-in and async tool calls."
+        case .fastDecision:
+            return "Low-latency reflex model for quick UI clicks, navigation, and structured decisions."
+        case .reasoner:
+            return "Deep reasoning model for complex multi-step plans, code tasks, and recovery when escalated."
+        case .visionPlanner:
+            return "Multimodal vision model that inspects screen captures directly to pick actions."
+        case .localModel:
+            return "Private Apple Silicon local model (MLX, Ollama, LM Studio, or Apple Intelligence)."
+        case .voiceOutput:
+            return "Neural voice model used when talk-back uses Active Voice Provider."
+        }
+    }
+
+    public var icon: String {
+        switch self {
+        case .liveDuplex: return "waveform.circle.fill"
+        case .fastDecision: return "bolt.fill"
+        case .reasoner: return "brain.head.profile"
+        case .visionPlanner: return "eye.fill"
+        case .localModel: return "desktopcomputer"
+        case .voiceOutput: return "speaker.wave.2.fill"
+        }
+    }
+}
+
+public extension OperatingModeChoice {
+    var requiredModelSlots: [ArchitectureRoleSlot] {
+        switch self {
+        case .liveDuplex: return [.liveDuplex, .reasoner]
+        case .hybrid: return [.fastDecision, .reasoner, .voiceOutput]
+        case .omniVLM: return [.visionPlanner, .voiceOutput]
+        case .decisionFirst: return [.fastDecision, .reasoner, .voiceOutput]
+        case .localCascade: return [.localModel, .voiceOutput]
+        }
+    }
+}
+
+public struct RoleModelCandidate: Sendable, Equatable, Identifiable {
+    public let providerId: String
+    public let providerName: String
+    public let modelId: String
+    public let displayName: String
+    public let family: String
+    public let capabilities: [ModelCapabilityTag]
+    public let isProviderConfigured: Bool
+
+    public var id: String { "\(providerId)::\(modelId)" }
+    public var selectionRef: ModelSelectionRef { ModelSelectionRef(providerId: providerId, modelId: modelId) }
+
+    public var pickerLabel: String {
+        displayName.lowercased() == modelId.lowercased()
+            ? "\(providerName) · \(modelId)"
+            : "\(providerName) · \(displayName) (\(modelId))"
     }
 }
 
@@ -456,6 +539,12 @@ public struct DiscoveredModelInfo: Codable, Sendable, Equatable, Identifiable {
         ).capabilities
     }
 
+    public var supportsLiveDuplex: Bool {
+        capabilities.contains(.liveDuplex)
+            || id.lowercased().contains("gemini-live")
+            || id.lowercased().contains("live-duplex")
+            || id.lowercased().contains("realtime")
+    }
     public var supportsSystem1: Bool { capabilities.contains(.system1) }
     public var supportsSystem2: Bool { capabilities.contains(.system2) }
     public var supportsVision: Bool { capabilities.contains(.vision) || inputModalities.contains("image") }
@@ -1409,7 +1498,7 @@ public final class ProviderManager: @unchecked Sendable {
                         family: "Gemini Live",
                         roleHint: "Full-Duplex Audio-Visual (1 FPS Video + Async Tools)",
                         priority: 1,
-                        capabilities: [.system1, .system2, .vision, .voice],
+                        capabilities: [.liveDuplex, .system1, .system2, .vision, .voice],
                         inputModalities: ["text", "image", "video", "audio"],
                         outputModalities: ["text", "audio"]
                     ),
@@ -1419,7 +1508,7 @@ public final class ProviderManager: @unchecked Sendable {
                         family: "Gemini Live",
                         roleHint: "Full-Duplex Streaming (Bidi / Live Interactions)",
                         priority: 2,
-                        capabilities: [.system1, .system2, .vision, .voice],
+                        capabilities: [.liveDuplex, .system1, .system2, .vision, .voice],
                         inputModalities: ["text", "image", "video", "audio"],
                         outputModalities: ["text", "audio"]
                     ),
@@ -2417,6 +2506,7 @@ public final class ProviderManager: @unchecked Sendable {
         ))
 
         var caps: [ModelCapabilityTag] = []
+        if isGeminiLive || slugLower.contains("realtime") { caps.append(.liveDuplex) }
         if isFastSys1 { caps.append(.system1) }
         if isDeepSys2 { caps.append(.system2) }
         if hasVision { caps.append(.vision) }
@@ -2678,6 +2768,200 @@ public final class ProviderManager: @unchecked Sendable {
 
     private static func parseDiscoveredModels(from data: Data) -> [String] {
         parseRichModelsPayload(from: data).map(\.id)
+    }
+
+    public static func isDedicatedVoiceOnly(_ info: DiscoveredModelInfo) -> Bool {
+        if info.supportsLiveDuplex { return false }
+        let slug = info.id.lowercased()
+        let outMods = Set(info.outputModalities.map { $0.lowercased() })
+        return (info.supportsVoice && !info.supportsSystem1 && !info.supportsSystem2)
+            || (outMods.contains("audio") && !outMods.contains("text") && !outMods.isEmpty)
+            || slug.contains("tts")
+            || slug.contains("kokoro")
+            || slug.contains("orpheus")
+            || slug.contains("whisper")
+    }
+
+    public func effectiveModelCatalog(for prof: ProviderProfile) -> [DiscoveredModelInfo] {
+        var catalog = prof.availableModelCatalog
+        var seen = Set(catalog.map(\.id))
+
+        let extraSlugs = prof.availableModels + [prof.defaultModel, prof.system1Model ?? "", prof.voiceModel ?? ""]
+        for raw in extraSlugs {
+            let slug = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !slug.isEmpty, slug != "default", !seen.contains(slug) else { continue }
+            seen.insert(slug)
+            let inferred = Self.inferModelCapabilities(slug: slug, displayName: slug)
+            catalog.append(DiscoveredModelInfo(
+                id: slug,
+                displayName: slug,
+                family: inferred.family,
+                roleHint: inferred.roleHint,
+                priority: 50,
+                capabilities: inferred.capabilities
+            ))
+        }
+        return catalog
+    }
+
+    public func candidates(for slot: ArchitectureRoleSlot, includeUnconfigured: Bool = false) -> [RoleModelCandidate] {
+        let localKinds: Set<ProviderKind> = [.mlxLocal, .ollama, .lmStudio, .appleIntelligence]
+        var result: [RoleModelCandidate] = []
+        var seenIds = Set<String>()
+
+        for prof in allProfiles() where prof.enabled && prof.category != .localCodingAgents {
+            let configured = isProfileConfigured(prof)
+            if !includeUnconfigured && !configured {
+                continue
+            }
+            if slot == .localModel && !localKinds.contains(prof.kind) {
+                continue
+            }
+
+            let catalog = effectiveModelCatalog(for: prof)
+            for item in catalog {
+                let dedicatedVoice = Self.isDedicatedVoiceOnly(item)
+                let matches: Bool
+                switch slot {
+                case .liveDuplex:
+                    matches = item.supportsLiveDuplex
+                case .fastDecision:
+                    matches = item.supportsSystem1 && !dedicatedVoice
+                case .reasoner:
+                    matches = item.supportsSystem2 && !dedicatedVoice
+                case .visionPlanner:
+                    matches = item.supportsVision && !dedicatedVoice
+                case .localModel:
+                    matches = localKinds.contains(prof.kind) && !dedicatedVoice
+                case .voiceOutput:
+                    matches = item.supportsVoice
+                }
+                guard matches else { continue }
+                let key = "\(prof.id)::\(item.id)"
+                guard seenIds.insert(key).inserted else { continue }
+                result.append(RoleModelCandidate(
+                    providerId: prof.id,
+                    providerName: prof.name,
+                    modelId: item.id,
+                    displayName: item.displayName,
+                    family: item.family,
+                    capabilities: item.capabilities,
+                    isProviderConfigured: configured
+                ))
+            }
+        }
+
+        return result.sorted { lhs, rhs in
+            if lhs.isProviderConfigured != rhs.isProviderConfigured {
+                return lhs.isProviderConfigured && !rhs.isProviderConfigured
+            }
+            if slot == .voiceOutput {
+                let lDedicated = lhs.capabilities == [.voice] || lhs.modelId.lowercased().contains("tts")
+                let rDedicated = rhs.capabilities == [.voice] || rhs.modelId.lowercased().contains("tts")
+                if lDedicated != rDedicated { return lDedicated && !rDedicated }
+            }
+            if lhs.providerName != rhs.providerName {
+                return lhs.providerName.localizedCaseInsensitiveCompare(rhs.providerName) == .orderedAscending
+            }
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
+    }
+
+    /// Populates missing role selections from currently active defaults so new Role UI reflects current config cleanly.
+    public func resolvedAssignments(from existing: RoleModelAssignments) -> RoleModelAssignments {
+        var next = existing
+        if next.duplexModel == nil, let firstDuplex = candidates(for: .liveDuplex).first {
+            next.duplexModel = firstDuplex.selectionRef
+        }
+        if next.fastDecisionModel == nil, let s1 = defaultProfile(for: .system1) {
+            next.fastDecisionModel = ModelSelectionRef(providerId: s1.id, modelId: s1.effectiveModel(for: .system1))
+        }
+        if next.reasonerModel == nil, let s2 = defaultProfile(for: .system2) {
+            next.reasonerModel = ModelSelectionRef(providerId: s2.id, modelId: s2.effectiveModel(for: .system2))
+        }
+        if next.visionPlannerModel == nil {
+            if let s2 = defaultProfile(for: .system2),
+               let catMatch = effectiveModelCatalog(for: s2).first(where: { $0.id == s2.effectiveModel(for: .system2) && $0.supportsVision }) {
+                next.visionPlannerModel = ModelSelectionRef(providerId: s2.id, modelId: catMatch.id)
+            } else if let firstVision = candidates(for: .visionPlanner).first {
+                next.visionPlannerModel = firstVision.selectionRef
+            }
+        }
+        if next.localModel == nil, let firstLocal = candidates(for: .localModel).first {
+            next.localModel = firstLocal.selectionRef
+        }
+        if next.ttsModel == nil, let v = defaultProfile(for: .voice) {
+            next.ttsModel = ModelSelectionRef(providerId: v.id, modelId: v.effectiveModel(for: .voice))
+        }
+        return next
+    }
+
+    /// Synchronizes role selections into active provider defaults (`isDefaultSystem1` / `isDefaultSystem2` / `isDefaultVoice`)
+    /// so all existing Layer 3 engines and VoiceFeedbackController pick up changes immediately.
+    public func applyRoleAssignments(_ assignments: RoleModelAssignments, for mode: OperatingModeChoice) {
+        let fastRef: ModelSelectionRef?
+        let reasonerRef: ModelSelectionRef?
+        switch mode {
+        case .liveDuplex:
+            fastRef = assignments.fastDecisionModel ?? assignments.duplexModel
+            reasonerRef = assignments.reasonerModel
+        case .hybrid, .decisionFirst:
+            fastRef = assignments.fastDecisionModel
+            reasonerRef = assignments.reasonerModel
+        case .omniVLM:
+            fastRef = assignments.visionPlannerModel
+            reasonerRef = assignments.visionPlannerModel ?? assignments.reasonerModel
+        case .localCascade:
+            fastRef = assignments.localModel
+            reasonerRef = assignments.localModel
+        }
+
+        let didChange = lock.withLock { state -> Bool in
+            var changed = false
+            if let ref = fastRef, state.profiles[ref.providerId] != nil {
+                for key in state.profiles.keys {
+                    let shouldBeDefault = (key == ref.providerId)
+                    if state.profiles[key]?.isDefaultSystem1 != shouldBeDefault {
+                        state.profiles[key]?.isDefaultSystem1 = shouldBeDefault
+                        changed = true
+                    }
+                }
+                if state.profiles[ref.providerId]?.system1Model != ref.modelId {
+                    state.profiles[ref.providerId]?.system1Model = ref.modelId
+                    changed = true
+                }
+            }
+            if let ref = reasonerRef, state.profiles[ref.providerId] != nil {
+                for key in state.profiles.keys {
+                    let shouldBeDefault = (key == ref.providerId)
+                    if state.profiles[key]?.isDefaultSystem2 != shouldBeDefault {
+                        state.profiles[key]?.isDefaultSystem2 = shouldBeDefault
+                        changed = true
+                    }
+                }
+                if state.profiles[ref.providerId]?.defaultModel != ref.modelId {
+                    state.profiles[ref.providerId]?.defaultModel = ref.modelId
+                    changed = true
+                }
+            }
+            if let ref = assignments.ttsModel, state.profiles[ref.providerId] != nil {
+                for key in state.profiles.keys {
+                    let shouldBeDefault = (key == ref.providerId)
+                    if state.profiles[key]?.isDefaultVoice != shouldBeDefault {
+                        state.profiles[key]?.isDefaultVoice = shouldBeDefault
+                        changed = true
+                    }
+                }
+                if state.profiles[ref.providerId]?.voiceModel != ref.modelId {
+                    state.profiles[ref.providerId]?.voiceModel = ref.modelId
+                    changed = true
+                }
+            }
+            return changed
+        }
+        if didChange {
+            try? persistLockedProfiles()
+        }
     }
 
     private func apiKeyAccount(_ profileId: String) -> String {

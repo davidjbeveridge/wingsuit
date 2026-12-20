@@ -213,21 +213,21 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         settingsItem.target = self
         rootMenu.addItem(settingsItem)
 
-        let generalItem = NSMenuItem(title: "  General & Voice…", action: #selector(openGeneralSettings), keyEquivalent: "")
-        generalItem.target = self
-        rootMenu.addItem(generalItem)
-
         let providersItem = NSMenuItem(title: "  Providers & Models…", action: #selector(openProvidersSettings), keyEquivalent: "")
         providersItem.target = self
         rootMenu.addItem(providersItem)
 
+        let modeItem = NSMenuItem(title: "  Mode & Behavior…", action: #selector(openModeSettings), keyEquivalent: "")
+        modeItem.target = self
+        rootMenu.addItem(modeItem)
+
+        let rolesItem = NSMenuItem(title: "  Model Roles…", action: #selector(openModelRolesSettings), keyEquivalent: "")
+        rolesItem.target = self
+        rootMenu.addItem(rolesItem)
+
         let routinesItem = NSMenuItem(title: "  Routines & Agents…", action: #selector(openRoutinesSettings), keyEquivalent: "")
         routinesItem.target = self
         rootMenu.addItem(routinesItem)
-
-        let modesEditorItem = NSMenuItem(title: "  Modes…", action: #selector(openModeEditorSettings), keyEquivalent: "")
-        modesEditorItem.target = self
-        rootMenu.addItem(modesEditorItem)
 
         let mcpItem = NSMenuItem(title: "  MCP & Diagnostics…", action: #selector(openMCPSettings), keyEquivalent: "")
         mcpItem.target = self
@@ -351,20 +351,20 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         NSWorkspace.shared.open(WingsuitConfig.modesDirectory)
     }
 
-    @objc private func openGeneralSettings() {
-        onOpenSettings(.general)
+    @objc private func openModeSettings() {
+        onOpenSettings(.mode)
     }
 
     @objc private func openProvidersSettings() {
         onOpenSettings(.providers)
     }
 
-    @objc private func openRoutinesSettings() {
-        onOpenSettings(.routines)
+    @objc private func openModelRolesSettings() {
+        onOpenSettings(.modelRoles)
     }
 
-    @objc private func openModeEditorSettings() {
-        onOpenSettings(.modes)
+    @objc private func openRoutinesSettings() {
+        onOpenSettings(.routines)
     }
 
     @objc private func openMCPSettings() {
