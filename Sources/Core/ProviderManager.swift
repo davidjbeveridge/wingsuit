@@ -381,9 +381,8 @@ public enum ModelCapabilityTag: String, Codable, Sendable, CaseIterable, Hashabl
 public enum ArchitectureRoleSlot: String, Codable, Sendable, CaseIterable, Identifiable {
     case liveDuplex = "live_duplex"
     case fastDecision = "fast_decision"
+    case visualSpatial = "visual_spatial"
     case reasoner = "reasoner"
-    case visionPlanner = "vision_planner"
-    case localModel = "local_model"
     case voiceOutput = "voice_output"
 
     public var id: String { rawValue }
@@ -391,26 +390,30 @@ public enum ArchitectureRoleSlot: String, Codable, Sendable, CaseIterable, Ident
     public var displayName: String {
         switch self {
         case .liveDuplex: return "Live Voice & Video Model"
-        case .fastDecision: return "Fast Decision Model"
-        case .reasoner: return "Reasoner Model"
-        case .visionPlanner: return "Vision Planner Model"
-        case .localModel: return "Local On-Device Model"
+        case .fastDecision: return "Fast Decision / Router"
+        case .visualSpatial: return "Visual / Spatial Grounder"
+        case .reasoner: return "Deep Reasoner / Planner"
         case .voiceOutput: return "Voice Output (TTS) Model"
         }
+    }
+
+    public func displayName(for mode: OperatingModeChoice) -> String {
+        if self == .liveDuplex && mode == .hybrid {
+            return "Live Audio Front-End Model"
+        }
+        return displayName
     }
 
     public var subtitle: String {
         switch self {
         case .liveDuplex:
-            return "Streams real-time audio and 1 FPS screen frames with instant barge-in and async tool calls."
+            return "Streams real-time audio (plus 1 FPS screen frames in Live Duplex) with instant barge-in."
         case .fastDecision:
-            return "Low-latency reflex model for quick UI clicks, navigation, and structured decisions."
+            return "Optional sub-200ms text/decision reflex for quick intent routing, UI clicks, and navigation."
+        case .visualSpatial:
+            return "Optional VLM or spatial grounding model for screen-aware control and visual targeting."
         case .reasoner:
-            return "Deep reasoning model for complex multi-step plans, code tasks, and recovery when escalated."
-        case .visionPlanner:
-            return "Multimodal vision model that inspects screen captures directly to pick actions."
-        case .localModel:
-            return "Private Apple Silicon local model (MLX, Ollama, LM Studio, or Apple Intelligence)."
+            return "Deep planning model for complex multi-step goals, code tasks, and recovery when escalated."
         case .voiceOutput:
             return "Neural voice model used when talk-back uses Active Voice Provider."
         }
@@ -420,23 +423,50 @@ public enum ArchitectureRoleSlot: String, Codable, Sendable, CaseIterable, Ident
         switch self {
         case .liveDuplex: return "waveform.circle.fill"
         case .fastDecision: return "bolt.fill"
+        case .visualSpatial: return "viewfinder"
         case .reasoner: return "brain.head.profile"
-        case .visionPlanner: return "eye.fill"
-        case .localModel: return "desktopcomputer"
         case .voiceOutput: return "speaker.wave.2.fill"
+        }
+    }
+
+    public var isOptional: Bool {
+        switch self {
+        case .fastDecision, .visualSpatial: return true
+        case .liveDuplex, .reasoner, .voiceOutput: return false
+        }
+    }
+
+    public func isOptional(in mode: OperatingModeChoice) -> Bool {
+        switch mode {
+        case .liveDuplex:
+            return self == .reasoner
+        case .hybrid:
+            return self == .fastDecision || self == .visualSpatial || self == .reasoner
         }
     }
 }
 
 public extension OperatingModeChoice {
-    var requiredModelSlots: [ArchitectureRoleSlot] {
+    var cognitiveModelSlots: [ArchitectureRoleSlot] {
         switch self {
         case .liveDuplex: return [.liveDuplex, .reasoner]
-        case .hybrid: return [.fastDecision, .reasoner, .voiceOutput]
-        case .omniVLM: return [.visionPlanner, .voiceOutput]
-        case .decisionFirst: return [.fastDecision, .reasoner, .voiceOutput]
-        case .localCascade: return [.localModel, .voiceOutput]
+        case .hybrid: return [.fastDecision, .visualSpatial, .reasoner]
         }
+    }
+
+    func requiredModelSlots(audioIO: AudioIOMode) -> [ArchitectureRoleSlot] {
+        switch self {
+        case .liveDuplex:
+            return audioIO == .sttTTS ? [.liveDuplex, .reasoner, .voiceOutput] : [.liveDuplex, .reasoner]
+        case .hybrid:
+            return audioIO == .liveAudio
+                ? [.liveDuplex, .fastDecision, .visualSpatial, .reasoner]
+                : [.fastDecision, .visualSpatial, .reasoner, .voiceOutput]
+        }
+    }
+
+    var requiredModelSlots: [ArchitectureRoleSlot] {
+        requiredModelSlots(audioIO: defaultAudioIO)
     }
 }
 
@@ -2507,11 +2537,11 @@ public final class ProviderManager: @unchecked Sendable {
 
         let isFastSys1 = isGeminiLive || (!isDedicatedVoiceOnly && (
             modelType?.lowercased() == "vlm"
-            || ["luna", "terra", "sol", "flash", "mini", "haiku", "instant", "fast", "lite", "nano", "small", "3b", "4b", "7b", "8b", "9b", "14b"].contains(where: { slugLower.contains($0) })
+            || ["luna", "terra", "sol", "flash", "mini", "haiku", "instant", "fast", "lite", "nano", "small", "3b", "4b", "7b", "8b", "9b", "14b", "systemlanguagemodel"].contains(where: { slugLower.contains($0) })
         ))
 
         let isDeepSys2 = isGeminiLive || (!isDedicatedVoiceOnly && (
-            ["astra", "sol", "terra", "pro", "opus", "sonnet", "max", "ultra", "o3", "o4", "r1", "thinking", "reasoner", "70b", "72b", "405b", "gpt-4.1", "gpt-5", "gpt-6", "deepseek", "claude", "gemini"].contains(where: { slugLower.contains($0) })
+            ["astra", "sol", "terra", "pro", "opus", "sonnet", "max", "ultra", "o3", "o4", "r1", "thinking", "reasoner", "70b", "72b", "405b", "gpt-4.1", "gpt-5", "gpt-6", "deepseek", "claude", "gemini", "systemlanguagemodel"].contains(where: { slugLower.contains($0) })
             || !isFastSys1
         ))
 
@@ -2814,17 +2844,30 @@ public final class ProviderManager: @unchecked Sendable {
         return catalog
     }
 
-    public func candidates(for slot: ArchitectureRoleSlot, includeUnconfigured: Bool = false) -> [RoleModelCandidate] {
+    public func isLocalProfile(_ profile: ProviderProfile) -> Bool {
         let localKinds: Set<ProviderKind> = [.mlxLocal, .ollama, .lmStudio, .appleIntelligence]
+        return localKinds.contains(profile.kind)
+    }
+
+    public func profileAndModel(for ref: ModelSelectionRef?) -> (profile: ProviderProfile, modelId: String)? {
+        guard let ref, let prof = profile(id: ref.providerId) else { return nil }
+        return (prof, ref.modelId)
+    }
+
+    public func candidates(
+        for slot: ArchitectureRoleSlot,
+        includeUnconfigured: Bool = false,
+        localOnly: Bool = false
+    ) -> [RoleModelCandidate] {
         var result: [RoleModelCandidate] = []
         var seenIds = Set<String>()
 
         for prof in allProfiles() where prof.enabled && prof.category != .localCodingAgents {
-            let configured = isProfileConfigured(prof)
-            if !includeUnconfigured && !configured {
+            if localOnly && !isLocalProfile(prof) {
                 continue
             }
-            if slot == .localModel && !localKinds.contains(prof.kind) {
+            let configured = isProfileConfigured(prof)
+            if !includeUnconfigured && !configured {
                 continue
             }
 
@@ -2837,12 +2880,10 @@ public final class ProviderManager: @unchecked Sendable {
                     matches = item.supportsLiveDuplex
                 case .fastDecision:
                     matches = item.supportsSystem1 && !dedicatedVoice
+                case .visualSpatial:
+                    matches = item.supportsVision && !dedicatedVoice
                 case .reasoner:
                     matches = item.supportsSystem2 && !dedicatedVoice
-                case .visionPlanner:
-                    matches = item.supportsVision && !dedicatedVoice
-                case .localModel:
-                    matches = localKinds.contains(prof.kind) && !dedicatedVoice
                 case .voiceOutput:
                     matches = item.supportsVoice
                 }
@@ -2865,6 +2906,15 @@ public final class ProviderManager: @unchecked Sendable {
             if lhs.isProviderConfigured != rhs.isProviderConfigured {
                 return lhs.isProviderConfigured && !rhs.isProviderConfigured
             }
+            if slot == .visualSpatial {
+                let isSpatialKeyword: (RoleModelCandidate) -> Bool = { cand in
+                    let low = cand.modelId.lowercased()
+                    return low.contains("terra") || low.contains("-vl") || low.contains("vision") || low.contains("ui-tars") || low.contains("lfm") || low.contains("flash")
+                }
+                let ls = isSpatialKeyword(lhs)
+                let rs = isSpatialKeyword(rhs)
+                if ls != rs { return ls && !rs }
+            }
             if slot == .voiceOutput {
                 let lDedicated = lhs.capabilities == [.voice] || lhs.modelId.lowercased().contains("tts")
                 let rDedicated = rhs.capabilities == [.voice] || rhs.modelId.lowercased().contains("tts")
@@ -2877,53 +2927,145 @@ public final class ProviderManager: @unchecked Sendable {
         }
     }
 
-    /// Populates missing role selections from currently active defaults so new Role UI reflects current config cleanly.
-    public func resolvedAssignments(from existing: RoleModelAssignments) -> RoleModelAssignments {
+    /// Populates missing role selections from currently active defaults when roles have not yet been explicitly customized.
+    public func resolvedAssignments(from existing: RoleModelAssignments, localOnly: Bool = false) -> RoleModelAssignments {
         var next = existing
-        if next.duplexModel == nil, let firstDuplex = candidates(for: .liveDuplex).first {
+        if next.duplexModel == nil && !localOnly,
+           let firstDuplex = candidates(for: .liveDuplex, localOnly: false).first {
             next.duplexModel = firstDuplex.selectionRef
         }
-        if next.fastDecisionModel == nil, let s1 = defaultProfile(for: .system1) {
-            next.fastDecisionModel = ModelSelectionRef(providerId: s1.id, modelId: s1.effectiveModel(for: .system1))
+        guard !existing.hasCustomizedRoles else {
+            return next
         }
-        if next.reasonerModel == nil, let s2 = defaultProfile(for: .system2) {
-            next.reasonerModel = ModelSelectionRef(providerId: s2.id, modelId: s2.effectiveModel(for: .system2))
-        }
-        if next.visionPlannerModel == nil {
-            if let s2 = defaultProfile(for: .system2),
-               let catMatch = effectiveModelCatalog(for: s2).first(where: { $0.id == s2.effectiveModel(for: .system2) && $0.supportsVision }) {
-                next.visionPlannerModel = ModelSelectionRef(providerId: s2.id, modelId: catMatch.id)
-            } else if let firstVision = candidates(for: .visionPlanner).first {
-                next.visionPlannerModel = firstVision.selectionRef
+
+        if next.fastDecisionModel == nil {
+            if let s1 = defaultProfile(for: .system1), !localOnly || isLocalProfile(s1) {
+                next.fastDecisionModel = ModelSelectionRef(providerId: s1.id, modelId: s1.effectiveModel(for: .system1))
+            } else if let firstFast = candidates(for: .fastDecision, localOnly: localOnly).first {
+                next.fastDecisionModel = firstFast.selectionRef
             }
         }
-        if next.localModel == nil, let firstLocal = candidates(for: .localModel).first {
-            next.localModel = firstLocal.selectionRef
+        if next.visualSpatialModel == nil {
+            if let firstVisual = candidates(for: .visualSpatial, localOnly: localOnly).first {
+                next.visualSpatialModel = firstVisual.selectionRef
+            }
         }
-        if next.ttsModel == nil, let v = defaultProfile(for: .voice) {
+        if next.reasonerModel == nil {
+            if let s2 = defaultProfile(for: .system2), !localOnly || isLocalProfile(s2) {
+                next.reasonerModel = ModelSelectionRef(providerId: s2.id, modelId: s2.effectiveModel(for: .system2))
+            } else if let firstReasoner = candidates(for: .reasoner, localOnly: localOnly).first {
+                next.reasonerModel = firstReasoner.selectionRef
+            }
+        }
+        if next.ttsModel == nil && !localOnly, let v = defaultProfile(for: .voice) {
             next.ttsModel = ModelSelectionRef(providerId: v.id, modelId: v.effectiveModel(for: .voice))
         }
         return next
     }
 
+    public func applyPreset(_ preset: HybridStackPreset, to settings: inout WingsuitSettings) {
+        settings.operatingMode = .hybrid
+        settings.cognitiveEngine = .hybrid
+        settings.roleAssignments.hasCustomizedRoles = true
+
+        let localFast = candidates(for: .fastDecision, localOnly: true)
+        let preferredLocalFast = localFast.first(where: { $0.providerId == "wingsuit-local-mlx" })
+            ?? localFast.first(where: { $0.providerId == "apple-intelligence" })
+            ?? localFast.first
+
+        let allVisual = candidates(for: .visualSpatial, localOnly: false)
+        let localVisual = candidates(for: .visualSpatial, localOnly: true)
+        let allReasoners = candidates(for: .reasoner, localOnly: false)
+        let localReasoners = candidates(for: .reasoner, localOnly: true)
+        let cloudReasoner = allReasoners.first { cand in
+            guard let prof = profile(id: cand.providerId) else { return false }
+            return !isLocalProfile(prof)
+        } ?? allReasoners.first
+
+        switch preset {
+        case .localFastCloudReasoner:
+            settings.localOnlyGuard = false
+            settings.audioIOMode = .sttTTS
+            settings.roleAssignments.fastDecisionModel = preferredLocalFast?.selectionRef
+                ?? candidates(for: .fastDecision, localOnly: false).first?.selectionRef
+            settings.roleAssignments.visualSpatialModel = allVisual.first?.selectionRef
+            settings.roleAssignments.reasonerModel = cloudReasoner?.selectionRef
+
+        case .allLocal:
+            settings.localOnlyGuard = true
+            settings.audioIOMode = .sttTTS
+            settings.roleAssignments.fastDecisionModel = preferredLocalFast?.selectionRef
+            settings.roleAssignments.visualSpatialModel = localVisual.first?.selectionRef
+            settings.roleAssignments.reasonerModel = localReasoners.first(where: { $0.providerId == "wingsuit-local-mlx" })?.selectionRef
+                ?? localReasoners.first(where: { $0.providerId == "local-ollama" })?.selectionRef
+                ?? localReasoners.first?.selectionRef
+            if [.openAI, .gemini, .elevenLabs, .providerDefault].contains(settings.ttsEngine) {
+                settings.ttsEngine = .appleAVSpeech
+            }
+            if let ttsRef = settings.roleAssignments.ttsModel,
+               let ttsProf = profile(id: ttsRef.providerId),
+               !isLocalProfile(ttsProf) {
+                settings.roleAssignments.ttsModel = nil
+            }
+
+        case .directVision:
+            settings.localOnlyGuard = false
+            settings.audioIOMode = .sttTTS
+            settings.roleAssignments.fastDecisionModel = nil
+            settings.roleAssignments.visualSpatialModel = allVisual.first?.selectionRef
+                ?? candidates(for: .visualSpatial, includeUnconfigured: true, localOnly: false).first?.selectionRef
+            settings.roleAssignments.reasonerModel = cloudReasoner?.selectionRef
+                ?? settings.roleAssignments.visualSpatialModel
+
+        case .liveAudioHybrid:
+            settings.localOnlyGuard = false
+            settings.audioIOMode = .liveAudio
+            if settings.roleAssignments.duplexModel == nil {
+                settings.roleAssignments.duplexModel = candidates(for: .liveDuplex, includeUnconfigured: false).first?.selectionRef
+                    ?? candidates(for: .liveDuplex, includeUnconfigured: true).first?.selectionRef
+            }
+            if settings.roleAssignments.fastDecisionModel == nil {
+                settings.roleAssignments.fastDecisionModel = preferredLocalFast?.selectionRef
+                    ?? candidates(for: .fastDecision, localOnly: false).first?.selectionRef
+            }
+            if settings.roleAssignments.visualSpatialModel == nil {
+                settings.roleAssignments.visualSpatialModel = allVisual.first?.selectionRef
+            }
+            if settings.roleAssignments.reasonerModel == nil {
+                settings.roleAssignments.reasonerModel = cloudReasoner?.selectionRef
+            }
+        }
+    }
+
     /// Synchronizes role selections into active provider defaults (`isDefaultSystem1` / `isDefaultSystem2` / `isDefaultVoice`)
     /// so all existing Layer 3 engines and VoiceFeedbackController pick up changes immediately.
-    public func applyRoleAssignments(_ assignments: RoleModelAssignments, for mode: OperatingModeChoice) {
-        let fastRef: ModelSelectionRef?
-        let reasonerRef: ModelSelectionRef?
+    public func applyRoleAssignments(
+        _ assignments: RoleModelAssignments,
+        for mode: OperatingModeChoice,
+        localOnly: Bool = false
+    ) {
+        let rawFast: ModelSelectionRef?
+        let rawReasoner: ModelSelectionRef?
         switch mode {
         case .liveDuplex:
-            fastRef = assignments.fastDecisionModel ?? assignments.duplexModel
-            reasonerRef = assignments.reasonerModel
-        case .hybrid, .decisionFirst:
-            fastRef = assignments.fastDecisionModel
-            reasonerRef = assignments.reasonerModel
-        case .omniVLM:
-            fastRef = assignments.visionPlannerModel
-            reasonerRef = assignments.visionPlannerModel ?? assignments.reasonerModel
-        case .localCascade:
-            fastRef = assignments.localModel
-            reasonerRef = assignments.localModel
+            rawFast = assignments.fastDecisionModel ?? assignments.duplexModel
+            rawReasoner = assignments.reasonerModel
+        case .hybrid:
+            rawFast = assignments.fastDecisionModel ?? assignments.visualSpatialModel
+            rawReasoner = assignments.reasonerModel ?? assignments.visualSpatialModel
+        }
+
+        let fastRef = rawFast.flatMap { ref -> ModelSelectionRef? in
+            if localOnly, let prof = profile(id: ref.providerId), !isLocalProfile(prof) { return nil }
+            return ref
+        }
+        let reasonerRef = rawReasoner.flatMap { ref -> ModelSelectionRef? in
+            if localOnly, let prof = profile(id: ref.providerId), !isLocalProfile(prof) { return nil }
+            return ref
+        }
+        let voiceRef = assignments.ttsModel.flatMap { ref -> ModelSelectionRef? in
+            if localOnly, let prof = profile(id: ref.providerId), !isLocalProfile(prof) { return nil }
+            return ref
         }
 
         let didChange = lock.withLock { state -> Bool in
@@ -2954,7 +3096,7 @@ public final class ProviderManager: @unchecked Sendable {
                     changed = true
                 }
             }
-            if let ref = assignments.ttsModel, state.profiles[ref.providerId] != nil {
+            if let ref = voiceRef, state.profiles[ref.providerId] != nil {
                 for key in state.profiles.keys {
                     let shouldBeDefault = (key == ref.providerId)
                     if state.profiles[key]?.isDefaultVoice != shouldBeDefault {

@@ -9,6 +9,27 @@ import WingsuitRouting
 /// to Google Gemini Live (`gemini-live-duplex-1` / `gemini-live-1`), playing 24 kHz audio replies
 /// with `<15ms` barge-in flush and executing declared desktop/agent/MCP tools through the Layer 4/5 Kernel.
 public final class LiveDuplexOrchestrator: @unchecked Sendable {
+    public static func hybridFrontEndToolDeclarations() -> [[String: Any]] {
+        [[
+            "function_declarations": [
+                [
+                    "name": "run_wingsuit_command",
+                    "description": "Execute a desktop UI action, app launch/switch, calendar lookup, screen inspection, coding agent task, or routine through Wingsuit's Hybrid Cognitive Stack.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "utterance": [
+                                "type": "string",
+                                "description": "Clear user command or question to execute on the desktop/Hybrid Stack"
+                            ]
+                        ],
+                        "required": ["utterance"]
+                    ]
+                ]
+            ]
+        ]]
+    }
+
     public static func clientToolDeclarations() -> [[String: Any]] {
         [[
             "function_declarations": [
@@ -260,6 +281,8 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
         var idleSleepTask: Task<Void, Never>?
         var transcriptBuffer = ""
         var systemInstruction = ""
+        var includeVideoFrames: Bool = true
+        var hybridDelegate: (@Sendable (String) async -> String)?
         var onAutoDisable: (@Sendable () -> Void)?
     }
 
@@ -325,7 +348,7 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
             let t = state.idleSleepTask
             if pressed {
                 state.idleSleepTask = nil
-                return (state.isActive, state.session, false, 0, t)
+                return (state.isActive && state.includeVideoFrames, state.session, false, 0, t)
             } else {
                 let delay = max(5, settingsStore?.current().liveDuplexIdleSleepSec ?? 45)
                 return (false, nil, state.isActive && state.isPushToTalkMode, delay, t)
@@ -353,7 +376,12 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
     }
 
     @discardableResult
-    public func start(mode: ModeManifest, profile: WorkspaceProfile) async -> Bool {
+    public func start(
+        mode: ModeManifest,
+        profile: WorkspaceProfile,
+        includeVideoFrames: Bool = true,
+        hybridDelegate: (@Sendable (String) async -> String)? = nil
+    ) async -> Bool {
         stop()
 
         let resolved = resolveGeminiCredentialsAndModel()
@@ -375,7 +403,7 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
             hudSink.pushCard(CoachCard(
                 title: "Google Gemini Key Needed",
                 bullets: [
-                    "Live Duplex requires a Google Gemini API key or OAuth sign-in.",
+                    "Live Audio / Duplex requires a Google Gemini API key or OAuth sign-in.",
                     "Open Settings -> Providers & Models -> Google Gemini to configure."
                 ],
                 accentHex: "#F59E0B",
@@ -388,7 +416,10 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
         }
 
         let initialWorld = await screenDriver.captureWorldState(includeFrame: false)
-        let instruction = buildSystemInstruction(mode: mode, profile: profile, world: initialWorld)
+        let instruction = includeVideoFrames
+            ? buildSystemInstruction(mode: mode, profile: profile, world: initialWorld)
+            : buildHybridAudioInstruction(mode: mode, profile: profile, world: initialWorld)
+        let tools = includeVideoFrames ? Self.clientToolDeclarations() : Self.hybridFrontEndToolDeclarations()
         let session = GeminiLiveDuplexSession(model: resolved.model, headers: headers)
 
         lock.withLock { state in
@@ -400,6 +431,8 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
             state.sessionStartedAt = Date()
             state.systemInstruction = instruction
             state.transcriptBuffer = ""
+            state.includeVideoFrames = includeVideoFrames
+            state.hybridDelegate = hybridDelegate
             state.isActive = true
         }
 
@@ -407,12 +440,12 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
             try await session.connect(
                 systemInstruction: instruction,
                 voiceName: "Puck",
-                tools: Self.clientToolDeclarations(),
+                tools: tools,
                 responseModalities: ["AUDIO", "TEXT"]
             )
         } catch {
             hudSink.pushCard(CoachCard(
-                title: "Live Duplex Connection Failed",
+                title: includeVideoFrames ? "Live Duplex Connection Failed" : "Live Audio Connection Failed",
                 bullets: [error.localizedDescription],
                 accentHex: "#EF4444",
                 ttlSeconds: 5.5
@@ -424,7 +457,7 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
         startBackgroundLoops(session: session)
         eventBus.publish(.liveDuplexToggled(true))
         hudSink.updateStatus(.listening)
-        WingsuitLog.app.notice("LiveDuplexOrchestrator started with model \(resolved.model, privacy: .public)")
+        WingsuitLog.app.notice("LiveDuplexOrchestrator started (video=\(includeVideoFrames, privacy: .public), model=\(resolved.model, privacy: .public))")
         return true
     }
 
@@ -485,6 +518,17 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
         mode: ModeManifest,
         profile: WorkspaceProfile
     ) async -> (outcome: ActionPipelineOutcome, sentResult: Bool) {
+        if name == "run_wingsuit_command", let delegate = lock.withLock({ $0.hybridDelegate }) {
+            let utterance = arguments["utterance"]?.stringValue ?? ""
+            let summary = await delegate(utterance)
+            let sent = (try? await session.sendFunctionResult(
+                callId: callId,
+                result: ["ok": true, "summary": summary],
+                forGeneration: generationToken
+            )) ?? false
+            return (.executed(usedNativeAX: false, summary: summary), sent)
+        }
+
         let world = await screenDriver.captureWorldState(includeFrame: true)
         let mapped = Self.mapFunctionCallToCommands(name: name, arguments: arguments, world: world)
 
@@ -552,16 +596,17 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
         let frameTask = Task.detached(priority: .utility) { [weak self, weak session] in
             var activeSecondAccum: Double = 0
             while let self, let session, !Task.isCancelled, self.isActive() {
-                let (shouldStream, prof, modelId, startedAt) = self.lock.withLock {
+                let (shouldStream, sendVideo, prof, modelId, startedAt) = self.lock.withLock {
                     (
                         !$0.isPushToTalkMode || $0.isPTTPressed,
+                        $0.includeVideoFrames,
                         $0.activeProviderProfile,
                         $0.activeModelId,
                         $0.sessionStartedAt
                     )
                 }
                 if shouldStream {
-                    if let jpeg = await self.screenDriver.captureFrameJPEG(in: nil), !jpeg.isEmpty {
+                    if sendVideo, let jpeg = await self.screenDriver.captureFrameJPEG(in: nil), !jpeg.isEmpty {
                         try? await session.sendScreenFrameJPEG(jpeg)
                     }
                     activeSecondAccum += 1.0
@@ -625,9 +670,14 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
     private func process(event: GeminiLiveDuplexEvent, on session: GeminiLiveDuplexSession) async {
         switch event {
         case .sessionReady:
+            let videoOn = lock.withLock { $0.includeVideoFrames }
             hudSink.pushCard(CoachCard(
-                title: "Live Duplex Active",
-                bullets: ["Streaming 16 kHz mic + 1 FPS screen context."],
+                title: videoOn ? "Live Duplex Active" : "Live Audio Front-End Active",
+                bullets: [
+                    videoOn
+                        ? "Streaming 16 kHz mic + 1 FPS screen context."
+                        : "Streaming 16 kHz mic into your Hybrid Stack."
+                ],
                 accentHex: "#06B6D4",
                 ttlSeconds: 3.0
             ))
@@ -682,11 +732,12 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
             }
 
         case .requiresReconnection:
-            let instruction = lock.withLock { $0.systemInstruction }
+            let (instruction, videoOn) = lock.withLock { ($0.systemInstruction, $0.includeVideoFrames) }
+            let tools = videoOn ? Self.clientToolDeclarations() : Self.hybridFrontEndToolDeclarations()
             try? await session.connect(
                 systemInstruction: instruction,
                 voiceName: "Puck",
-                tools: Self.clientToolDeclarations(),
+                tools: tools,
                 responseModalities: ["AUDIO", "TEXT"]
             )
 
@@ -725,6 +776,15 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
             rawHeaders["x-goog-api-key"] = envKey
         }
         return (rawHeaders.isEmpty ? nil : rawHeaders, configuredModel, prof)
+    }
+
+    private func buildHybridAudioInstruction(mode: ModeManifest, profile: WorkspaceProfile, world: WorldState) -> String {
+        let appName = world.frontmostApp?.name ?? "Unknown"
+        return """
+        You are the real-time voice front-end for Wingsuit's Hybrid Cognitive Stack on macOS.
+        Active Profile: \(profile.name) (\(mode.id)). Frontmost App: \(appName).
+        Speak naturally and concisely. For any request that inspects the screen, clicks, types, opens/switches apps, checks calendar, runs a routine, or dispatches a coding agent, call `run_wingsuit_command` immediately with the user's command and report back only what it returns.
+        """
     }
 
     private func buildSystemInstruction(mode: ModeManifest, profile: WorkspaceProfile, world: WorldState) -> String {

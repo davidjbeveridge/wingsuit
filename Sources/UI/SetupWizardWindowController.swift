@@ -70,7 +70,7 @@ public final class SetupWizardViewModel: ObservableObject {
         self.providerManager = providerManager
         self.eventBus = eventBus
         var loaded = settingsStore.current()
-        loaded.roleAssignments = providerManager.resolvedAssignments(from: loaded.roleAssignments)
+        loaded.roleAssignments = providerManager.resolvedAssignments(from: loaded.roleAssignments, localOnly: loaded.localOnlyGuard)
         self.settings = loaded
         self.onOpenProvidersSettings = onOpenProvidersSettings
         self.onLiveTestTriggered = onLiveTestTriggered
@@ -87,7 +87,7 @@ public final class SetupWizardViewModel: ObservableObject {
         mlxReady = providerManager.isLocalMLXModelReady()
         providerProfiles = providerManager.allProfiles()
         var loaded = settingsStore.current()
-        loaded.roleAssignments = providerManager.resolvedAssignments(from: settings.roleAssignments)
+        loaded.roleAssignments = providerManager.resolvedAssignments(from: settings.roleAssignments, localOnly: loaded.localOnlyGuard)
         settings = loaded
     }
 
@@ -150,8 +150,28 @@ public final class SetupWizardViewModel: ObservableObject {
 
     public func selectMode(_ mode: OperatingModeChoice) {
         settings.operatingMode = mode
+        settings.audioIOMode = mode.defaultAudioIO
+        if mode == .liveDuplex {
+            settings.localOnlyGuard = false
+        }
         settings.cognitiveEngine = mode.backingCognitiveEngine
-        settings.roleAssignments = providerManager.resolvedAssignments(from: settings.roleAssignments)
+        settings.roleAssignments = providerManager.resolvedAssignments(from: settings.roleAssignments, localOnly: settings.localOnlyGuard)
+        settingsStore.save(settings)
+    }
+
+    public func selectAudioIOMode(_ audioIO: AudioIOMode) {
+        settings.audioIOMode = audioIO
+        settingsStore.save(settings)
+    }
+
+    public func setLocalOnlyGuard(_ enabled: Bool) {
+        settings.localOnlyGuard = enabled
+        settings.roleAssignments = providerManager.resolvedAssignments(from: settings.roleAssignments, localOnly: enabled)
+        settingsStore.save(settings)
+    }
+
+    public func applyPreset(_ preset: HybridStackPreset) {
+        providerManager.applyPreset(preset, to: &settings)
         settingsStore.save(settings)
     }
 
@@ -159,24 +179,20 @@ public final class SetupWizardViewModel: ObservableObject {
 
     public func relevantProvidersForCurrentMode() -> [ProviderProfile] {
         let nonAgent = providerProfiles.filter { $0.enabled && $0.category != .localCodingAgents }
-        let preferredOrder: [String]
-        switch settings.operatingMode {
-        case .liveDuplex:
-            preferredOrder = ["google-gemini", "openai-oauth", "openai-api", "openrouter", "anthropic", "apple-intelligence", "wingsuit-local-mlx"]
-        case .localCascade:
-            preferredOrder = ["apple-intelligence", "wingsuit-local-mlx", "local-ollama", "lm-studio"]
-        case .omniVLM:
-            preferredOrder = ["google-gemini", "openai-oauth", "openrouter", "anthropic", "openai-api", "wingsuit-local-mlx", "apple-intelligence"]
-        case .hybrid, .decisionFirst:
-            preferredOrder = ["apple-intelligence", "wingsuit-local-mlx", "google-gemini", "openai-oauth", "anthropic", "openrouter", "openai-api", "local-ollama"]
+        if settings.operatingMode == .hybrid && settings.localOnlyGuard {
+            let localOrder = ["apple-intelligence", "wingsuit-local-mlx", "local-ollama", "lm-studio"]
+            let rankMap = Dictionary(uniqueKeysWithValues: localOrder.enumerated().map { ($0.element, $0.offset) })
+            return nonAgent
+                .filter { providerManager.isLocalProfile($0) }
+                .sorted { (rankMap[$0.id] ?? 999) < (rankMap[$1.id] ?? 999) }
         }
 
-        let rankMap = Dictionary(uniqueKeysWithValues: preferredOrder.enumerated().map { ($0.element, $0.offset) })
-        let filtered: [ProviderProfile] = settings.operatingMode == .localCascade
-            ? nonAgent.filter { [.appleIntelligence, .mlxLocal, .ollama, .lmStudio].contains($0.kind) }
-            : nonAgent
+        let preferredOrder: [String] = (settings.operatingMode == .liveDuplex || settings.audioIOMode == .liveAudio)
+            ? ["google-gemini", "openai-oauth", "openai-api", "openrouter", "anthropic", "apple-intelligence", "wingsuit-local-mlx"]
+            : ["apple-intelligence", "wingsuit-local-mlx", "google-gemini", "openai-oauth", "anthropic", "openrouter", "openai-api", "local-ollama"]
 
-        return filtered.sorted { lhs, rhs in
+        let rankMap = Dictionary(uniqueKeysWithValues: preferredOrder.enumerated().map { ($0.element, $0.offset) })
+        return nonAgent.sorted { lhs, rhs in
             let lr = rankMap[lhs.id] ?? 999
             let rr = rankMap[rhs.id] ?? 999
             if lr != rr { return lr < rr }
@@ -302,28 +318,31 @@ public final class SetupWizardViewModel: ObservableObject {
     // MARK: - Step 4: Model Selection
 
     public func candidates(for slot: ArchitectureRoleSlot) -> [RoleModelCandidate] {
-        providerManager.candidates(for: slot, includeUnconfigured: showUnconfiguredModels)
+        providerManager.candidates(
+            for: slot,
+            includeUnconfigured: showUnconfiguredModels,
+            localOnly: settings.localOnlyGuard
+        )
     }
 
     public func selectionKey(for slot: ArchitectureRoleSlot) -> String {
         switch slot {
         case .liveDuplex: return settings.roleAssignments.duplexModel?.selectionKey ?? ""
         case .fastDecision: return settings.roleAssignments.fastDecisionModel?.selectionKey ?? ""
+        case .visualSpatial: return settings.roleAssignments.visualSpatialModel?.selectionKey ?? ""
         case .reasoner: return settings.roleAssignments.reasonerModel?.selectionKey ?? ""
-        case .visionPlanner: return settings.roleAssignments.visionPlannerModel?.selectionKey ?? ""
-        case .localModel: return settings.roleAssignments.localModel?.selectionKey ?? ""
         case .voiceOutput: return settings.roleAssignments.ttsModel?.selectionKey ?? ""
         }
     }
 
     public func setSelectionKey(_ key: String, for slot: ArchitectureRoleSlot) {
         let ref = key.isEmpty ? nil : ModelSelectionRef.fromSelectionKey(key)
+        settings.roleAssignments.hasCustomizedRoles = true
         switch slot {
         case .liveDuplex: settings.roleAssignments.duplexModel = ref
         case .fastDecision: settings.roleAssignments.fastDecisionModel = ref
+        case .visualSpatial: settings.roleAssignments.visualSpatialModel = ref
         case .reasoner: settings.roleAssignments.reasonerModel = ref
-        case .visionPlanner: settings.roleAssignments.visionPlannerModel = ref
-        case .localModel: settings.roleAssignments.localModel = ref
         case .voiceOutput:
             settings.roleAssignments.ttsModel = ref
             if let ref {
@@ -368,7 +387,7 @@ public final class SetupWizardViewModel: ObservableObject {
         stopMonitoring()
         settings.hasCompletedOnboarding = true
         settings.cognitiveEngine = settings.operatingMode.backingCognitiveEngine
-        providerManager.applyRoleAssignments(settings.roleAssignments, for: settings.operatingMode)
+        providerManager.applyRoleAssignments(settings.roleAssignments, for: settings.operatingMode, localOnly: settings.localOnlyGuard)
         settingsStore.save(settings)
         onSettingsSaved(settings)
         eventBus.publish(.hudClear)
@@ -490,7 +509,10 @@ private struct SetupWizardRootView: View {
                     .controlSize(.large)
                 case .providers:
                     Button("Continue to Models  ›") {
-                        viewModel.settings.roleAssignments = viewModel.providerManager.resolvedAssignments(from: viewModel.settings.roleAssignments)
+                        viewModel.settings.roleAssignments = viewModel.providerManager.resolvedAssignments(
+                            from: viewModel.settings.roleAssignments,
+                            localOnly: viewModel.settings.localOnlyGuard
+                        )
                         viewModel.currentStep = .modelSelection
                     }
                     .buttonStyle(.borderedProminent)
@@ -662,26 +684,26 @@ private struct SetupWizardRootView: View {
     // MARK: - Step 2: Mode
 
     private var modeStepView: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Choose How Wingsuit Operates")
-                    .font(.system(size: 15, weight: .semibold))
-                Text("Your Mode determines which model roles are active in Step 4. You can switch modes anytime.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-            }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Choose Your Cognitive Architecture")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text("Compare the proven Live Duplex baseline against a composable Hybrid Stack of small/local + cloud models.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
 
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                HStack(spacing: 12) {
                     ForEach(OperatingModeChoice.allCases) { mode in
                         let selected = viewModel.settings.operatingMode == mode
                         Button {
                             viewModel.selectMode(mode)
                         } label: {
-                            VStack(alignment: .leading, spacing: 5) {
+                            VStack(alignment: .leading, spacing: 6) {
                                 HStack {
                                     Text(mode.shortTitle)
-                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .font(.system(size: 14, weight: .semibold))
                                         .foregroundStyle(.primary)
                                     Spacer()
                                     if selected {
@@ -694,16 +716,16 @@ private struct SetupWizardRootView: View {
                                     }
                                 }
                                 Text(mode.subtitle)
-                                    .font(.system(size: 11))
+                                    .font(.system(size: 11.5))
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
-                                Spacer(minLength: 2)
+                                Spacer(minLength: 4)
                                 Text("Roles: \(mode.pipelineSummary)")
-                                    .font(.system(size: 10, weight: .medium))
+                                    .font(.system(size: 10.5, weight: .medium))
                                     .foregroundStyle(selected ? .cyan : .secondary)
                             }
-                            .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
-                            .padding(11)
+                            .frame(maxWidth: .infinity, minHeight: 118, alignment: .topLeading)
+                            .padding(12)
                             .background(
                                 selected ? Color.cyan.opacity(0.12) : Color.white.opacity(0.04),
                                 in: RoundedRectangle(cornerRadius: 10)
@@ -716,8 +738,73 @@ private struct SetupWizardRootView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.vertical, 2)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Audio I/O Front-End (Independent)")
+                        .font(.system(size: 13.5, weight: .semibold))
+                    Text("Audio input/output runs independently from your reasoning stack — swap between STT + TTS and Live Audio anytime.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 12) {
+                        ForEach(AudioIOMode.allCases) { audio in
+                            let selected = viewModel.settings.audioIOMode == audio
+                            Button {
+                                viewModel.selectAudioIOMode(audio)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Image(systemName: audio.symbolName)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(selected ? .teal : .secondary)
+                                        Text(audio.displayName)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(.primary)
+                                        Spacer()
+                                        if selected {
+                                            Text("SELECTED")
+                                                .font(.system(size: 9, weight: .bold))
+                                                .foregroundStyle(.teal)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.teal.opacity(0.18), in: Capsule())
+                                        }
+                                    }
+                                    Text(audio.subtitle)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
+                                .padding(10)
+                                .background(
+                                    selected ? Color.teal.opacity(0.12) : Color.white.opacity(0.04),
+                                    in: RoundedRectangle(cornerRadius: 10)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .stroke(selected ? Color.teal.opacity(0.75) : Color.white.opacity(0.10), lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                if viewModel.settings.operatingMode == .hybrid {
+                    Toggle(
+                        "Local-Only Guard (Apple Silicon only — restrict Step 3 & 4 to on-device / local servers)",
+                        isOn: Binding(
+                            get: { viewModel.settings.localOnlyGuard },
+                            set: { viewModel.setLocalOnlyGuard($0) }
+                        )
+                    )
+                    .font(.system(size: 12))
+                    .padding(10)
+                    .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 9))
+                }
             }
+            .padding(.vertical, 2)
         }
     }
 
@@ -871,13 +958,31 @@ private struct SetupWizardRootView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    ForEach(viewModel.settings.operatingMode.requiredModelSlots.filter { $0 != .voiceOutput }) { slot in
+                    if viewModel.settings.operatingMode == .hybrid {
+                        HStack(spacing: 6) {
+                            Text("Presets:")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            ForEach(HybridStackPreset.allCases) { preset in
+                                Button(preset.displayName) {
+                                    viewModel.applyPreset(preset)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                            Spacer()
+                        }
+                        .padding(8)
+                        .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    ForEach(viewModel.settings.operatingMode.cognitiveModelSlots) { slot in
                         wizardModelSlotCard(slot)
                     }
 
-                    if viewModel.settings.operatingMode.usesTurnBasedAudio {
+                    if viewModel.settings.audioIOMode == .sttTTS {
                         wizardTurnAudioCard
-                    } else {
+                    } else if viewModel.settings.operatingMode == .liveDuplex {
                         HStack(spacing: 8) {
                             Image(systemName: "waveform.and.mic")
                                 .foregroundStyle(.teal)
@@ -888,6 +993,8 @@ private struct SetupWizardRootView: View {
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 9))
+                    } else {
+                        wizardModelSlotCard(.liveDuplex)
                     }
 
                     // Compact optional HUD spatial highlight verification
@@ -921,11 +1028,13 @@ private struct SetupWizardRootView: View {
     private func wizardModelSlotCard(_ slot: ArchitectureRoleSlot) -> some View {
         let options = viewModel.candidates(for: slot)
         let currentKey = viewModel.selectionKey(for: slot)
+        let title = slot.displayName(for: viewModel.settings.operatingMode)
+        let isOptionalSlot = slot.isOptional(in: viewModel.settings.operatingMode)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Image(systemName: slot.icon)
                     .foregroundStyle(.cyan)
-                Text(slot.displayName)
+                Text(title)
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
                 if options.isEmpty {
@@ -939,11 +1048,11 @@ private struct SetupWizardRootView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 
-            Picker(slot.displayName, selection: Binding(
+            Picker(title, selection: Binding(
                 get: { currentKey },
                 set: { viewModel.setSelectionKey($0, for: slot) }
             )) {
-                Text(slot == .reasoner ? "Optional / None" : "Select a model…").tag("")
+                Text(isOptionalSlot ? "Skip / None" : "Select a model…").tag("")
                 ForEach(options) { candidate in
                     Text(candidate.pickerLabel).tag(candidate.id)
                 }

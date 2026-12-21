@@ -154,79 +154,147 @@ public enum KernelArchitectureChoice: String, Codable, Sendable, CaseIterable, I
     }
 }
 
-public enum OperatingModeChoice: String, Codable, Sendable, CaseIterable, Identifiable {
-    case liveDuplex = "live_duplex"
-    case hybrid = "hybrid"
-    case omniVLM = "omni_vlm"
-    case decisionFirst = "decision_first"
-    case localCascade = "local_cascade"
+public enum AudioIOMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case sttTTS = "stt_tts"
+    case liveAudio = "live_audio"
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .liveDuplex: return "Live Duplex (Streaming Audio + Screen)"
-        case .hybrid: return "Hybrid (Fast Decision + Reasoner)"
-        case .omniVLM: return "Vision-First (End-to-End Multimodal)"
-        case .decisionFirst: return "Decision-First (Structured Reflex)"
-        case .localCascade: return "Offline Local Stack (Apple Silicon)"
+        case .sttTTS: return "STT + TTS"
+        case .liveAudio: return "Live Audio"
+        }
+    }
+
+    public var shortTitle: String { displayName }
+
+    public var symbolName: String {
+        switch self {
+        case .sttTTS: return "mic.and.signal.meter"
+        case .liveAudio: return "waveform.circle.fill"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .sttTTS:
+            return "Modular speech input (Hex / Apple Speech) and voice output (macOS / Kokoro / Neural TTS)."
+        case .liveAudio:
+            return "Streaming full-duplex voice with instant barge-in fronting your cognitive stack."
+        }
+    }
+}
+
+public enum HybridStackPreset: String, Codable, Sendable, CaseIterable, Identifiable {
+    case localFastCloudReasoner = "local_fast_cloud_reasoner"
+    case allLocal = "all_local"
+    case directVision = "direct_vision"
+    case liveAudioHybrid = "live_audio_hybrid"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .localFastCloudReasoner: return "Local Fast + Cloud Reasoner"
+        case .allLocal: return "100% Local"
+        case .directVision: return "Direct Vision"
+        case .liveAudioHybrid: return "Live Audio + Hybrid"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .localFastCloudReasoner: return "Local reflex + visual grounding with cloud Reasoner escalation."
+        case .allLocal: return "Apple Silicon only — zero cloud API traffic."
+        case .directVision: return "Skip Fast Decision; route straight to Visual / Spatial + Reasoner."
+        case .liveAudioHybrid: return "Real-time Live Audio voice front-end driving the Hybrid cognitive stack."
+        }
+    }
+}
+
+public enum OperatingModeChoice: String, Codable, Sendable, CaseIterable, Identifiable {
+    case liveDuplex = "live_duplex"
+    case hybrid = "hybrid"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .liveDuplex: return "Live Duplex (Baseline)"
+        case .hybrid: return "Hybrid Stack (Composable)"
         }
     }
 
     public var shortTitle: String {
         switch self {
         case .liveDuplex: return "Live Duplex"
-        case .hybrid: return "Hybrid"
-        case .omniVLM: return "Vision-First"
-        case .decisionFirst: return "Decision-First"
-        case .localCascade: return "Offline Local"
+        case .hybrid: return "Hybrid Stack"
         }
     }
 
     public var subtitle: String {
         switch self {
         case .liveDuplex:
-            return "Continuous real-time voice and screen streaming with instant barge-in and an optional Reasoner."
+            return "Proven Skydive-style architecture. One real-time multimodal model streams voice and 1 FPS screen vision with instant barge-in and optional Reasoner escalation."
         case .hybrid:
-            return "Sub-200ms fast decision reflex paired with a deep Reasoner for complex multi-step tasks and recovery."
-        case .omniVLM:
-            return "One multimodal Vision/Omni model views the screen and chooses actions directly."
-        case .decisionFirst:
-            return "Lightweight decision classifier and deterministic rules with Reasoner fallback."
-        case .localCascade:
-            return "100% on-device Apple Silicon stack (Local MLX / Ollama + Apple Intelligence + local speech)."
+            return "Modular pipeline combining optional Fast Decision, Visual / Spatial grounding, and Deep Reasoner — mix small/local and cloud models with independent Audio I/O."
         }
     }
 
     public var pipelineSummary: String {
         switch self {
-        case .liveDuplex: return "Live Voice & Video · Reasoner"
-        case .hybrid: return "Speech Input · Fast Decision · Reasoner · Voice Output"
-        case .omniVLM: return "Speech Input · Vision Planner · Voice Output"
-        case .decisionFirst: return "Speech Input · Fast Decision · Reasoner · Voice Output"
-        case .localCascade: return "Local STT · Local Model · Local Voice"
+        case .liveDuplex: return "Live Voice & Video · Deep Reasoner"
+        case .hybrid: return "Fast Decision · Visual / Spatial · Deep Reasoner"
+        }
+    }
+
+    public func pipelineSummary(audioIO: AudioIOMode) -> String {
+        switch self {
+        case .liveDuplex:
+            return audioIO == .sttTTS
+                ? "Live Voice & Video · Deep Reasoner · Voice Output"
+                : "Live Voice & Video · Deep Reasoner"
+        case .hybrid:
+            return audioIO == .liveAudio
+                ? "Live Audio · Fast Decision · Visual / Spatial · Deep Reasoner"
+                : "Speech Input · Fast Decision · Visual / Spatial · Deep Reasoner · Voice Output"
+        }
+    }
+
+    public var defaultAudioIO: AudioIOMode {
+        switch self {
+        case .liveDuplex: return .liveAudio
+        case .hybrid: return .sttTTS
         }
     }
 
     public var backingCognitiveEngine: CognitiveEngineChoice {
-        switch self {
-        case .liveDuplex, .hybrid: return .hybrid
-        case .omniVLM: return .omniVLM
-        case .decisionFirst: return .decisionFirst
-        case .localCascade: return .localCascade
-        }
+        .hybrid
+    }
+
+    public func usesTurnBasedAudio(audioIO: AudioIOMode) -> Bool {
+        audioIO == .sttTTS
     }
 
     public var usesTurnBasedAudio: Bool {
-        self != .liveDuplex
+        self == .hybrid
     }
 
     public init(from cognitiveEngine: CognitiveEngineChoice) {
-        switch cognitiveEngine {
-        case .hybrid: self = .hybrid
-        case .omniVLM: self = .omniVLM
-        case .decisionFirst: self = .decisionFirst
-        case .localCascade: self = .localCascade
+        self = .hybrid
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? "hybrid"
+        switch raw {
+        case "live_duplex":
+            self = .liveDuplex
+        case "hybrid", "omni_vlm", "decision_first", "local_cascade":
+            self = .hybrid
+        default:
+            self = .hybrid
         }
     }
 }
@@ -261,34 +329,57 @@ public struct ModelSelectionRef: Codable, Sendable, Equatable, Hashable {
 public struct RoleModelAssignments: Codable, Sendable, Equatable {
     public var duplexModel: ModelSelectionRef?
     public var fastDecisionModel: ModelSelectionRef?
+    public var visualSpatialModel: ModelSelectionRef?
     public var reasonerModel: ModelSelectionRef?
-    public var visionPlannerModel: ModelSelectionRef?
-    public var localModel: ModelSelectionRef?
     public var ttsModel: ModelSelectionRef?
+    public var hasCustomizedRoles: Bool
 
     enum CodingKeys: String, CodingKey {
         case duplexModel = "duplex_model"
         case fastDecisionModel = "fast_decision_model"
+        case visualSpatialModel = "visual_spatial_model"
         case reasonerModel = "reasoner_model"
+        case ttsModel = "tts_model"
+        case hasCustomizedRoles = "has_customized_roles"
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
         case visionPlannerModel = "vision_planner_model"
         case localModel = "local_model"
-        case ttsModel = "tts_model"
     }
 
     public init(
         duplexModel: ModelSelectionRef? = nil,
         fastDecisionModel: ModelSelectionRef? = nil,
+        visualSpatialModel: ModelSelectionRef? = nil,
         reasonerModel: ModelSelectionRef? = nil,
-        visionPlannerModel: ModelSelectionRef? = nil,
-        localModel: ModelSelectionRef? = nil,
-        ttsModel: ModelSelectionRef? = nil
+        ttsModel: ModelSelectionRef? = nil,
+        hasCustomizedRoles: Bool = false
     ) {
         self.duplexModel = duplexModel
         self.fastDecisionModel = fastDecisionModel
+        self.visualSpatialModel = visualSpatialModel
         self.reasonerModel = reasonerModel
-        self.visionPlannerModel = visionPlannerModel
-        self.localModel = localModel
         self.ttsModel = ttsModel
+        self.hasCustomizedRoles = hasCustomizedRoles
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+
+        self.duplexModel = try c.decodeIfPresent(ModelSelectionRef.self, forKey: .duplexModel)
+        let fast = try c.decodeIfPresent(ModelSelectionRef.self, forKey: .fastDecisionModel)
+        let legacyLocal = try legacy.decodeIfPresent(ModelSelectionRef.self, forKey: .localModel)
+        self.fastDecisionModel = fast ?? legacyLocal
+
+        let visual = try c.decodeIfPresent(ModelSelectionRef.self, forKey: .visualSpatialModel)
+        let legacyVision = try legacy.decodeIfPresent(ModelSelectionRef.self, forKey: .visionPlannerModel)
+        self.visualSpatialModel = visual ?? legacyVision
+
+        self.reasonerModel = try c.decodeIfPresent(ModelSelectionRef.self, forKey: .reasonerModel)
+        self.ttsModel = try c.decodeIfPresent(ModelSelectionRef.self, forKey: .ttsModel)
+        self.hasCustomizedRoles = try c.decodeIfPresent(Bool.self, forKey: .hasCustomizedRoles) ?? false
     }
 }
 
@@ -347,6 +438,8 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
     public var hasCompletedOnboarding: Bool
     public var kernelArchitecture: KernelArchitectureChoice
     public var operatingMode: OperatingModeChoice
+    public var audioIOMode: AudioIOMode
+    public var localOnlyGuard: Bool
     public var roleAssignments: RoleModelAssignments
     public var cognitiveEngine: CognitiveEngineChoice
     public var workspaceProfile: WorkspaceProfileChoice
@@ -372,6 +465,8 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         case hasCompletedOnboarding = "has_completed_onboarding"
         case kernelArchitecture = "kernel_architecture"
         case operatingMode = "operating_mode"
+        case audioIOMode = "audio_io_mode"
+        case localOnlyGuard = "local_only_guard"
         case roleAssignments = "role_assignments"
         case cognitiveEngine = "cognitive_engine"
         case workspaceProfile = "workspace_profile"
@@ -398,6 +493,8 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         hasCompletedOnboarding: Bool = false,
         kernelArchitecture: KernelArchitectureChoice = .v3Kernel,
         operatingMode: OperatingModeChoice = .hybrid,
+        audioIOMode: AudioIOMode? = nil,
+        localOnlyGuard: Bool = false,
         roleAssignments: RoleModelAssignments = RoleModelAssignments(),
         cognitiveEngine: CognitiveEngineChoice = .hybrid,
         workspaceProfile: WorkspaceProfileChoice = .desktopPilot,
@@ -422,6 +519,8 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         self.hasCompletedOnboarding = hasCompletedOnboarding
         self.kernelArchitecture = kernelArchitecture
         self.operatingMode = operatingMode
+        self.audioIOMode = audioIOMode ?? operatingMode.defaultAudioIO
+        self.localOnlyGuard = localOnlyGuard
         self.roleAssignments = roleAssignments
         self.cognitiveEngine = operatingMode.backingCognitiveEngine
         self.workspaceProfile = workspaceProfile
@@ -448,10 +547,37 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         self.suppressMicDuringSystemAudio = try c.decodeIfPresent(Bool.self, forKey: .suppressMicDuringSystemAudio) ?? true
         self.hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
         self.kernelArchitecture = try c.decodeIfPresent(KernelArchitectureChoice.self, forKey: .kernelArchitecture) ?? .v3Kernel
+
+        let rawEngineString = try c.decodeIfPresent(String.self, forKey: .cognitiveEngine)
+        let rawModeString = try c.decodeIfPresent(String.self, forKey: .operatingMode)
         let decodedEngine = try c.decodeIfPresent(CognitiveEngineChoice.self, forKey: .cognitiveEngine) ?? .hybrid
         let decodedOpMode = try c.decodeIfPresent(OperatingModeChoice.self, forKey: .operatingMode) ?? OperatingModeChoice(from: decodedEngine)
+
         self.operatingMode = decodedOpMode
-        self.roleAssignments = try c.decodeIfPresent(RoleModelAssignments.self, forKey: .roleAssignments) ?? RoleModelAssignments()
+        self.audioIOMode = try c.decodeIfPresent(AudioIOMode.self, forKey: .audioIOMode) ?? decodedOpMode.defaultAudioIO
+
+        let explicitLocalGuard = try c.decodeIfPresent(Bool.self, forKey: .localOnlyGuard)
+        if let explicitLocalGuard {
+            self.localOnlyGuard = explicitLocalGuard
+        } else {
+            self.localOnlyGuard = (rawModeString == "local_cascade" || rawEngineString == "local_cascade")
+        }
+
+        let explicitAssignments = try c.decodeIfPresent(RoleModelAssignments.self, forKey: .roleAssignments)
+        let isLegacyOmni = (rawModeString == "omni_vlm" || rawEngineString == "omni_vlm")
+        if var assignments = explicitAssignments {
+            if isLegacyOmni && assignments.fastDecisionModel == nil {
+                assignments.hasCustomizedRoles = true
+            }
+            self.roleAssignments = assignments
+        } else {
+            var migrated = RoleModelAssignments()
+            if isLegacyOmni {
+                migrated.hasCustomizedRoles = true
+            }
+            self.roleAssignments = migrated
+        }
+
         self.cognitiveEngine = decodedOpMode.backingCognitiveEngine
         self.workspaceProfile = try c.decodeIfPresent(WorkspaceProfileChoice.self, forKey: .workspaceProfile) ?? .desktopPilot
         self.predictivePaintGraceMs = try c.decodeIfPresent(Int.self, forKey: .predictivePaintGraceMs) ?? 300

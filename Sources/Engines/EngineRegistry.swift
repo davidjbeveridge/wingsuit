@@ -14,7 +14,8 @@ public final class EngineRegistry: @unchecked Sendable {
         providerManager: ProviderManager? = nil,
         transport: ProviderCompletionTransport? = nil,
         appleIntelligence: AppleIntelligenceClient = AppleIntelligenceClient(),
-        judgmentProvider: (any JudgmentProvider)? = nil
+        judgmentProvider: (any JudgmentProvider)? = nil,
+        settingsStore: SettingsStore? = nil
     ) {
         let omni = OmniVLMEngine(
             providerManager: providerManager,
@@ -35,7 +36,8 @@ public final class EngineRegistry: @unchecked Sendable {
             judge: DeterministicJudgmentProvider(),
             providerManager: providerManager,
             transport: transport,
-            appleIntelligence: appleIntelligence
+            appleIntelligence: appleIntelligence,
+            settingsStore: settingsStore
         )
     }
 

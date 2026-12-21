@@ -33,7 +33,7 @@ public final class ModelRolesViewModel: ObservableObject {
         self.settingsStore = settingsStore
         self.providerManager = providerManager
         var loaded = settingsStore.current()
-        loaded.roleAssignments = providerManager.resolvedAssignments(from: loaded.roleAssignments)
+        loaded.roleAssignments = providerManager.resolvedAssignments(from: loaded.roleAssignments, localOnly: loaded.localOnlyGuard)
         self.settings = loaded
         self.onSettingsSaved = onSettingsSaved
         self.onTestVoice = onTestVoice
@@ -45,7 +45,7 @@ public final class ModelRolesViewModel: ObservableObject {
 
     public func reload() {
         var loaded = settingsStore.current()
-        loaded.roleAssignments = providerManager.resolvedAssignments(from: loaded.roleAssignments)
+        loaded.roleAssignments = providerManager.resolvedAssignments(from: loaded.roleAssignments, localOnly: loaded.localOnlyGuard)
         settings = loaded
         hexBinaryDetectedPath = HexAudioBridge.findHexBinaryPath()
         refreshTTSKeyStatus()
@@ -63,7 +63,7 @@ public final class ModelRolesViewModel: ObservableObject {
 
     public func save(message: String? = nil) {
         settings.cognitiveEngine = settings.operatingMode.backingCognitiveEngine
-        providerManager.applyRoleAssignments(settings.roleAssignments, for: settings.operatingMode)
+        providerManager.applyRoleAssignments(settings.roleAssignments, for: settings.operatingMode, localOnly: settings.localOnlyGuard)
         settingsStore.save(settings)
         onSettingsSaved(settings)
         if let message {
@@ -71,29 +71,37 @@ public final class ModelRolesViewModel: ObservableObject {
         }
     }
 
+    public func applyPreset(_ preset: HybridStackPreset) {
+        providerManager.applyPreset(preset, to: &settings)
+        save(message: "Applied preset: \(preset.displayName).")
+    }
+
     public func candidates(for slot: ArchitectureRoleSlot) -> [RoleModelCandidate] {
-        providerManager.candidates(for: slot, includeUnconfigured: showUnconfiguredModels)
+        providerManager.candidates(
+            for: slot,
+            includeUnconfigured: showUnconfiguredModels,
+            localOnly: settings.localOnlyGuard
+        )
     }
 
     public func selectionKey(for slot: ArchitectureRoleSlot) -> String {
         switch slot {
         case .liveDuplex: return settings.roleAssignments.duplexModel?.selectionKey ?? ""
         case .fastDecision: return settings.roleAssignments.fastDecisionModel?.selectionKey ?? ""
+        case .visualSpatial: return settings.roleAssignments.visualSpatialModel?.selectionKey ?? ""
         case .reasoner: return settings.roleAssignments.reasonerModel?.selectionKey ?? ""
-        case .visionPlanner: return settings.roleAssignments.visionPlannerModel?.selectionKey ?? ""
-        case .localModel: return settings.roleAssignments.localModel?.selectionKey ?? ""
         case .voiceOutput: return settings.roleAssignments.ttsModel?.selectionKey ?? ""
         }
     }
 
     public func setSelectionKey(_ key: String, for slot: ArchitectureRoleSlot) {
         let ref = key.isEmpty ? nil : ModelSelectionRef.fromSelectionKey(key)
+        settings.roleAssignments.hasCustomizedRoles = true
         switch slot {
         case .liveDuplex: settings.roleAssignments.duplexModel = ref
         case .fastDecision: settings.roleAssignments.fastDecisionModel = ref
+        case .visualSpatial: settings.roleAssignments.visualSpatialModel = ref
         case .reasoner: settings.roleAssignments.reasonerModel = ref
-        case .visionPlanner: settings.roleAssignments.visionPlannerModel = ref
-        case .localModel: settings.roleAssignments.localModel = ref
         case .voiceOutput:
             settings.roleAssignments.ttsModel = ref
             if let ref {
@@ -101,7 +109,7 @@ public final class ModelRolesViewModel: ObservableObject {
                 settings.ttsModel = ref.modelId
             }
         }
-        save(message: "Assigned \(slot.displayName).")
+        save(message: "Assigned \(slot.displayName(for: settings.operatingMode)).")
     }
 
     public func handleTTSEngineChanged() {
@@ -188,17 +196,24 @@ public struct ModelRolesSettingsView: View {
                     .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                 }
 
-                // Active AI Model Role Cards (filtered strictly to active Mode)
-                ForEach(viewModel.settings.operatingMode.requiredModelSlots.filter { $0 != .voiceOutput }) { slot in
+                if viewModel.settings.operatingMode == .hybrid {
+                    presetsBar
+                }
+
+                // Section 1: Cognitive Stack Role Cards
+                ForEach(viewModel.settings.operatingMode.cognitiveModelSlots) { slot in
                     modelRoleCard(slot)
                 }
 
-                // Audio Roles (Mode-aware)
-                if viewModel.settings.operatingMode.usesTurnBasedAudio {
+                // Section 2: Independent Audio I/O Front-End
+                if viewModel.settings.audioIOMode == .sttTTS {
                     speechInputRoleCard
                     voiceOutputRoleCard
-                } else {
+                } else if viewModel.settings.operatingMode == .liveDuplex {
                     duplexAudioNoticeCard
+                } else {
+                    modelRoleCard(.liveDuplex)
+                    hybridLiveAudioNoticeCard
                 }
             }
             .padding(20)
@@ -218,19 +233,41 @@ public struct ModelRolesSettingsView: View {
 
                 Spacer()
 
-                VStack(alignment: .trailing, spacing: 3) {
-                    Text("ACTIVE MODE")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.secondary)
-                    Picker("Mode", selection: $viewModel.settings.operatingMode) {
-                        ForEach(OperatingModeChoice.allCases) { mode in
-                            Text(mode.shortTitle).tag(mode)
+                HStack(spacing: 12) {
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Text("ARCHITECTURE MODE")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.secondary)
+                        Picker("Mode", selection: $viewModel.settings.operatingMode) {
+                            ForEach(OperatingModeChoice.allCases) { mode in
+                                Text(mode.shortTitle).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 145)
+                        .onChange(of: viewModel.settings.operatingMode) { _, newMode in
+                            viewModel.settings.audioIOMode = newMode.defaultAudioIO
+                            if newMode == .liveDuplex {
+                                viewModel.settings.localOnlyGuard = false
+                            }
+                            viewModel.save(message: "Switched to \(newMode.shortTitle).")
                         }
                     }
-                    .labelsHidden()
-                    .frame(width: 195)
-                    .onChange(of: viewModel.settings.operatingMode) { _, newMode in
-                        viewModel.save(message: "Switched to \(newMode.shortTitle) mode.")
+
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Text("AUDIO I/O")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.secondary)
+                        Picker("Audio I/O", selection: $viewModel.settings.audioIOMode) {
+                            ForEach(AudioIOMode.allCases) { audio in
+                                Text(audio.shortTitle).tag(audio)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 125)
+                        .onChange(of: viewModel.settings.audioIOMode) { _, newAudio in
+                            viewModel.save(message: "Audio I/O set to \(newAudio.shortTitle).")
+                        }
                     }
                 }
             }
@@ -241,7 +278,7 @@ public struct ModelRolesSettingsView: View {
                     .foregroundStyle(.secondary)
                 pipelineChips
                 Spacer()
-                Toggle("Show unconnected providers", isOn: $viewModel.showUnconfiguredModels)
+                Toggle("Show unconnected", isOn: $viewModel.showUnconfiguredModels)
                     .font(.system(size: 11))
             }
         }
@@ -253,23 +290,66 @@ public struct ModelRolesSettingsView: View {
         )
     }
 
+    private var presetsBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Quick Stack Presets")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Toggle("Local-Only Guard", isOn: $viewModel.settings.localOnlyGuard)
+                    .font(.system(size: 11))
+                    .onChange(of: viewModel.settings.localOnlyGuard) { _, enabled in
+                        viewModel.settings.roleAssignments = viewModel.providerManager.resolvedAssignments(
+                            from: viewModel.settings.roleAssignments,
+                            localOnly: enabled
+                        )
+                        viewModel.save(message: enabled ? "Local-Only Guard enabled (cloud models hidden & blocked)." : "Local-Only Guard disabled.")
+                    }
+            }
+
+            HStack(spacing: 8) {
+                ForEach(HybridStackPreset.allCases) { preset in
+                    Button {
+                        viewModel.applyPreset(preset)
+                    } label: {
+                        Text(preset.displayName)
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help(preset.subtitle)
+                }
+            }
+        }
+        .padding(12)
+        .background(Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+        )
+    }
+
     @ViewBuilder
     private var pipelineChips: some View {
-        let stages = viewModel.settings.operatingMode.pipelineSummary
+        let stages = viewModel.settings.operatingMode
+            .pipelineSummary(audioIO: viewModel.settings.audioIOMode)
             .components(separatedBy: " · ")
-        HStack(spacing: 6) {
-            ForEach(Array(stages.enumerated()), id: \.offset) { idx, stage in
-                if idx > 0 {
-                    Image(systemName: "arrow.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.secondary)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 5) {
+                ForEach(Array(stages.enumerated()), id: \.offset) { idx, stage in
+                    if idx > 0 {
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(stage)
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.cyan.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.cyan)
                 }
-                Text(stage)
-                    .font(.system(size: 10, weight: .semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.cyan.opacity(0.14), in: Capsule())
-                    .foregroundStyle(.cyan)
             }
         }
     }
@@ -278,20 +358,22 @@ public struct ModelRolesSettingsView: View {
         let options = viewModel.candidates(for: slot)
         let currentKey = viewModel.selectionKey(for: slot)
         let selectedCandidate = options.first(where: { $0.id == currentKey })
+        let title = slot.displayName(for: viewModel.settings.operatingMode)
+        let isOptionalSlot = slot.isOptional(in: viewModel.settings.operatingMode)
 
         return roleCardContainer(
-            title: slot.displayName,
+            title: title,
             subtitle: slot.subtitle,
             icon: slot.icon,
             accent: slot == .liveDuplex || slot == .fastDecision ? .cyan : (slot == .reasoner ? .purple : .blue)
         ) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
-                    Picker(slot.displayName, selection: Binding(
+                    Picker(title, selection: Binding(
                         get: { currentKey },
                         set: { viewModel.setSelectionKey($0, for: slot) }
                     )) {
-                        Text(slot == .reasoner ? "Optional / None" : "Select a model…").tag("")
+                        Text(isOptionalSlot ? "Skip / None" : "Select a model…").tag("")
                         ForEach(options) { candidate in
                             Text(candidate.pickerLabel).tag(candidate.id)
                         }
@@ -347,7 +429,7 @@ public struct ModelRolesSettingsView: View {
     }
 
     private var speechInputRoleCard: some View {
-        let allowedSTT: [STTEngineChoice] = viewModel.settings.operatingMode == .localCascade
+        let allowedSTT: [STTEngineChoice] = viewModel.settings.localOnlyGuard
             ? [.appleSpeech, .hexCLI, .hexWithAppleFallback]
             : STTEngineChoice.allCases
 
@@ -389,6 +471,9 @@ public struct ModelRolesSettingsView: View {
 
     private var voiceOutputRoleCard: some View {
         let voiceCandidates = viewModel.candidates(for: .voiceOutput)
+        let allowedTTS: [TTSEngineChoice] = viewModel.settings.localOnlyGuard
+            ? [.appleAVSpeech, .kokoroLocal]
+            : TTSEngineChoice.allCases
 
         return roleCardContainer(
             title: "Voice Output (TTS)",
@@ -399,7 +484,7 @@ public struct ModelRolesSettingsView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 12) {
                     Picker("Voice Engine", selection: $viewModel.settings.ttsEngine) {
-                        ForEach(TTSEngineChoice.allCases) { opt in
+                        ForEach(allowedTTS) { opt in
                             Text(opt.displayName).tag(opt)
                         }
                     }
@@ -525,6 +610,26 @@ public struct ModelRolesSettingsView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Toggle Live Duplex (⌘⇧D)") {
+                    viewModel.onStartLiveDuplex()
+                }
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private var hybridLiveAudioNoticeCard: some View {
+        roleCardContainer(
+            title: "Live Audio Front-End Active",
+            subtitle: "Voice streams real-time into your Hybrid cognitive stack (audio-only, zero 1 FPS video streaming).",
+            icon: "waveform.and.mic",
+            accent: .teal
+        ) {
+            HStack(spacing: 12) {
+                Text("Commands spoken in Live Audio route straight into Fast Decision, Visual / Spatial, and Deep Reasoner via `run_wingsuit_command`.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Toggle Live Audio (⌘⇧D)") {
                     viewModel.onStartLiveDuplex()
                 }
                 .controlSize(.small)

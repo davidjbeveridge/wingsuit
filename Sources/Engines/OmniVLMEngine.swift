@@ -100,6 +100,22 @@ public final class OmniVLMEngine: CognitiveEngine, @unchecked Sendable {
         capabilities: CapabilityCatalog,
         history: [StepOutcome]
     ) async -> EngineDirective {
+        await nextDirective(
+            goal: goal,
+            world: world,
+            capabilities: capabilities,
+            history: history,
+            preferredSelection: nil
+        )
+    }
+
+    public func nextDirective(
+        goal: UserGoal,
+        world: WorldState,
+        capabilities: CapabilityCatalog,
+        history: [StepOutcome],
+        preferredSelection: ModelSelectionRef?
+    ) async -> EngineDirective {
         // Explicit slash command matching registered routine -> fast zero-token dispatch
         if goal.packet.transcript.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/"),
            let routine = matchRoutine(for: goal.packet.transcript, in: capabilities.routines) {
@@ -112,8 +128,15 @@ public final class OmniVLMEngine: CognitiveEngine, @unchecked Sendable {
             _ = summary
         }
 
-        let activeProfile = providerManager?.defaultProfile(for: .system2)
+        var activeProfile = providerManager?.defaultProfile(for: .system2)
             ?? providerManager?.defaultProfile(for: .system1)
+        if let preferredSelection,
+           let resolved = providerManager?.profileAndModel(for: preferredSelection) {
+            var cloned = resolved.profile
+            cloned.defaultModel = resolved.modelId
+            cloned.system1Model = resolved.modelId
+            activeProfile = cloned
+        }
 
         let systemPrompt = """
         You are Wingsuit Omni VLM, a desktop co-pilot executing user goals on macOS.

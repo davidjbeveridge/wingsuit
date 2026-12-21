@@ -79,7 +79,16 @@ public final class GeneralVoiceViewModel: ObservableObject {
 
     public func selectOperatingMode(_ mode: OperatingModeChoice) {
         settings.operatingMode = mode
+        settings.audioIOMode = mode.defaultAudioIO
+        if mode == .liveDuplex {
+            settings.localOnlyGuard = false
+        }
         settings.cognitiveEngine = mode.backingCognitiveEngine
+        save()
+    }
+
+    public func selectAudioIOMode(_ audioIO: AudioIOMode) {
+        settings.audioIOMode = audioIO
         save()
     }
 
@@ -228,13 +237,13 @@ public struct GeneralVoiceSettingsView: View {
                     }
                 }
 
-                // Operating Mode Selection Cards
+                // Operating Mode Selection Cards (2 Genuine Architectures)
                 sectionCard(
                     title: "Operating Mode",
-                    subtitle: "Choose how Wingsuit processes voice, vision, and actions. Each mode defines its own slots under Model Roles."
+                    subtitle: "Compare the baseline Skydive-style Live Duplex architecture against the composable Hybrid Stack."
                 ) {
                     VStack(alignment: .leading, spacing: 10) {
-                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                        HStack(spacing: 10) {
                             ForEach(OperatingModeChoice.allCases) { mode in
                                 let selected = viewModel.settings.operatingMode == mode
                                 Button {
@@ -259,11 +268,12 @@ public struct GeneralVoiceSettingsView: View {
                                             .font(.system(size: 11))
                                             .foregroundStyle(.secondary)
                                             .fixedSize(horizontal: false, vertical: true)
+                                        Spacer(minLength: 2)
                                         Text(mode.pipelineSummary)
                                             .font(.system(size: 10, weight: .medium))
                                             .foregroundStyle(selected ? .cyan : .secondary)
                                     }
-                                    .frame(maxWidth: .infinity, minHeight: 88, alignment: .topLeading)
+                                    .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
                                     .padding(10)
                                     .background(
                                         selected ? Color.cyan.opacity(0.12) : Color.white.opacity(0.04),
@@ -278,8 +288,14 @@ public struct GeneralVoiceSettingsView: View {
                             }
                         }
 
+                        if viewModel.settings.operatingMode == .hybrid {
+                            Toggle("Local-Only Guard (Apple Silicon only — block all cloud API calls)", isOn: $viewModel.settings.localOnlyGuard)
+                                .font(.system(size: 12))
+                                .onChange(of: viewModel.settings.localOnlyGuard) { _, _ in viewModel.save() }
+                        }
+
                         HStack {
-                            Text("Roles for \(viewModel.settings.operatingMode.shortTitle): \(viewModel.settings.operatingMode.pipelineSummary)")
+                            Text("Pipeline: \(viewModel.settings.operatingMode.pipelineSummary(audioIO: viewModel.settings.audioIOMode))")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -290,6 +306,56 @@ public struct GeneralVoiceSettingsView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                        }
+                    }
+                }
+
+                // Independent Audio I/O Front-End
+                sectionCard(
+                    title: "Audio I/O Front-End (Independent of Cognitive Stack)",
+                    subtitle: "Choose whether voice input/output uses modular STT + TTS or a streaming Live Audio model."
+                ) {
+                    HStack(spacing: 10) {
+                        ForEach(AudioIOMode.allCases) { audio in
+                            let selected = viewModel.settings.audioIOMode == audio
+                            Button {
+                                viewModel.selectAudioIOMode(audio)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack {
+                                        Image(systemName: audio.symbolName)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(selected ? .teal : .secondary)
+                                        Text(audio.displayName)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(.primary)
+                                        Spacer()
+                                        if selected {
+                                            Text("ACTIVE")
+                                                .font(.system(size: 9, weight: .bold))
+                                                .foregroundStyle(.teal)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.teal.opacity(0.18), in: Capsule())
+                                        }
+                                    }
+                                    Text(audio.subtitle)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
+                                .padding(10)
+                                .background(
+                                    selected ? Color.teal.opacity(0.12) : Color.white.opacity(0.04),
+                                    in: RoundedRectangle(cornerRadius: 9)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9)
+                                        .stroke(selected ? Color.teal.opacity(0.7) : Color.white.opacity(0.08), lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -390,10 +456,10 @@ public struct GeneralVoiceSettingsView: View {
                 // Role Pipeline Link
                 sectionCard(
                     title: "AI Models, Speech Input (STT) & Voice Output (TTS)",
-                    subtitle: "Choose specific capability-filtered models and speech engines for every slot in \(viewModel.settings.operatingMode.shortTitle) mode."
+                    subtitle: "Choose specific capability-filtered models and audio I/O for \(viewModel.settings.operatingMode.shortTitle)."
                 ) {
                     HStack {
-                        Text("Active Pipeline: \(viewModel.settings.operatingMode.pipelineSummary)")
+                        Text("Active Pipeline: \(viewModel.settings.operatingMode.pipelineSummary(audioIO: viewModel.settings.audioIOMode))")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                         Spacer()

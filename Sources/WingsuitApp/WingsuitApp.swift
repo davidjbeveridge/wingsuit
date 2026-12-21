@@ -115,7 +115,7 @@ final class WingsuitOrchestrator: @unchecked Sendable {
     }
 
     func reloadKernelSettings(_ settings: WingsuitSettings) {
-        providerManager.applyRoleAssignments(settings.roleAssignments, for: settings.operatingMode)
+        providerManager.applyRoleAssignments(settings.roleAssignments, for: settings.operatingMode, localOnly: settings.localOnlyGuard)
         let isPTT = (settings.voiceActivationMode == .pushToTalk)
         arbitrator.configurePushToTalk(mode: settings.voiceActivationMode, key: settings.pushToTalkKey)
         hexAudioBridge.setPushToTalkMode(isPTT)
@@ -336,7 +336,7 @@ final class WingsuitOrchestrator: @unchecked Sendable {
 
         case .pushToTalkStateChanged(let pressed):
             hexAudioBridge.setPushToTalkPressed(pressed)
-            if settingsStore.current().operatingMode == .liveDuplex || liveDuplexOrchestrator.isActive() {
+            if settingsStore.current().audioIOMode == .liveAudio || liveDuplexOrchestrator.isActive() {
                 if pressed {
                     if !liveDuplexOrchestrator.isActive() {
                         await toggleLiveDuplex()
@@ -417,10 +417,39 @@ final class WingsuitOrchestrator: @unchecked Sendable {
             routing: RoutingConfig(),
             tools: ["ui.click", "ui.double_click", "ui.type_text", "ui.key_chord", "ui.scroll", "app.focus", "app.launch"]
         )
-        let profile = WorkspaceProfile.preset(for: settingsStore.current().workspaceProfile)
+        let settings = settingsStore.current()
+        let includeVideo = (settings.operatingMode == .liveDuplex)
+        let profile = WorkspaceProfile.preset(for: settings.workspaceProfile)
+        var delegate: (@Sendable (String) async -> String)? = nil
+        if !includeVideo {
+            let kernel = kernelRuntime
+            let store = stateStore
+            delegate = { @Sendable (utterance: String) async -> String in
+                let history = store.snapshot(
+                    activeModeId: mode.id,
+                    availableModes: [],
+                    semanticMap: nil,
+                    registeredTools: []
+                ).recentUtterances
+                let packet = InputPipeline.normalize(
+                    source: .voiceFinal,
+                    channel: .mic,
+                    transcript: utterance,
+                    delimiterKind: .command,
+                    conversationHistory: history,
+                    metadata: ["source": .string("live_audio_frontend")]
+                )
+                return await kernel.handleCommitted(packet: packet, mode: mode, conversationHistory: history)
+            }
+        }
         hexAudioBridge.setListeningEnabled(true)
         hexAudioBridge.setLiveDuplexActive(true)
-        let started = await liveDuplexOrchestrator.start(mode: mode, profile: profile)
+        let started = await liveDuplexOrchestrator.start(
+            mode: mode,
+            profile: profile,
+            includeVideoFrames: includeVideo,
+            hybridDelegate: delegate
+        )
         if !started {
             hexAudioBridge.setLiveDuplexActive(false)
         }
@@ -1187,7 +1216,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     )
     private lazy var engineRegistry = EngineRegistry(
         providerManager: providerManager,
-        appleIntelligence: appleIntelligence
+        appleIntelligence: appleIntelligence,
+        settingsStore: settingsStore
     )
     private lazy var capabilityRegistry = CapabilityRegistry(
         routineManager: routineManager,
