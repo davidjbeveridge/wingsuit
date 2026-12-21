@@ -15,7 +15,14 @@ struct ModelRoleArchitectureTests {
 
         #expect(OperatingModeChoice.liveDuplex.cognitiveModelSlots == [.liveDuplex, .reasoner])
         #expect(OperatingModeChoice.liveDuplex.requiredModelSlots(audioIO: .liveAudio) == [.liveDuplex, .reasoner])
-        #expect(OperatingModeChoice.liveDuplex.requiredModelSlots(audioIO: .sttTTS) == [.liveDuplex, .reasoner, .voiceOutput])
+        #expect(OperatingModeChoice.liveDuplex.requiredModelSlots(audioIO: .sttTTS) == [.liveDuplex, .reasoner])
+
+        let coercedInit = WingsuitSettings(operatingMode: .liveDuplex, audioIOMode: .sttTTS)
+        #expect(coercedInit.audioIOMode == .liveAudio)
+
+        let coercedJSON = #"{"operating_mode":"live_duplex","audio_io_mode":"stt_tts"}"#
+        let decodedCoerced = (try? JSONDecoder().decode(WingsuitSettings.self, from: Data(coercedJSON.utf8)))
+        #expect(decodedCoerced?.audioIOMode == .liveAudio)
 
         #expect(OperatingModeChoice.hybrid.cognitiveModelSlots == [.fastDecision, .visualSpatial, .reasoner])
         #expect(OperatingModeChoice.hybrid.requiredModelSlots(audioIO: .sttTTS) == [.fastDecision, .visualSpatial, .reasoner, .voiceOutput])

@@ -62,6 +62,9 @@ public final class ModelRolesViewModel: ObservableObject {
     }
 
     public func save(message: String? = nil) {
+        if settings.operatingMode == .liveDuplex {
+            settings.audioIOMode = .liveAudio
+        }
         settings.cognitiveEngine = settings.operatingMode.backingCognitiveEngine
         providerManager.applyRoleAssignments(settings.roleAssignments, for: settings.operatingMode, localOnly: settings.localOnlyGuard)
         settingsStore.save(settings)
@@ -258,15 +261,25 @@ public struct ModelRolesSettingsView: View {
                         Text("AUDIO I/O")
                             .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(.secondary)
-                        Picker("Audio I/O", selection: $viewModel.settings.audioIOMode) {
-                            ForEach(AudioIOMode.allCases) { audio in
-                                Text(audio.shortTitle).tag(audio)
+                        if viewModel.settings.operatingMode == .liveDuplex {
+                            Text("Built-In Live")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.teal)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.teal.opacity(0.16), in: RoundedRectangle(cornerRadius: 6))
+                                .help("Live Duplex always uses native full-duplex voice. Switch to Hybrid Stack to choose STT + TTS.")
+                        } else {
+                            Picker("Audio I/O", selection: $viewModel.settings.audioIOMode) {
+                                ForEach(AudioIOMode.allCases) { audio in
+                                    Text(audio.shortTitle).tag(audio)
+                                }
                             }
-                        }
-                        .labelsHidden()
-                        .frame(width: 125)
-                        .onChange(of: viewModel.settings.audioIOMode) { _, newAudio in
-                            viewModel.save(message: "Audio I/O set to \(newAudio.shortTitle).")
+                            .labelsHidden()
+                            .frame(width: 125)
+                            .onChange(of: viewModel.settings.audioIOMode) { _, newAudio in
+                                viewModel.save(message: "Audio I/O set to \(newAudio.shortTitle).")
+                            }
                         }
                     }
                 }

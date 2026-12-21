@@ -88,7 +88,11 @@ public final class GeneralVoiceViewModel: ObservableObject {
     }
 
     public func selectAudioIOMode(_ audioIO: AudioIOMode) {
-        settings.audioIOMode = audioIO
+        if settings.operatingMode == .liveDuplex {
+            settings.audioIOMode = .liveAudio
+        } else {
+            settings.audioIOMode = audioIO
+        }
         save()
     }
 
@@ -310,15 +314,20 @@ public struct GeneralVoiceSettingsView: View {
                     }
                 }
 
-                // Independent Audio I/O Front-End
+                // Independent Audio I/O Front-End (only configurable in Hybrid Stack)
+                let duplexLocked = (viewModel.settings.operatingMode == .liveDuplex)
                 sectionCard(
-                    title: "Audio I/O Front-End (Independent of Cognitive Stack)",
-                    subtitle: "Choose whether voice input/output uses modular STT + TTS or a streaming Live Audio model."
+                    title: duplexLocked ? "Audio I/O Front-End (Built into Live Duplex)" : "Audio I/O Front-End (Independent of Cognitive Stack)",
+                    subtitle: duplexLocked
+                        ? "Live Duplex handles real-time voice natively — switch to Hybrid Stack to choose modular STT + TTS."
+                        : "Choose whether voice input/output uses modular STT + TTS or a streaming Live Audio model."
                 ) {
                     HStack(spacing: 10) {
                         ForEach(AudioIOMode.allCases) { audio in
-                            let selected = viewModel.settings.audioIOMode == audio
+                            let isUnavailable = duplexLocked && audio == .sttTTS
+                            let selected = duplexLocked ? (audio == .liveAudio) : (viewModel.settings.audioIOMode == audio)
                             Button {
+                                guard !isUnavailable else { return }
                                 viewModel.selectAudioIOMode(audio)
                             } label: {
                                 VStack(alignment: .leading, spacing: 5) {
@@ -331,12 +340,19 @@ public struct GeneralVoiceSettingsView: View {
                                             .foregroundStyle(.primary)
                                         Spacer()
                                         if selected {
-                                            Text("ACTIVE")
+                                            Text(duplexLocked ? "BUILT-IN" : "ACTIVE")
                                                 .font(.system(size: 9, weight: .bold))
                                                 .foregroundStyle(.teal)
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 2)
                                                 .background(Color.teal.opacity(0.18), in: Capsule())
+                                        } else if isUnavailable {
+                                            Text("HYBRID ONLY")
+                                                .font(.system(size: 9, weight: .bold))
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.white.opacity(0.08), in: Capsule())
                                         }
                                     }
                                     Text(audio.subtitle)
@@ -356,6 +372,8 @@ public struct GeneralVoiceSettingsView: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            .disabled(isUnavailable)
+                            .opacity(isUnavailable ? 0.42 : 1.0)
                         }
                     }
                 }

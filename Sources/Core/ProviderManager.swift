@@ -529,7 +529,7 @@ public extension OperatingModeChoice {
     func requiredModelSlots(audioIO: AudioIOMode) -> [ArchitectureRoleSlot] {
         switch self {
         case .liveDuplex:
-            return audioIO == .sttTTS ? [.liveDuplex, .reasoner, .voiceOutput] : [.liveDuplex, .reasoner]
+            return [.liveDuplex, .reasoner]
         case .hybrid:
             return audioIO == .liveAudio
                 ? [.liveDuplex, .fastDecision, .visualSpatial, .reasoner]

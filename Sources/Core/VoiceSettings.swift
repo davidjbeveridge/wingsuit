@@ -252,9 +252,7 @@ public enum OperatingModeChoice: String, Codable, Sendable, CaseIterable, Identi
     public func pipelineSummary(audioIO: AudioIOMode) -> String {
         switch self {
         case .liveDuplex:
-            return audioIO == .sttTTS
-                ? "Live Voice & Video · Deep Reasoner · Voice Output"
-                : "Live Voice & Video · Deep Reasoner"
+            return "Live Voice & Video · Deep Reasoner"
         case .hybrid:
             return audioIO == .liveAudio
                 ? "Live Audio · Fast Decision · Visual / Spatial · Deep Reasoner"
@@ -519,7 +517,7 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         self.hasCompletedOnboarding = hasCompletedOnboarding
         self.kernelArchitecture = kernelArchitecture
         self.operatingMode = operatingMode
-        self.audioIOMode = audioIOMode ?? operatingMode.defaultAudioIO
+        self.audioIOMode = operatingMode == .liveDuplex ? .liveAudio : (audioIOMode ?? operatingMode.defaultAudioIO)
         self.localOnlyGuard = localOnlyGuard
         self.roleAssignments = roleAssignments
         self.cognitiveEngine = operatingMode.backingCognitiveEngine
@@ -554,7 +552,8 @@ public struct WingsuitSettings: Codable, Sendable, Equatable {
         let decodedOpMode = try c.decodeIfPresent(OperatingModeChoice.self, forKey: .operatingMode) ?? OperatingModeChoice(from: decodedEngine)
 
         self.operatingMode = decodedOpMode
-        self.audioIOMode = try c.decodeIfPresent(AudioIOMode.self, forKey: .audioIOMode) ?? decodedOpMode.defaultAudioIO
+        let decodedAudio = try c.decodeIfPresent(AudioIOMode.self, forKey: .audioIOMode) ?? decodedOpMode.defaultAudioIO
+        self.audioIOMode = decodedOpMode == .liveDuplex ? .liveAudio : decodedAudio
 
         let explicitLocalGuard = try c.decodeIfPresent(Bool.self, forKey: .localOnlyGuard)
         if let explicitLocalGuard {

@@ -160,7 +160,11 @@ public final class SetupWizardViewModel: ObservableObject {
     }
 
     public func selectAudioIOMode(_ audioIO: AudioIOMode) {
-        settings.audioIOMode = audioIO
+        if settings.operatingMode == .liveDuplex {
+            settings.audioIOMode = .liveAudio
+        } else {
+            settings.audioIOMode = audioIO
+        }
         settingsStore.save(settings)
     }
 
@@ -580,6 +584,7 @@ private struct SetupWizardRootView: View {
                         .font(.system(size: 12, weight: isCurrent ? .semibold : .medium))
                         .foregroundStyle(isDone ? .green : (isCurrent ? .primary : .secondary))
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -740,16 +745,23 @@ private struct SetupWizardRootView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Audio I/O Front-End (Independent)")
+                    let duplexLocked = (viewModel.settings.operatingMode == .liveDuplex)
+                    Text(duplexLocked ? "Audio I/O Front-End (Built into Live Duplex)" : "Audio I/O Front-End (Independent)")
                         .font(.system(size: 13.5, weight: .semibold))
-                    Text("Audio input/output runs independently from your reasoning stack — swap between STT + TTS and Live Audio anytime.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                    Text(
+                        duplexLocked
+                            ? "Live Duplex handles real-time voice natively — switch to Hybrid Stack to choose modular STT + TTS."
+                            : "Audio input/output runs independently from your reasoning stack — swap between STT + TTS and Live Audio anytime."
+                    )
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
 
                     HStack(spacing: 12) {
                         ForEach(AudioIOMode.allCases) { audio in
-                            let selected = viewModel.settings.audioIOMode == audio
+                            let isUnavailable = duplexLocked && audio == .sttTTS
+                            let selected = duplexLocked ? (audio == .liveAudio) : (viewModel.settings.audioIOMode == audio)
                             Button {
+                                guard !isUnavailable else { return }
                                 viewModel.selectAudioIOMode(audio)
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -762,12 +774,19 @@ private struct SetupWizardRootView: View {
                                             .foregroundStyle(.primary)
                                         Spacer()
                                         if selected {
-                                            Text("SELECTED")
+                                            Text(duplexLocked ? "BUILT-IN" : "SELECTED")
                                                 .font(.system(size: 9, weight: .bold))
                                                 .foregroundStyle(.teal)
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 2)
                                                 .background(Color.teal.opacity(0.18), in: Capsule())
+                                        } else if isUnavailable {
+                                            Text("HYBRID ONLY")
+                                                .font(.system(size: 9, weight: .bold))
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.white.opacity(0.08), in: Capsule())
                                         }
                                     }
                                     Text(audio.subtitle)
@@ -787,6 +806,8 @@ private struct SetupWizardRootView: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            .disabled(isUnavailable)
+                            .opacity(isUnavailable ? 0.42 : 1.0)
                         }
                     }
                 }
