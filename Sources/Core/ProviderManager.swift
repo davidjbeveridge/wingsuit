@@ -16,6 +16,7 @@ public protocol SecretStore: Sendable {
 public enum SecretStoreError: Error, LocalizedError, Sendable {
     case keychainFailure(OSStatus)
     case encodingFailure
+    case ioFailure(String)
 
     public var errorDescription: String? {
         switch self {
@@ -26,6 +27,77 @@ public enum SecretStoreError: Error, LocalizedError, Sendable {
             return "Keychain error (\(status))"
         case .encodingFailure:
             return "Failed to encode secret as UTF-8."
+        case .ioFailure(let message):
+            return "Credential file error: \(message)"
+        }
+    }
+}
+
+/// Owner-only (`0600`) local JSON credential store (`~/.config/wingsuit/credentials.json`).
+/// Avoids macOS Keychain unlock prompts across rebuilds, SSH sessions, and accessory-app runs.
+public final class FileSecretStore: SecretStore, @unchecked Sendable {
+    public let fileURL: URL
+    private let lock = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+
+    public init(fileURL: URL = WingsuitConfig.configRootDirectory.appendingPathComponent("credentials.json")) {
+        self.fileURL = fileURL
+        if let loaded = Self.readSecrets(from: fileURL) {
+            lock.withLock { $0 = loaded }
+        }
+    }
+
+    public func get(account: String) -> String? {
+        lock.withLock { cache in
+            if let value = cache[account] {
+                return value
+            }
+            if cache.isEmpty, let loaded = Self.readSecrets(from: fileURL) {
+                cache = loaded
+                return loaded[account]
+            }
+            return nil
+        }
+    }
+
+    public func set(_ value: String, forAccount account: String) throws {
+        let snapshot = lock.withLock { cache -> [String: String] in
+            if cache.isEmpty, let loaded = Self.readSecrets(from: fileURL) {
+                cache = loaded
+            }
+            cache[account] = value
+            return cache
+        }
+        try writeSecrets(snapshot)
+    }
+
+    public func delete(account: String) throws {
+        let snapshot = lock.withLock { cache -> [String: String] in
+            if cache.isEmpty, let loaded = Self.readSecrets(from: fileURL) {
+                cache = loaded
+            }
+            cache.removeValue(forKey: account)
+            return cache
+        }
+        try writeSecrets(snapshot)
+    }
+
+    private static func readSecrets(from url: URL) -> [String: String]? {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        return try? JSONDecoder().decode([String: String].self, from: data)
+    }
+
+    private func writeSecrets(_ secrets: [String: String]) throws {
+        let dir = fileURL.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(secrets)
+            try data.write(to: fileURL, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        } catch {
+            throw SecretStoreError.ioFailure(error.localizedDescription)
         }
     }
 }
@@ -1289,12 +1361,15 @@ public final class ProviderManager: @unchecked Sendable {
 
     public init(
         fileURL: URL = WingsuitConfig.configRootDirectory.appendingPathComponent("providers.json"),
-        secretStore: SecretStore = KeychainSecretStore(),
+        secretStore: SecretStore? = nil,
         urlSession: URLSession = .shared,
         usageTracker: UsageBudgetTracker? = nil
     ) {
         self.fileURL = fileURL
-        self.secretStore = secretStore
+        let resolvedStore = secretStore ?? FileSecretStore(
+            fileURL: fileURL.deletingLastPathComponent().appendingPathComponent("credentials.json")
+        )
+        self.secretStore = resolvedStore
         self.usageTracker = usageTracker ?? UsageBudgetTracker(
             fileURL: fileURL.deletingLastPathComponent().appendingPathComponent("usage.json")
         )

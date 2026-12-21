@@ -143,16 +143,16 @@ public final class ModelRolesViewModel: ObservableObject {
             try providerManager.setTTSSecret(trimmed, for: settings.ttsEngine)
             ttsAPIKeyInput = ""
             refreshTTSKeyStatus()
-            statusMessage = "Saved API key in macOS Keychain for \(settings.ttsEngine.displayName)."
+            statusMessage = "Saved API key locally for \(settings.ttsEngine.displayName)."
         } catch {
-            statusMessage = "Failed saving Keychain secret: \(error.localizedDescription)"
+            statusMessage = "Failed saving credential: \(error.localizedDescription)"
         }
     }
 
     public func clearTTSKey() {
         try? providerManager.clearTTSSecret(for: settings.ttsEngine)
         refreshTTSKeyStatus()
-        statusMessage = "Removed dedicated Keychain key."
+        statusMessage = "Removed dedicated API key."
     }
 
     public func testVoice() {
@@ -583,7 +583,7 @@ public struct ModelRolesSettingsView: View {
                             }
                         }
                         if viewModel.hasDedicatedTTSKey {
-                            Label("Dedicated API key stored in Keychain", systemImage: "lock.shield.fill")
+                            Label("Dedicated API key stored locally (0600)", systemImage: "lock.shield.fill")
                                 .font(.system(size: 10))
                                 .foregroundStyle(.green)
                         } else if let reused = viewModel.reusingProviderKeyName {

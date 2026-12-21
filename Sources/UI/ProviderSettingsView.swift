@@ -215,10 +215,10 @@ public final class ProviderSettingsViewModel: ObservableObject {
             refreshSecretState()
             reload(selectId: draft.id)
             bannerIsError = false
-            bannerMessage = "Saved credential in macOS Keychain."
+            bannerMessage = "Saved credential locally (~/.config/wingsuit/credentials.json)."
         } catch {
             bannerIsError = true
-            bannerMessage = "Keychain save failed: \(error.localizedDescription)"
+            bannerMessage = "Credential save failed: \(error.localizedDescription)"
         }
     }
 
@@ -321,7 +321,7 @@ public final class ProviderSettingsViewModel: ObservableObject {
             let imported = try providerManager.importLocalCodexOrOpenCodeOAuth()
             if imported {
                 bannerIsError = false
-                bannerMessage = "Imported local Codex / OpenCode ChatGPT OAuth session into Keychain."
+                bannerMessage = "Imported local Codex / OpenCode ChatGPT OAuth session."
                 reload(selectId: "openai-oauth")
             } else {
                 bannerIsError = true
@@ -648,7 +648,7 @@ public struct ProviderSettingsView: View {
                         }
                     }
 
-                    labeledRow("Keychain Status") {
+                    labeledRow("Credential Storage") {
                         HStack(spacing: 8) {
                             let stored = viewModel.hasStoredSecret || viewModel.oauthTokenSet != nil
                             HStack(spacing: 5) {
@@ -656,7 +656,7 @@ public struct ProviderSettingsView: View {
                                 Text(
                                     viewModel.draft.authMethod == .none
                                         ? "No credentials required"
-                                        : (stored ? "Stored in macOS Keychain" : "Not configured")
+                                        : (stored ? "Stored locally (credentials.json · 0600)" : "Not configured")
                                 )
                             }
                             .font(.system(size: 11, weight: .medium))

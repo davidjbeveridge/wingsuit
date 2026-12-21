@@ -479,7 +479,7 @@ public final class VoiceFeedbackController: NSObject, AVSpeechSynthesizerDelegat
             }
         } else {
             guard let apiKey = providerManager?.resolvedOpenAITTSKey(), !apiKey.isEmpty else {
-                WingsuitLog.actuators.info("OpenAI TTS skipped: no OpenAI API key in Keychain")
+                WingsuitLog.actuators.info("OpenAI TTS skipped: no OpenAI API key configured")
                 return false
             }
             endpointURL = URL(string: "https://api.openai.com/v1/audio/speech")
@@ -548,7 +548,7 @@ public final class VoiceFeedbackController: NSObject, AVSpeechSynthesizerDelegat
         }
         if !hasKeyHeader {
             guard let apiKey = providerManager?.resolvedGeminiTTSKey(), !apiKey.isEmpty else {
-                WingsuitLog.actuators.info("Gemini TTS skipped: no Google Gemini API key in Keychain")
+                WingsuitLog.actuators.info("Gemini TTS skipped: no Google Gemini API key configured")
                 return false
             }
             authHeaders["x-goog-api-key"] = apiKey
@@ -745,7 +745,7 @@ public final class VoiceFeedbackController: NSObject, AVSpeechSynthesizerDelegat
 
     private func trySpeakWithElevenLabs(_ text: String, settings: WingsuitSettings) async -> Bool {
         guard let apiKey = providerManager?.ttsSecret(for: .elevenLabs), !apiKey.isEmpty else {
-            WingsuitLog.actuators.info("ElevenLabs TTS skipped: no ElevenLabs API key in Keychain")
+            WingsuitLog.actuators.info("ElevenLabs TTS skipped: no ElevenLabs API key configured")
             return false
         }
         let voiceId = (settings.ttsVoiceName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "21m00Tcm4TlvDq8ikWAM"

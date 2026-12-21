@@ -230,10 +230,10 @@ public final class SetupWizardViewModel: ObservableObject {
             settings.roleAssignments = providerManager.resolvedAssignments(from: settings.roleAssignments)
             settingsStore.save(settings)
             providerNoticeIsError = false
-            providerNotice = "Saved Keychain credential."
+            providerNotice = "Saved credential locally."
         } catch {
             providerNoticeIsError = true
-            providerNotice = "Failed saving Keychain credential: \(error.localizedDescription)"
+            providerNotice = "Failed saving credential: \(error.localizedDescription)"
         }
     }
 
@@ -922,7 +922,7 @@ private struct SetupWizardRootView: View {
                     SecureField("Paste \(prof.name) API Key…", text: $viewModel.apiKeyInput)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { viewModel.saveAPIKey(for: prof.id) }
-                    Button("Save in Keychain") {
+                    Button("Save Key") {
                         viewModel.saveAPIKey(for: prof.id)
                     }
                     .buttonStyle(.borderedProminent)

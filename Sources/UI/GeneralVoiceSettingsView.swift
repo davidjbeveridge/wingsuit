@@ -130,9 +130,9 @@ public final class GeneralVoiceViewModel: ObservableObject {
             try providerManager.setTTSSecret(trimmed, for: settings.ttsEngine)
             ttsAPIKeyInput = ""
             refreshTTSKeyStatus()
-            statusMessage = "Saved API key in macOS Keychain for \(settings.ttsEngine.displayName)."
+            statusMessage = "Saved API key locally for \(settings.ttsEngine.displayName)."
         } catch {
-            statusMessage = "Failed saving Keychain secret: \(error.localizedDescription)"
+            statusMessage = "Failed saving credential: \(error.localizedDescription)"
         }
     }
 
@@ -140,7 +140,7 @@ public final class GeneralVoiceViewModel: ObservableObject {
         guard let providerManager else { return }
         try? providerManager.clearTTSSecret(for: settings.ttsEngine)
         refreshTTSKeyStatus()
-        statusMessage = "Removed dedicated Keychain key for \(settings.ttsEngine.displayName)."
+        statusMessage = "Removed dedicated API key for \(settings.ttsEngine.displayName)."
     }
 
     public func selectFeedbackMode(_ mode: FeedbackMode) {

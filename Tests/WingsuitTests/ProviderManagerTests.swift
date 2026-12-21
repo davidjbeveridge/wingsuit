@@ -122,4 +122,32 @@ struct ProviderManagerTests {
         let mlx = try #require(manager.profile(id: "wingsuit-local-mlx"))
         #expect(mlx.timeoutMs >= 5000)
     }
+
+    @Test("FileSecretStore persists credentials with 0600 permissions and ProviderManager defaults to it")
+    func fileSecretStorePersistenceAndPermissions() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wingsuit-secrets-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let credsURL = tempDir.appendingPathComponent("credentials.json")
+        let store = FileSecretStore(fileURL: credsURL)
+        try store.set("AIzaLocalTestSecret", forAccount: "google-gemini.secret")
+        #expect(store.get(account: "google-gemini.secret") == "AIzaLocalTestSecret")
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: credsURL.path)
+        let posix = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(posix == 0o600)
+
+        let reloadedStore = FileSecretStore(fileURL: credsURL)
+        #expect(reloadedStore.get(account: "google-gemini.secret") == "AIzaLocalTestSecret")
+
+        let providersURL = tempDir.appendingPathComponent("providers.json")
+        let pm = ProviderManager(fileURL: providersURL)
+        #expect(pm.secretStore is FileSecretStore)
+        #expect(pm.hasSecret(for: "google-gemini") == true)
+
+        try store.delete(account: "google-gemini.secret")
+        #expect(FileSecretStore(fileURL: credsURL).get(account: "google-gemini.secret") == nil)
+    }
 }
