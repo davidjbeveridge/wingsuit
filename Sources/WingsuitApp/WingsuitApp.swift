@@ -1369,6 +1369,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onOpenSettings: { [weak self] tab in
                 self?.openSettings(tab: tab)
             },
+            onShowSettings: { [weak self] in
+                self?.openSettings(tab: nil)
+            },
             onToggleListening: { [weak self] in
                 guard let self else { return }
                 self.hexAudioBridge.setListeningEnabled(!self.hexAudioBridge.isListeningEnabled())
@@ -1379,8 +1382,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onSelectFeedbackMode: { [weak self] mode in
                 self?.voiceFeedback.setFeedbackMode(mode, persist: true)
             },
+            onShowSetupWizard: { [weak self] in
+                self?.openSetupWizard(resetToFirstStep: false)
+            },
             onLaunchSetupWizard: { [weak self] in
-                self?.openSetupWizard()
+                self?.openSetupWizard(resetToFirstStep: true)
+            },
+            onBringWindowsToFront: { [weak self] in
+                self?.bringOpenWindowsToFront()
+            },
+            isSetupWizardOpen: { [weak self] in
+                self?.setupWizardController?.isWindowOpen ?? false
+            },
+            isSettingsOpen: { [weak self] in
+                self?.settingsWindowController?.isWindowOpen ?? false
             }
         )
 
@@ -1414,7 +1429,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         performTCCDiagnosticsOnLaunch()
 
         if !launchSettings.hasCompletedOnboarding {
-            openSetupWizard()
+            openSetupWizard(resetToFirstStep: true)
         }
     }
 
@@ -1495,7 +1510,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    private func openSettings(tab: SettingsTab) {
+    private func bringOpenWindowsToFront() {
+        let wizardOpen = setupWizardController?.isWindowOpen == true
+        let settingsOpen = settingsWindowController?.isWindowOpen == true
+        if settingsOpen {
+            settingsWindowController?.show(tab: nil)
+        }
+        if wizardOpen {
+            setupWizardController?.show(resetToFirstStep: false)
+        }
+        if !wizardOpen && !settingsOpen {
+            openSettings(tab: nil)
+        }
+    }
+
+    private func openSettings(tab: SettingsTab? = nil) {
+        let isCreating = (settingsWindowController == nil)
         if settingsWindowController == nil {
             settingsWindowController = SettingsWindowController(
                 settingsStore: settingsStore,
@@ -1524,7 +1554,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 },
                 onLaunchSetupWizard: { [weak self] in
-                    self?.openSetupWizard()
+                    self?.openSetupWizard(resetToFirstStep: true)
                 },
                 onResetConfig: { [weak self] in
                     self?.resetConfigAndRelaunchWizard()
@@ -1534,10 +1564,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             )
         }
-        settingsWindowController?.show(tab: tab)
+        settingsWindowController?.show(tab: tab ?? (isCreating ? .providers : nil))
     }
 
-    private func openSetupWizard() {
+    private func openSetupWizard(resetToFirstStep: Bool = false) {
         if setupWizardController == nil {
             setupWizardController = SetupWizardWindowController(
                 settingsStore: settingsStore,
@@ -1563,7 +1593,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             )
         }
-        setupWizardController?.show()
+        setupWizardController?.show(resetToFirstStep: resetToFirstStep)
     }
 
     private func resetConfigAndRelaunchWizard() {
@@ -1572,7 +1602,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = try? modeManager.loadModes()
         providerManager.loadOrSeed()
         routineManager.loadOrSeed()
-        openSetupWizard()
+        openSetupWizard(resetToFirstStep: true)
     }
 
     private func toggleScreensharePrivacy() {

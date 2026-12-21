@@ -12,10 +12,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private let onTogglePill: @MainActor () -> Void
     private let onToggleScreenshareVisibility: @MainActor () -> Void
     private let onOpenSettings: @MainActor (SettingsTab) -> Void
+    private let onShowSettings: @MainActor () -> Void
     private let onToggleListening: @MainActor () -> Void
     private let onToggleLiveDuplex: @MainActor () -> Void
     private let onSelectFeedbackMode: @MainActor (FeedbackMode) -> Void
+    private let onShowSetupWizard: @MainActor () -> Void
     private let onLaunchSetupWizard: @MainActor () -> Void
+    private let onBringWindowsToFront: @MainActor () -> Void
+    private let isSetupWizardOpen: @MainActor () -> Bool
+    private let isSettingsOpen: @MainActor () -> Bool
     private let rootMenu = NSMenu()
 
     private var currentStatus: HUDStatus = .idle
@@ -37,10 +42,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         onTogglePill: @escaping @MainActor () -> Void,
         onToggleScreenshareVisibility: @escaping @MainActor () -> Void,
         onOpenSettings: @escaping @MainActor (SettingsTab) -> Void = { _ in },
+        onShowSettings: @escaping @MainActor () -> Void = {},
         onToggleListening: @escaping @MainActor () -> Void = {},
         onToggleLiveDuplex: @escaping @MainActor () -> Void = {},
         onSelectFeedbackMode: @escaping @MainActor (FeedbackMode) -> Void = { _ in },
-        onLaunchSetupWizard: @escaping @MainActor () -> Void = {}
+        onShowSetupWizard: @escaping @MainActor () -> Void = {},
+        onLaunchSetupWizard: @escaping @MainActor () -> Void = {},
+        onBringWindowsToFront: @escaping @MainActor () -> Void = {},
+        isSetupWizardOpen: @escaping @MainActor () -> Bool = { false },
+        isSettingsOpen: @escaping @MainActor () -> Bool = { false }
     ) {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         self.modeManager = modeManager
@@ -48,10 +58,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         self.onTogglePill = onTogglePill
         self.onToggleScreenshareVisibility = onToggleScreenshareVisibility
         self.onOpenSettings = onOpenSettings
+        self.onShowSettings = onShowSettings
         self.onToggleListening = onToggleListening
         self.onToggleLiveDuplex = onToggleLiveDuplex
         self.onSelectFeedbackMode = onSelectFeedbackMode
+        self.onShowSetupWizard = onShowSetupWizard
         self.onLaunchSetupWizard = onLaunchSetupWizard
+        self.onBringWindowsToFront = onBringWindowsToFront
+        self.isSetupWizardOpen = isSetupWizardOpen
+        self.isSettingsOpen = isSettingsOpen
         super.init()
 
         self.iconIdle = loadMenuBarIcon(baseName: "menubar-idle", fallbackSymbol: "paperplane")
@@ -137,6 +152,37 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
         rootMenu.addItem(.separator())
 
+        let wizardOpen = isSetupWizardOpen()
+        let settingsOpen = isSettingsOpen()
+
+        let showWizardItem = NSMenuItem(
+            title: wizardOpen ? "Show Setup Wizard (Open)" : "Show Setup Wizard…",
+            action: #selector(showSetupWizardAction),
+            keyEquivalent: ""
+        )
+        showWizardItem.target = self
+        rootMenu.addItem(showWizardItem)
+
+        let showSettingsItem = NSMenuItem(
+            title: settingsOpen ? "Show Settings (Open)…" : "Show Settings…",
+            action: #selector(showSettingsAction),
+            keyEquivalent: ","
+        )
+        showSettingsItem.target = self
+        rootMenu.addItem(showSettingsItem)
+
+        if wizardOpen || settingsOpen {
+            let bringFrontItem = NSMenuItem(
+                title: "Bring All Wingsuit Windows to Front",
+                action: #selector(bringWindowsToFrontAction),
+                keyEquivalent: ""
+            )
+            bringFrontItem.target = self
+            rootMenu.addItem(bringFrontItem)
+        }
+
+        rootMenu.addItem(.separator())
+
         let modesHeader = NSMenuItem(title: "Switch Mode", action: nil, keyEquivalent: "")
         modesHeader.isEnabled = false
         rootMenu.addItem(modesHeader)
@@ -209,7 +255,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
         rootMenu.addItem(.separator())
 
-        let settingsItem = NSMenuItem(title: "Settings & Configuration…", action: #selector(openProvidersSettings), keyEquivalent: ",")
+        let settingsItem = NSMenuItem(title: "Settings & Configuration…", action: #selector(showSettingsAction), keyEquivalent: "")
         settingsItem.target = self
         rootMenu.addItem(settingsItem)
 
@@ -233,7 +279,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         mcpItem.target = self
         rootMenu.addItem(mcpItem)
 
-        let wizardItem = NSMenuItem(title: "Run Setup Wizard…", action: #selector(launchSetupWizardAction), keyEquivalent: "")
+        let wizardItem = NSMenuItem(title: "Restart Setup Wizard from Step 1…", action: #selector(launchSetupWizardAction), keyEquivalent: "")
         wizardItem.target = self
         rootMenu.addItem(wizardItem)
 
@@ -387,6 +433,18 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         guard let raw = sender.representedObject as? String,
               let mode = FeedbackMode(rawValue: raw) else { return }
         onSelectFeedbackMode(mode)
+    }
+
+    @objc private func showSettingsAction() {
+        onShowSettings()
+    }
+
+    @objc private func showSetupWizardAction() {
+        onShowSetupWizard()
+    }
+
+    @objc private func bringWindowsToFrontAction() {
+        onBringWindowsToFront()
     }
 
     @objc private func launchSetupWizardAction() {

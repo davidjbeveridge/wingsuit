@@ -1135,13 +1135,15 @@ public final class SetupWizardWindowController: NSWindowController, NSWindowDele
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 820, height: 620),
-            styleMask: [.titled, .closable],
+            styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
         window.title = "Wingsuit Setup"
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(srgbRed: 17 / 255, green: 21 / 255, blue: 28 / 255, alpha: 1)
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        window.hidesOnDeactivate = false
         window.isReleasedWhenClosed = false
         window.center()
         window.contentView = NSHostingView(rootView: SetupWizardRootView(viewModel: viewModel))
@@ -1156,12 +1158,22 @@ public final class SetupWizardWindowController: NSWindowController, NSWindowDele
         fatalError("init(coder:) has not been implemented")
     }
 
-    public func show() {
-        viewModel.currentStep = .permissions
+    public var isWindowOpen: Bool {
+        window?.isVisible == true || window?.isMiniaturized == true
+    }
+
+    public func show(resetToFirstStep: Bool = false) {
+        if resetToFirstStep {
+            viewModel.currentStep = .permissions
+        }
         viewModel.refreshStatus()
         viewModel.startMonitoring()
+        if window?.isMiniaturized == true {
+            window?.deminiaturize(nil)
+        }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+        window?.orderFrontRegardless()
     }
 
     public func windowWillClose(_ notification: Notification) {

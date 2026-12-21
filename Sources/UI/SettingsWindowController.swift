@@ -281,6 +281,8 @@ public final class SettingsWindowController: NSWindowController {
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(srgbRed: 22 / 255, green: 25 / 255, blue: 32 / 255, alpha: 1)
         window.minSize = NSSize(width: 920, height: 600)
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        window.hidesOnDeactivate = false
         window.isReleasedWhenClosed = false
         window.center()
         window.contentView = NSHostingView(rootView: SettingsRootView(model: containerModel))
@@ -293,15 +295,25 @@ public final class SettingsWindowController: NSWindowController {
         fatalError("init(coder:) has not been implemented")
     }
 
-    public func show(tab: SettingsTab = .providers, mcpSubTab: MCPDiagnosticsSubTab? = nil) {
-        containerModel.selectedTab = tab
+    public var isWindowOpen: Bool {
+        window?.isVisible == true || window?.isMiniaturized == true
+    }
+
+    public func show(tab: SettingsTab? = nil, mcpSubTab: MCPDiagnosticsSubTab? = nil) {
+        if let tab {
+            containerModel.selectedTab = tab
+        }
         if let mcpSubTab {
             containerModel.mcpDiagnosticsSubTab = mcpSubTab
         }
 
         // Open and focus window immediately without blocking @MainActor.
+        if window?.isMiniaturized == true {
+            window?.deminiaturize(nil)
+        }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+        window?.orderFrontRegardless()
 
         // Lightweight reloads + async background probes.
         containerModel.generalVM.reload()
@@ -309,7 +321,7 @@ public final class SettingsWindowController: NSWindowController {
         containerModel.modelRolesVM.reload()
         containerModel.routineVM.reload()
         containerModel.modeVM.reload()
-        if tab == .mcpDiagnostics {
+        if containerModel.selectedTab == .mcpDiagnostics {
             containerModel.mcpVM.refresh()
             containerModel.diagnosticsVM.refresh()
         }
