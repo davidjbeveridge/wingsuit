@@ -276,6 +276,8 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
         var activeProviderProfile: ProviderProfile?
         var activeModelId: String = "gemini-live-duplex-1"
         var sessionStartedAt: Date = Date()
+        var lastAudioSentAt: Date = .distantPast
+        var lastFrameSentAt: Date = .distantPast
         var isPushToTalkMode: Bool = false
         var isPTTPressed: Bool = false
         var idleSleepTask: Task<Void, Never>?
@@ -457,6 +459,16 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
         startBackgroundLoops(session: session)
         eventBus.publish(.liveDuplexToggled(true))
         hudSink.updateStatus(.listening)
+        hudSink.pushCard(CoachCard(
+            title: includeVideoFrames ? "Live Duplex Active" : "Live Audio Front-End Active",
+            bullets: [
+                includeVideoFrames
+                    ? "Streaming 16 kHz mic + 1 FPS screen context."
+                    : "Streaming 16 kHz mic into your Hybrid Stack."
+            ],
+            accentHex: "#06B6D4",
+            ttlSeconds: 3.0
+        ))
         WingsuitLog.app.notice("LiveDuplexOrchestrator started (video=\(includeVideoFrames, privacy: .public), model=\(resolved.model, privacy: .public))")
         return true
     }
@@ -493,6 +505,7 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
         let session = lock.withLock { state -> GeminiLiveDuplexSession? in
             guard state.isActive else { return nil }
             if state.isPushToTalkMode && !state.isPTTPressed { return nil }
+            state.lastAudioSentAt = Date()
             return state.session
         }
         guard let session else { return }
@@ -523,6 +536,7 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
             let summary = await delegate(utterance)
             let sent = (try? await session.sendFunctionResult(
                 callId: callId,
+                name: name,
                 result: ["ok": true, "summary": summary],
                 forGeneration: generationToken
             )) ?? false
@@ -535,6 +549,7 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
         guard !mapped.commands.isEmpty else {
             let sent = (try? await session.sendFunctionResult(
                 callId: callId,
+                name: name,
                 result: ["ok": false, "error": "Unknown tool '\(name)'."],
                 forGeneration: generationToken
             )) ?? false
@@ -584,6 +599,7 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
 
         let sent = (try? await session.sendFunctionResult(
             callId: callId,
+            name: name,
             result: resultObj,
             forGeneration: generationToken
         )) ?? false
@@ -596,20 +612,36 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
         let frameTask = Task.detached(priority: .utility) { [weak self, weak session] in
             var activeSecondAccum: Double = 0
             while let self, let session, !Task.isCancelled, self.isActive() {
-                let (shouldStream, sendVideo, prof, modelId, startedAt) = self.lock.withLock {
-                    (
-                        !$0.isPushToTalkMode || $0.isPTTPressed,
-                        $0.includeVideoFrames,
-                        $0.activeProviderProfile,
-                        $0.activeModelId,
-                        $0.sessionStartedAt
+                let now = Date()
+                let (shouldStream, sendVideo, needsAudioKeepalive, needsVideoFrame, prof, modelId, startedAt) = self.lock.withLock { state in
+                    let stream = !state.isPushToTalkMode || state.isPTTPressed
+                    let audioGap = now.timeIntervalSince(state.lastAudioSentAt)
+                    let frameGap = now.timeIntervalSince(state.lastFrameSentAt)
+                    let keepalive = stream && audioGap >= 0.45
+                    let frame = stream && state.includeVideoFrames && frameGap >= 0.95
+                    if keepalive { state.lastAudioSentAt = now }
+                    if frame { state.lastFrameSentAt = now }
+                    return (
+                        stream,
+                        state.includeVideoFrames,
+                        keepalive,
+                        frame,
+                        state.activeProviderProfile,
+                        state.activeModelId,
+                        state.sessionStartedAt
                     )
                 }
                 if shouldStream {
-                    if sendVideo, let jpeg = await self.screenDriver.captureFrameJPEG(in: nil), !jpeg.isEmpty {
+                    // Send continuous 100ms silence PCM16 keepalive if mic is silent/suppressed so duplex timeline stays alive
+                    if needsAudioKeepalive {
+                        try? await session.sendAudio16k(Data(count: 3200))
+                    }
+                    if sendVideo && needsVideoFrame,
+                       let jpeg = await self.screenDriver.captureFrameJPEG(in: nil),
+                       !jpeg.isEmpty {
                         try? await session.sendScreenFrameJPEG(jpeg)
                     }
-                    activeSecondAccum += 1.0
+                    activeSecondAccum += 0.4
                     if activeSecondAccum >= 5.0 {
                         let chunk = activeSecondAccum
                         activeSecondAccum = 0
@@ -636,7 +668,7 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
                         }
                     }
                 }
-                try? await Task.sleep(for: .milliseconds(1000))
+                try? await Task.sleep(for: .milliseconds(400))
             }
         }
 
@@ -670,17 +702,7 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
     private func process(event: GeminiLiveDuplexEvent, on session: GeminiLiveDuplexSession) async {
         switch event {
         case .sessionReady:
-            let videoOn = lock.withLock { $0.includeVideoFrames }
-            hudSink.pushCard(CoachCard(
-                title: videoOn ? "Live Duplex Active" : "Live Audio Front-End Active",
-                bullets: [
-                    videoOn
-                        ? "Streaming 16 kHz mic + 1 FPS screen context."
-                        : "Streaming 16 kHz mic into your Hybrid Stack."
-                ],
-                accentHex: "#06B6D4",
-                ttlSeconds: 3.0
-            ))
+            WingsuitLog.app.debug("LiveDuplexOrchestrator received sessionReady")
 
         case .audioChunk(let pcm24k):
             pcmPlayer.enqueuePCM24k(pcm24k)
@@ -742,7 +764,13 @@ public final class LiveDuplexOrchestrator: @unchecked Sendable {
             )
 
         case .closed(let reason):
-            WingsuitLog.app.notice("LiveDuplex closed: \(reason, privacy: .public)")
+            WingsuitLog.app.error("LiveDuplex closed: \(reason, privacy: .public)")
+            hudSink.pushCard(CoachCard(
+                title: "Live Duplex Closed",
+                bullets: [reason],
+                accentHex: "#F59E0B",
+                ttlSeconds: 5.0
+            ))
             stop()
         }
     }

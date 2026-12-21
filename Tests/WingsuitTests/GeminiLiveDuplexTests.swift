@@ -95,37 +95,67 @@ struct GeminiLiveDuplexTests {
         #expect(wsURL.absoluteString.contains("/v1beta/interactions/live"))
         #expect(wsURL.absoluteString.contains("key=test-key"))
 
-        // Setup payload must set store: false and support resumeInteractionId
+        // Setup payload must use Live Interactions `interaction.create`, strip models/, set store: false, flatten tools, and include previous_interaction_id
         let initData = GeminiLiveDuplexClient.makeInitPayload(
-            model: "gemini-live-duplex-1",
+            model: "models/gemini-live-duplex-1",
             systemInstruction: "Be concise.",
             voiceName: "Puck",
+            tools: LiveDuplexOrchestrator.clientToolDeclarations(),
             resumeInteractionId: "ix_prev_123",
             responseModalities: ["AUDIO", "TEXT"]
         )
         let initJSON = try #require(try JSONSerialization.jsonObject(with: initData) as? [String: Any])
-        let setup = try #require(initJSON["setup"] as? [String: Any])
-        #expect(setup["model"] as? String == "models/gemini-live-duplex-1")
-        #expect(setup["store"] as? Bool == false)
-        #expect(setup["interaction_id"] as? String == "ix_prev_123")
+        #expect(initJSON["event_type"] as? String == "interaction.create")
+        #expect(initJSON["model"] as? String == "gemini-live-duplex-1")
+        #expect(initJSON["store"] as? Bool == false)
+        #expect(initJSON["system_instruction"] as? String == "Be concise.")
+        #expect(initJSON["previous_interaction_id"] as? String == "ix_prev_123")
+        let genCfg = try #require(initJSON["generation_config"] as? [String: Any])
+        let speechCfg = try #require(genCfg["speech_config"] as? [[String: Any]])
+        #expect(speechCfg.first?["voice"] as? String == "Puck")
+        let flatTools = try #require(initJSON["tools"] as? [[String: Any]])
+        #expect(flatTools.count == 10)
+        #expect(flatTools.first?["type"] as? String == "function")
+        #expect(flatTools.first?["name"] as? String == "click_control")
 
-        // 16 kHz PCM & 1 FPS JPEG realtime frames
+        // 16 kHz PCM (`input.audio.append`) & 1 FPS JPEG (`input.video.append`) realtime frames
         let audioData = GeminiLiveDuplexClient.makeRealtimeAudioPayload(pcm16kData: Data([0x01, 0x02]))
         let audioJSON = try #require(try JSONSerialization.jsonObject(with: audioData) as? [String: Any])
-        let rtAudio = try #require((audioJSON["realtime_input"] as? [String: Any])?["media_chunks"] as? [[String: Any]])
-        #expect(rtAudio.first?["mime_type"] as? String == "audio/pcm;rate=16000")
+        #expect(audioJSON["event_type"] as? String == "input.audio.append")
+        #expect(audioJSON["data"] as? String == Data([0x01, 0x02]).base64EncodedString())
 
         let imgData = GeminiLiveDuplexClient.makeRealtimeImagePayload(jpegData: Data([0xFF, 0xD8]))
         let imgJSON = try #require(try JSONSerialization.jsonObject(with: imgData) as? [String: Any])
-        let rtImg = try #require((imgJSON["realtime_input"] as? [String: Any])?["media_chunks"] as? [[String: Any]])
-        #expect(rtImg.first?["mime_type"] as? String == "image/jpeg")
+        #expect(imgJSON["event_type"] as? String == "input.video.append")
+        #expect(imgJSON["mime_type"] as? String == "image/jpeg")
+        #expect(imgJSON["data"] as? String == Data([0xFF, 0xD8]).base64EncodedString())
 
-        // Server events: Live Interactions format
-        let transcriptEvt = GeminiLiveDuplexClient.parseServerEvent(from: Data(#"{"type":"output.transcript.delta","transcript_id":"t1","text":"Joining Zoom"}"#.utf8))
+        // Function result payload uses `event_type: "function_result"` with optional name
+        let fnResData = GeminiLiveDuplexClient.makeFunctionResultPayload(
+            callId: "call_42",
+            name: "click_control",
+            result: ["ok": true]
+        )
+        let fnResJSON = try #require(try JSONSerialization.jsonObject(with: fnResData) as? [String: Any])
+        #expect(fnResJSON["event_type"] as? String == "function_result")
+        #expect(fnResJSON["call_id"] as? String == "call_42")
+        #expect(fnResJSON["name"] as? String == "click_control")
+
+        // Server events: Live Interactions `event_type` format
+        let createdEvt = GeminiLiveDuplexClient.parseServerEvent(from: Data(#"{"event_type":"interaction.created","interaction_id":"v1_abc"}"#.utf8))
+        #expect(createdEvt == .sessionReady(interactionId: "v1_abc"))
+
+        let audioOutEvt = GeminiLiveDuplexClient.parseServerEvent(from: Data("{\"event_type\":\"output.audio.append\",\"stream_id\":\"out_0\",\"data\":\"\(Data([0x11, 0x22]).base64EncodedString())\"}".utf8))
+        #expect(audioOutEvt == .audioChunk(pcm24k: Data([0x11, 0x22])))
+
+        let transcriptEvt = GeminiLiveDuplexClient.parseServerEvent(from: Data(#"{"event_type":"output.transcript.delta","transcript_id":"t1","text":"Joining Zoom"}"#.utf8))
         #expect(transcriptEvt == .transcriptDelta(id: "t1", text: "Joining Zoom"))
 
-        let fnEvt = GeminiLiveDuplexClient.parseServerEvent(from: Data(#"{"type":"step.function_call","call_id":"call_42","name":"calendar.join_next_meeting","arguments":{"confirm":true}}"#.utf8))
+        let fnEvt = GeminiLiveDuplexClient.parseServerEvent(from: Data(#"{"event_type":"function_call","call_id":"call_42","name":"calendar.join_next_meeting","arguments":{"confirm":true}}"#.utf8))
         #expect(fnEvt == .functionCall(callId: "call_42", name: "calendar.join_next_meeting", arguments: ["confirm": .bool(true)]))
+
+        let errEvt = GeminiLiveDuplexClient.parseServerEvent(from: Data(#"{"event_type":"error","error":{"code":"invalid_request","message":"Unsupported audio format"}}"#.utf8))
+        #expect(errEvt == .closed(reason: "Unsupported audio format"))
 
         let reconnectEvt = GeminiLiveDuplexClient.parseServerEvent(from: Data(#"{"type":"interaction.requires_reconnection","interaction":{"id":"ix_999"}}"#.utf8))
         #expect(reconnectEvt == .requiresReconnection(interactionId: "ix_999"))

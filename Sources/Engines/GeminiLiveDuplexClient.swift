@@ -39,120 +39,138 @@ public enum GeminiLiveDuplexClient {
         return URL(string: bidiEndpoint)!
     }
 
-    /// Builds session initialization payload (`"store": false` required by Live Interactions API).
+    /// Builds Live Interactions `interaction.create` initialization payload (`"store": false` required).
     public static func makeInitPayload(
         model: String,
         systemInstruction: String,
         voiceName: String? = nil,
         tools: [[String: Any]] = [],
         resumeInteractionId: String? = nil,
-        responseModalities: [String] = ["TEXT"]
+        responseModalities: [String] = ["AUDIO", "TEXT"]
     ) -> Data {
-        let modelPath = model.hasPrefix("models/") ? model : "models/\(model)"
-        var genConfig: [String: Any] = [
-            "response_modalities": responseModalities
+        _ = responseModalities // Live Interactions negotiates modalities via generation_config & model
+        let cleanModel = model.hasPrefix("models/") ? String(model.dropFirst(7)) : model
+        var payload: [String: Any] = [
+            "event_type": "interaction.create",
+            "model": cleanModel,
+            "store": false
         ]
+        let trimmedSystem = systemInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSystem.isEmpty {
+            payload["system_instruction"] = trimmedSystem
+        }
         if let voiceName, !voiceName.isEmpty {
-            genConfig["speech_config"] = [
-                "voice_config": [
-                    "prebuilt_voice_config": [
-                        "voice_name": voiceName
+            payload["generation_config"] = [
+                "speech_config": [
+                    [
+                        "voice": voiceName,
+                        "language": "en-US"
                     ]
                 ]
             ]
         }
-
-        var setup: [String: Any] = [
-            "model": modelPath,
-            "store": false,
-            "generation_config": genConfig
-        ]
-        if !systemInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            setup["system_instruction"] = [
-                "parts": [["text": systemInstruction]]
-            ]
-        }
-        if !tools.isEmpty {
-            setup["tools"] = tools
+        let flatTools = normalizeToolsForInteractions(tools)
+        if !flatTools.isEmpty {
+            payload["tools"] = flatTools
         }
         if let resumeInteractionId, !resumeInteractionId.isEmpty {
-            setup["interaction_id"] = resumeInteractionId
+            payload["previous_interaction_id"] = resumeInteractionId
         }
-        return (try? JSONSerialization.data(withJSONObject: ["setup": setup])) ?? Data()
+        return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
     }
 
-    /// Encodes 16 kHz mono linear16 PCM audio chunk for full-duplex realtime streaming.
+    private static func normalizeToolsForInteractions(_ tools: [[String: Any]]) -> [[String: Any]] {
+        var out: [[String: Any]] = []
+        for entry in tools {
+            if let decls = entry["function_declarations"] as? [[String: Any]] {
+                for decl in decls {
+                    guard let name = decl["name"] as? String, !name.isEmpty else { continue }
+                    var item: [String: Any] = [
+                        "type": "function",
+                        "name": name
+                    ]
+                    if let desc = decl["description"] as? String {
+                        item["description"] = desc
+                    }
+                    if let params = decl["parameters"] {
+                        item["parameters"] = params
+                    }
+                    out.append(item)
+                }
+            } else if (entry["type"] as? String) == "function",
+                      let name = entry["name"] as? String, !name.isEmpty {
+                out.append(entry)
+            }
+        }
+        return out
+    }
+
+    /// Encodes 16 kHz mono linear16 PCM audio chunk for full-duplex realtime streaming (`input.audio.append`).
     public static func makeRealtimeAudioPayload(pcm16kData: Data) -> Data {
         let payload: [String: Any] = [
-            "realtime_input": [
-                "media_chunks": [
-                    [
-                        "mime_type": "audio/pcm;rate=16000",
-                        "data": pcm16kData.base64EncodedString()
-                    ]
-                ]
-            ]
+            "event_type": "input.audio.append",
+            "data": pcm16kData.base64EncodedString()
         ]
         return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
     }
 
-    /// Encodes 1 FPS JPEG screen/camera frame for concurrent audio-visual timeline.
+    /// Encodes 1 FPS JPEG screen/camera frame for concurrent audio-visual timeline (`input.video.append`).
     public static func makeRealtimeImagePayload(jpegData: Data) -> Data {
         let payload: [String: Any] = [
-            "realtime_input": [
-                "media_chunks": [
-                    [
-                        "mime_type": "image/jpeg",
-                        "data": jpegData.base64EncodedString()
-                    ]
-                ]
-            ]
+            "event_type": "input.video.append",
+            "mime_type": "image/jpeg",
+            "data": jpegData.base64EncodedString()
         ]
         return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
     }
 
     public static func makeClientTextPayload(text: String, turnComplete: Bool = true) -> Data {
+        _ = turnComplete
         let payload: [String: Any] = [
-            "client_content": [
-                "turns": [
-                    [
-                        "role": "user",
-                        "parts": [["text": text]]
-                    ]
-                ],
-                "turn_complete": turnComplete
+            "event_type": "input",
+            "content": [
+                [
+                    "type": "text",
+                    "text": text
+                ]
             ]
         ]
         return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
     }
 
-    public static func makeFunctionResultPayload(callId: String, result: [String: Any]) -> Data {
-        let payload: [String: Any] = [
-            "type": "function_result",
+    public static func makeFunctionResultPayload(
+        callId: String,
+        name: String? = nil,
+        result: [String: Any]
+    ) -> Data {
+        var payload: [String: Any] = [
+            "event_type": "function_result",
             "call_id": callId,
             "result": result
         ]
+        if let name, !name.isEmpty {
+            payload["name"] = name
+        }
         return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
     }
 
-    /// Parses both Live Interactions (`output.transcript.*`, `step.function_call`, `interaction.requires_reconnection`)
-    /// and companion `BidiGenerateContent` server JSON frames.
+    /// Parses both Live Interactions (`event_type` / `type` envelopes) and companion `BidiGenerateContent` server JSON frames.
     public static func parseServerEvent(from data: Data) -> GeminiLiveDuplexEvent? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
 
-        // 1. Live Interactions typed event envelope
-        if let type = obj["type"] as? String {
+        // 1. Live Interactions typed event envelope (server sends `event_type`; keep `type` compat fallback)
+        if let type = (obj["event_type"] as? String) ?? (obj["type"] as? String) {
             switch type {
             case "interaction.created", "session.ready", "setup.complete":
                 let interaction = obj["interaction"] as? [String: Any]
-                let id = (interaction?["id"] as? String) ?? (obj["interaction_id"] as? String)
+                let id = (obj["interaction_id"] as? String) ?? (interaction?["id"] as? String)
                 return .sessionReady(interactionId: id)
 
             case "output.transcript.start":
                 let id = (obj["transcript_id"] as? String) ?? (obj["id"] as? String) ?? "default"
-                let speaker = (obj["speaker"] as? String) ?? (obj["role"] as? String) ?? "model"
+                let speaker = (obj["source"] as? String) ?? (obj["speaker"] as? String) ?? (obj["role"] as? String) ?? "model"
                 return .transcriptStart(id: id, speaker: speaker)
 
             case "output.transcript.delta":
@@ -164,7 +182,7 @@ public enum GeminiLiveDuplexClient {
                 let id = (obj["transcript_id"] as? String) ?? (obj["id"] as? String) ?? "default"
                 return .transcriptStop(id: id)
 
-            case "output.audio", "output.audio.delta":
+            case "output.audio", "output.audio.delta", "output.audio.append":
                 if let b64 = (obj["data"] as? String) ?? (obj["delta"] as? String),
                    let raw = Data(base64Encoded: b64) {
                     return .audioChunk(pcm24k: raw)
@@ -186,8 +204,18 @@ public enum GeminiLiveDuplexClient {
             case "interaction.interrupted", "interrupted":
                 return .interrupted
 
-            case "turn.complete", "interaction.complete", "output.complete":
+            case "turn.complete", "interaction.complete", "output.complete", "output.audio.stop":
                 return .turnComplete
+
+            case "interaction.status_update":
+                if (obj["status"] as? String) == "completed" {
+                    return .turnComplete
+                }
+
+            case "error":
+                let errObj = obj["error"] as? [String: Any]
+                let msg = (errObj?["message"] as? String) ?? "Unknown Gemini Live Interactions error"
+                return .closed(reason: msg)
 
             default:
                 break
@@ -270,36 +298,48 @@ public enum GeminiLiveDuplexClient {
         task.resume()
         defer { task.cancel(with: .normalClosure, reason: nil) }
 
+        let completionModel = model.lowercased().contains("duplex") ? "gemini-live-1" : model
         let initData = makeInitPayload(
-            model: model,
+            model: completionModel,
             systemInstruction: request.systemPrompt,
             responseModalities: ["TEXT"]
         )
-        try await task.send(.data(initData))
+        try await sendJSONData(initData, on: task)
+
+        // Wait briefly for interaction.created before sending input
+        while let initMsg = try? await task.receive() {
+            let initFrame = decodeMessageData(initMsg)
+            if let evt = initFrame.flatMap({ parseServerEvent(from: $0) }) {
+                if case .sessionReady = evt { break }
+                if case .closed(let reason) = evt {
+                    throw NSError(domain: "GeminiLiveDuplex", code: 1007, userInfo: [NSLocalizedDescriptionKey: reason])
+                }
+            }
+        }
 
         for img in request.imagesJPEG.prefix(2) {
-            try await task.send(.data(makeRealtimeImagePayload(jpegData: img)))
+            try await sendJSONData(makeRealtimeImagePayload(jpegData: img), on: task)
         }
         if let audio = request.audioPCM, !audio.isEmpty {
-            try await task.send(.data(makeRealtimeAudioPayload(pcm16kData: audio)))
+            try await sendJSONData(makeRealtimeAudioPayload(pcm16kData: audio), on: task)
         }
-        try await task.send(.data(makeClientTextPayload(text: request.userPrompt, turnComplete: true)))
+        try await sendJSONData(makeClientTextPayload(text: request.userPrompt, turnComplete: true), on: task)
 
         var collected = ""
         let deadline = Date().addingTimeInterval(timeoutSec)
         while Date() < deadline {
             let msg = try await task.receive()
-            let frameData: Data
-            switch msg {
-            case .data(let d): frameData = d
-            case .string(let s): frameData = Data(s.utf8)
-            @unknown default: continue
-            }
+            guard let frameData = decodeMessageData(msg) else { continue }
             if let event = parseServerEvent(from: frameData) {
                 switch event {
                 case .transcriptDelta(_, let text):
                     collected += text
-                case .turnComplete, .closed:
+                case .turnComplete:
+                    return collected
+                case .closed(let reason):
+                    if collected.isEmpty {
+                        throw NSError(domain: "GeminiLiveDuplex", code: 1008, userInfo: [NSLocalizedDescriptionKey: reason])
+                    }
                     return collected
                 case .requiresReconnection:
                     return collected
@@ -309,6 +349,22 @@ public enum GeminiLiveDuplexClient {
             }
         }
         return collected
+    }
+
+    private static func decodeMessageData(_ msg: URLSessionWebSocketTask.Message) -> Data? {
+        switch msg {
+        case .data(let d): return d
+        case .string(let s): return Data(s.utf8)
+        @unknown default: return nil
+        }
+    }
+
+    fileprivate static func sendJSONData(_ data: Data, on task: URLSessionWebSocketTask) async throws {
+        if let str = String(data: data, encoding: .utf8) {
+            try await task.send(.string(str))
+        } else {
+            try await task.send(.data(data))
+        }
     }
 }
 
@@ -370,7 +426,7 @@ public final class GeminiLiveDuplexSession: @unchecked Sendable {
         let old = lock.withLock { state -> URLSessionWebSocketTask? in
             let prev = state.task
             state.task = task
-            state.isConnected = true
+            state.isConnected = false
             return prev
         }
         old?.cancel(with: .normalClosure, reason: nil)
@@ -383,28 +439,59 @@ public final class GeminiLiveDuplexSession: @unchecked Sendable {
             resumeInteractionId: resumeId,
             responseModalities: responseModalities
         )
-        try await task.send(.data(initData))
+        try await GeminiLiveDuplexClient.sendJSONData(initData, on: task)
+
+        // Verify the Live Interactions handshake (`interaction.created`) succeeds before declaring connected.
+        for _ in 0..<4 {
+            if let evt = try await receiveNextEvent() {
+                switch evt {
+                case .sessionReady:
+                    lock.withLock { $0.isConnected = true }
+                    return
+                case .closed(let reason):
+                    close()
+                    throw NSError(
+                        domain: "GeminiLiveDuplex",
+                        code: 1007,
+                        userInfo: [NSLocalizedDescriptionKey: reason]
+                    )
+                default:
+                    continue
+                }
+            }
+        }
+        lock.withLock { $0.isConnected = true }
     }
 
     public func sendAudio16k(_ pcm16kData: Data) async throws {
         guard let task = lock.withLock({ $0.task }) else { return }
-        try await task.send(.data(GeminiLiveDuplexClient.makeRealtimeAudioPayload(pcm16kData: pcm16kData)))
+        try await GeminiLiveDuplexClient.sendJSONData(
+            GeminiLiveDuplexClient.makeRealtimeAudioPayload(pcm16kData: pcm16kData),
+            on: task
+        )
     }
 
     public func sendScreenFrameJPEG(_ jpegData: Data) async throws {
         guard let task = lock.withLock({ $0.task }) else { return }
-        try await task.send(.data(GeminiLiveDuplexClient.makeRealtimeImagePayload(jpegData: jpegData)))
+        try await GeminiLiveDuplexClient.sendJSONData(
+            GeminiLiveDuplexClient.makeRealtimeImagePayload(jpegData: jpegData),
+            on: task
+        )
     }
 
     public func sendText(_ text: String) async throws {
         guard let task = lock.withLock({ $0.task }) else { return }
-        try await task.send(.data(GeminiLiveDuplexClient.makeClientTextPayload(text: text)))
+        try await GeminiLiveDuplexClient.sendJSONData(
+            GeminiLiveDuplexClient.makeClientTextPayload(text: text),
+            on: task
+        )
     }
 
     /// Sends a tool result ONLY if the generation token is still current (prevents stale responses after user barge-in).
     @discardableResult
     public func sendFunctionResult(
         callId: String,
+        name: String? = nil,
         result: [String: Any],
         forGeneration token: UInt64
     ) async throws -> Bool {
@@ -418,14 +505,28 @@ public final class GeminiLiveDuplexSession: @unchecked Sendable {
         guard let task = allowedAndTask.1 else {
             return false
         }
-        let payload = GeminiLiveDuplexClient.makeFunctionResultPayload(callId: callId, result: result)
-        try await task.send(.data(payload))
+        let payload = GeminiLiveDuplexClient.makeFunctionResultPayload(callId: callId, name: name, result: result)
+        try await GeminiLiveDuplexClient.sendJSONData(payload, on: task)
         return true
     }
 
     public func receiveNextEvent() async throws -> GeminiLiveDuplexEvent? {
         guard let task = lock.withLock({ $0.task }) else { return nil }
-        let msg = try await task.receive()
+        let msg: URLSessionWebSocketTask.Message
+        do {
+            msg = try await task.receive()
+        } catch {
+            if let closeReasonData = task.closeReason,
+               let closeText = String(data: closeReasonData, encoding: .utf8),
+               !closeText.isEmpty {
+                throw NSError(
+                    domain: "GeminiLiveDuplex",
+                    code: Int(task.closeCode.rawValue),
+                    userInfo: [NSLocalizedDescriptionKey: "\(closeText) (\(error.localizedDescription))"]
+                )
+            }
+            throw error
+        }
         let data: Data
         switch msg {
         case .data(let d): data = d
